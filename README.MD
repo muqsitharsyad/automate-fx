@@ -1,0 +1,140 @@
+# Automate Analysis Forex - Real-Time Trading Signal System
+
+🚀 **Automated Forex Analysis & Trading Signal Generator with Telegram Notifications**
+
+This is an enhanced, optimized version of the analisis-fx project with higher forecasting accuracy and real-time market monitoring.
+
+## Features
+
+- 📊 **Real-Time Market Monitoring** - Continuous monitoring of forex pairs every minute
+- 🤖 **Advanced ML Ensemble** - XGBoost + LightGBM + CatBoost ensemble for better predictions
+- 📈 **Multi-Timeframe Analysis** - Analyzes M15, M30, H1, H4, D1 for confluence
+- 📱 **Telegram Notifications** - Automatic alerts when high-confidence signals detected
+- 🎯 **High Accuracy Signals** - Only sends signals with confidence > 75%
+- ⚡ **Optimized Performance** - Async processing for faster analysis
+
+## Supported Pairs
+
+| Pair    | Description                   |
+| ------- | ----------------------------- |
+| EUR/USD | Euro / US Dollar              |
+| GBP/USD | British Pound / US Dollar     |
+| USD/JPY | US Dollar / Japanese Yen      |
+| AUD/USD | Australian Dollar / US Dollar |
+| USD/CAD | US Dollar / Canadian Dollar   |
+| USD/CHF | US Dollar / Swiss Franc       |
+| XAU/USD | Gold / US Dollar              |
+
+## Quick Start (Windows)
+
+1. **Clone the repository and navigate to the project folder**
+
+2. **Create and configure `.env` file:**
+
+```env
+TELEGRAM_BOT_TOKEN=your_bot_token_here
+TELEGRAM_CHAT_ID=your_chat_id_here
+MIN_CONFIDENCE=0.75
+MONITOR_INTERVAL_SECONDS=60
+ACCOUNT_SIZE=10000
+RISK_PER_TRADE=0.01
+```
+
+3. **Install and run:**
+
+```powershell
+.\install_windows.bat
+.\start_windows.bat
+```
+
+## API Endpoints
+
+| Method | Endpoint             | Description                       |
+| ------ | -------------------- | --------------------------------- |
+| GET    | `/api/status`        | System status and monitoring info |
+| GET    | `/api/pairs`         | List available trading pairs      |
+| GET    | `/api/signals`       | Get current signals for all pairs |
+| GET    | `/api/signal/{pair}` | Get signal for specific pair      |
+| POST   | `/api/train`         | Train/retrain models              |
+| POST   | `/api/train/{pair}`  | Train model for specific pair     |
+| GET    | `/api/health/{pair}` | Get market health for pair        |
+| GET    | `/api/history`       | Signal history                    |
+| POST   | `/api/telegram/test` | Test Telegram connection          |
+| POST   | `/api/monitor/start` | Start real-time monitoring        |
+| POST   | `/api/monitor/stop`  | Stop monitoring                   |
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    Real-Time Monitoring Loop                     │
+│  ┌─────────┐   ┌──────────────┐   ┌─────────────┐               │
+│  │ Data    │──▶│ Feature      │──▶│ ML Ensemble │               │
+│  │ Fetcher │   │ Engineering  │   │ Prediction  │               │
+│  └─────────┘   └──────────────┘   └─────────────┘               │
+│       │                                  │                       │
+│       ▼                                  ▼                       │
+│  ┌─────────┐   ┌──────────────┐   ┌─────────────┐               │
+│  │ Multi   │   │ Confluence   │   │ Signal      │               │
+│  │ TF Data │──▶│ Analysis     │──▶│ Generator   │               │
+│  └─────────┘   └──────────────┘   └─────────────┘               │
+│                                          │                       │
+│                                          ▼                       │
+│                                   ┌─────────────┐               │
+│                                   │ Telegram    │               │
+│                                   │ Notifier    │               │
+│                                   └─────────────┘               │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+## Signal Confidence Levels
+
+| Level     | Confidence | Action                       |
+| --------- | ---------- | ---------------------------- |
+| 🟢 HIGH   | > 85%      | Strong signal, auto-notified |
+| 🟡 MEDIUM | 75-85%     | Good signal, auto-notified   |
+| 🔴 LOW    | < 75%      | Weak signal, not notified    |
+
+## Technical Indicators Used (TA-Lib)
+
+- **Trend**: EMA (9, 21, 50, 200), SMA, DEMA, TEMA, Parabolic SAR, MACD
+- **Momentum**: RSI, Stochastic, CCI, Williams %R, ROC, Momentum, MFI
+- **Volatility**: ATR, Bollinger Bands, Keltner Channels
+- **Trend Strength**: ADX, +DI, -DI
+- **Volume**: OBV, Volume SMA
+- **Ichimoku**: Tenkan, Kijun, Senkou A/B, Chikou
+- **Candlestick Patterns**: Hammer, Engulfing, Morning/Evening Star, Doji, Marubozu, etc.
+
+> ⚠️ **Note**: This project uses TA-Lib for accurate technical analysis calculations.
+> The wheel file `ta_lib-0.6.3-cp311-cp311-win_amd64.whl` is included in the project.
+
+## Model Training
+
+The system uses an ensemble of:
+
+- **XGBoost** - Gradient boosting for structured data
+- **LightGBM** - Fast gradient boosting
+- **CatBoost** - Handles categorical features well
+- **Random Forest** - Baseline ensemble
+
+Models are retrained automatically every 6 hours.
+
+## Storage
+
+- `data/` - Cached market data
+- `models/` - Trained ML models
+- `logs/` - Application logs
+- `history/` - Signal history
+
+## Requirements
+
+- Python 3.11+ (required for TA-Lib wheel compatibility)
+- TA-Lib 0.6.3 (included wheel file, installed automatically)
+- Internet connection for market data
+- Telegram Bot (for notifications)
+
+> 💡 The TA-Lib wheel `ta_lib-0.6.3-cp311-cp311-win_amd64.whl` is included and will be installed automatically by `install_windows.bat`
+
+## License
+
+MIT License

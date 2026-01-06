@@ -1,0 +1,46 @@
+# Core Framework
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+pydantic==2.5.2
+pydantic-settings==2.1.0
+
+# Async Support
+aiohttp==3.9.1
+httpx==0.25.2
+
+# Data Processing
+numpy==1.26.2
+pandas==2.1.3
+
+# Machine Learning
+scikit-learn==1.3.2
+xgboost==2.0.2
+lightgbm==4.1.0
+catboost==1.2.2
+joblib==1.3.2
+
+# Technical Analysis - TA-Lib (installed separately from wheel)
+# Install with: pip install ta_lib-0.6.3-cp311-cp311-win_amd64.whl
+
+# Market Data
+yfinance>=0.2.36
+
+# Telegram
+python-telegram-bot==20.7
+
+# Scheduling
+APScheduler==3.10.4
+
+# Environment
+python-dotenv==1.0.0
+
+# Logging
+loguru==0.7.2
+
+# Database (optional - for signal history)
+sqlalchemy==2.0.23
+aiosqlite==0.19.0
+
+# Testing
+pytest==7.4.3
+pytest-asyncio==0.21.1

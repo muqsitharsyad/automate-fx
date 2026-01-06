@@ -1,0 +1,1 @@
+# Automate Analysis Forex Application

@@ -1,0 +1,1048 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Automate Analysis Forex - Dashboard</title>
+    <link
+      href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css"
+      rel="stylesheet"
+    />
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+      .signal-card {
+        transition: all 0.3s ease;
+      }
+      .signal-card:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 10px 25px rgba(0, 0, 0, 0.1);
+      }
+      .pulse {
+        animation: pulse 2s infinite;
+      }
+      @keyframes pulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.5;
+        }
+      }
+      .loading {
+        background: linear-gradient(
+          90deg,
+          #f0f0f0 25%,
+          #e0e0e0 50%,
+          #f0f0f0 75%
+        );
+        background-size: 200% 100%;
+        animation: loading 1.5s infinite;
+      }
+      @keyframes loading {
+        0% {
+          background-position: 200% 0;
+        }
+        100% {
+          background-position: -200% 0;
+        }
+      }
+    </style>
+  </head>
+  <body class="bg-gray-100 min-h-screen">
+    <nav class="bg-blue-800 text-white shadow-lg">
+      <div class="container mx-auto px-4 py-4">
+        <div class="flex justify-between items-center">
+          <div class="flex items-center space-x-4">
+            <h1 class="text-2xl font-bold">📈 Automate Analysis Forex</h1>
+            <span
+              id="status-badge"
+              class="px-3 py-1 rounded-full text-sm bg-gray-500"
+              >Loading...</span
+            >
+          </div>
+          <div class="flex items-center space-x-4">
+            <span id="telegram-status" class="text-sm">📱 Telegram: --</span>
+            <button
+              onclick="refreshAll()"
+              class="px-4 py-2 bg-blue-600 rounded hover:bg-blue-700"
+            >
+              🔄 Refresh
+            </button>
+          </div>
+        </div>
+      </div>
+    </nav>
+
+    <main class="container mx-auto px-4 py-8">
+      <!-- Monitor Status -->
+      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
+        <div class="flex justify-between items-center mb-4">
+          <h2 class="text-xl font-semibold">🖥️ Monitor Status</h2>
+          <div class="space-x-2">
+            <button
+              onclick="startMonitor()"
+              class="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600"
+            >
+              ▶️ Start
+            </button>
+            <button
+              onclick="stopMonitor()"
+              class="px-4 py-2 bg-red-500 text-white rounded hover:bg-red-600"
+            >
+              ⏹️ Stop
+            </button>
+            <button
+              onclick="analyzeNow()"
+              class="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
+            >
+              🔍 Analyze Now
+            </button>
+          </div>
+        </div>
+        <div id="monitor-info" class="grid grid-cols-2 md:grid-cols-6 gap-4">
+          <div class="text-center p-4 bg-gray-50 rounded">
+            <div class="text-2xl font-bold" id="stat-status">--</div>
+            <div class="text-sm text-gray-600">Status</div>
+          </div>
+          <div class="text-center p-4 bg-gray-50 rounded">
+            <div class="text-2xl font-bold" id="stat-signals">0</div>
+            <div class="text-sm text-gray-600">Signals Today</div>
+          </div>
+          <div class="text-center p-4 bg-green-50 rounded">
+            <div class="text-2xl font-bold text-green-600" id="stat-active">
+              0
+            </div>
+            <div class="text-sm text-gray-600">Active Now</div>
+          </div>
+          <div class="text-center p-4 bg-gray-50 rounded">
+            <div class="text-2xl font-bold" id="stat-uptime">--</div>
+            <div class="text-sm text-gray-600">Uptime</div>
+          </div>
+          <div class="text-center p-4 bg-gray-50 rounded">
+            <div class="text-2xl font-bold" id="stat-lastcheck">--</div>
+            <div class="text-sm text-gray-600">Last Check</div>
+          </div>
+          <div class="text-center p-4 bg-gray-50 rounded">
+            <div class="text-2xl font-bold" id="stat-nextcheck">--</div>
+            <div class="text-sm text-gray-600">Next Check</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Signals Grid -->
+      <h2 class="text-xl font-semibold mb-4">📊 Trading Signals</h2>
+      <div
+        id="signals-grid"
+        class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 mb-8"
+      >
+        <!-- Signal cards will be inserted here -->
+        <div class="loading h-64 rounded-lg"></div>
+        <div class="loading h-64 rounded-lg"></div>
+        <div class="loading h-64 rounded-lg"></div>
+        <div class="loading h-64 rounded-lg"></div>
+      </div>
+
+      <!-- Model Training Info -->
+      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
+        <div class="flex justify-between items-center mb-4">
+          <h2 class="text-xl font-semibold">🤖 Model Training Status</h2>
+          <button
+            onclick="fetchModelsInfo()"
+            class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm"
+          >
+            🔄 Refresh
+          </button>
+        </div>
+
+        <!-- Summary -->
+        <div id="models-summary" class="grid grid-cols-4 gap-4 mb-4">
+          <div class="text-center p-3 bg-blue-50 rounded">
+            <div class="text-xl font-bold text-blue-600" id="models-total">
+              --
+            </div>
+            <div class="text-xs text-gray-600">Total Models</div>
+          </div>
+          <div class="text-center p-3 bg-green-50 rounded">
+            <div class="text-xl font-bold text-green-600" id="models-trained">
+              --
+            </div>
+            <div class="text-xs text-gray-600">Trained</div>
+          </div>
+          <div class="text-center p-3 bg-yellow-50 rounded">
+            <div class="text-xl font-bold text-yellow-600" id="models-outdated">
+              --
+            </div>
+            <div class="text-xs text-gray-600">Outdated (&gt;6h)</div>
+          </div>
+          <div class="text-center p-3 bg-red-50 rounded">
+            <div class="text-xl font-bold text-red-600" id="models-missing">
+              --
+            </div>
+            <div class="text-xs text-gray-600">Not Trained</div>
+          </div>
+        </div>
+
+        <!-- Models Table -->
+        <div class="overflow-x-auto">
+          <table class="w-full text-sm">
+            <thead class="bg-gray-100">
+              <tr>
+                <th class="px-3 py-2 text-left">Pair</th>
+                <th class="px-3 py-2 text-center">H1</th>
+                <th class="px-3 py-2 text-center">H4</th>
+                <th class="px-3 py-2 text-center">D1</th>
+              </tr>
+            </thead>
+            <tbody id="models-table">
+              <tr>
+                <td colspan="4" class="text-center py-4 text-gray-500">
+                  Loading...
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Train Section -->
+        <div class="mt-4 pt-4 border-t flex items-center space-x-4">
+          <select id="train-pair" class="px-4 py-2 border rounded">
+            <option value="">All Pairs</option>
+            <option value="EURUSD">EUR/USD</option>
+            <option value="GBPUSD">GBP/USD</option>
+            <option value="USDJPY">USD/JPY</option>
+            <option value="AUDUSD">AUD/USD</option>
+            <option value="USDCAD">USD/CAD</option>
+            <option value="USDCHF">USD/CHF</option>
+            <option value="XAUUSD">XAU/USD</option>
+          </select>
+          <button
+            onclick="trainModels()"
+            class="px-4 py-2 bg-purple-500 text-white rounded hover:bg-purple-600"
+          >
+            🎓 Train Models
+          </button>
+          <span id="train-status" class="text-sm text-gray-600"></span>
+        </div>
+      </div>
+
+      <!-- Model Reliability -->
+      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
+        <div class="flex justify-between items-center mb-4">
+          <h2 class="text-xl font-semibold">📊 Model Reliability</h2>
+          <div class="flex space-x-2">
+            <button
+              onclick="runBacktestAll()"
+              class="px-3 py-1 bg-purple-500 text-white rounded hover:bg-purple-600 text-sm"
+              id="backtest-all-btn"
+            >
+              🧪 Run Backtest All
+            </button>
+            <button
+              onclick="fetchReliability()"
+              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm"
+            >
+              🔄 Refresh
+            </button>
+          </div>
+        </div>
+
+        <!-- Reliability Summary -->
+        <div id="reliability-summary" class="grid grid-cols-5 gap-4 mb-4">
+          <div class="text-center p-3 bg-blue-50 rounded">
+            <div class="text-xl font-bold text-blue-600" id="rel-avg-score">
+              --
+            </div>
+            <div class="text-xs text-gray-600">Avg Score</div>
+          </div>
+          <div class="text-center p-3 bg-green-50 rounded">
+            <div class="text-xl font-bold text-green-600" id="rel-excellent">
+              0
+            </div>
+            <div class="text-xs text-gray-600">Excellent</div>
+          </div>
+          <div class="text-center p-3 bg-blue-50 rounded">
+            <div class="text-xl font-bold text-blue-600" id="rel-good">0</div>
+            <div class="text-xs text-gray-600">Good</div>
+          </div>
+          <div class="text-center p-3 bg-yellow-50 rounded">
+            <div class="text-xl font-bold text-yellow-600" id="rel-fair">0</div>
+            <div class="text-xs text-gray-600">Fair</div>
+          </div>
+          <div class="text-center p-3 bg-red-50 rounded">
+            <div class="text-xl font-bold text-red-600" id="rel-poor">0</div>
+            <div class="text-xs text-gray-600">Poor</div>
+          </div>
+        </div>
+
+        <!-- Reliability Table -->
+        <div class="overflow-x-auto">
+          <table class="w-full text-sm">
+            <thead class="bg-gray-100">
+              <tr>
+                <th class="px-3 py-2 text-left">Model</th>
+                <th class="px-3 py-2 text-center">Score</th>
+                <th class="px-3 py-2 text-center">Rating</th>
+                <th class="px-3 py-2 text-center">Trading Acc</th>
+                <th class="px-3 py-2 text-center">Win Rate</th>
+                <th class="px-3 py-2 text-center">Trades</th>
+                <th class="px-3 py-2 text-center">Action</th>
+              </tr>
+            </thead>
+            <tbody id="reliability-table">
+              <tr>
+                <td colspan="7" class="text-center py-4 text-gray-500">
+                  Loading...
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="mt-2 text-xs text-gray-500">
+          💡 <strong>Trading Acc</strong> = accuracy on signals with ≥75%
+          confidence (mimics real trades sent to Telegram)
+        </p>
+
+        <div id="backtest-status" class="mt-4 text-sm text-gray-600"></div>
+      </div>
+
+      <!-- Telegram Test -->
+      <div class="bg-white rounded-lg shadow-md p-6">
+        <h2 class="text-xl font-semibold mb-4">📱 Telegram</h2>
+        <div class="flex items-center space-x-4">
+          <button
+            onclick="testTelegram()"
+            class="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
+          >
+            🧪 Test Connection
+          </button>
+          <input
+            type="text"
+            id="telegram-message"
+            placeholder="Custom message..."
+            class="flex-1 px-4 py-2 border rounded"
+          />
+          <button
+            onclick="sendTelegramMessage()"
+            class="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600"
+          >
+            📤 Send
+          </button>
+        </div>
+        <div id="telegram-result" class="mt-4 text-sm"></div>
+      </div>
+    </main>
+
+    <footer class="bg-gray-800 text-white py-4 mt-8">
+      <div class="container mx-auto px-4 text-center">
+        <p>
+          Automate Analysis Forex v2.0.0 | Real-time Forex Analysis & Trading
+          Signals
+        </p>
+      </div>
+    </footer>
+
+    <script>
+      const API_BASE = "";
+      const PAIRS = [
+        "EURUSD",
+        "GBPUSD",
+        "USDJPY",
+        "AUDUSD",
+        "USDCAD",
+        "USDCHF",
+        "XAUUSD",
+      ];
+      const PAIR_NAMES = {
+        EURUSD: "EUR/USD",
+        GBPUSD: "GBP/USD",
+        USDJPY: "USD/JPY",
+        AUDUSD: "AUD/USD",
+        USDCAD: "USD/CAD",
+        USDCHF: "USD/CHF",
+        XAUUSD: "XAU/USD",
+      };
+
+      async function fetchStatus() {
+        try {
+          const res = await fetch(`${API_BASE}/api/status`);
+          const data = await res.json();
+          updateStatusUI(data);
+        } catch (e) {
+          console.error("Error fetching status:", e);
+          document.getElementById("status-badge").textContent = "Error";
+          document.getElementById("status-badge").className =
+            "px-3 py-1 rounded-full text-sm bg-red-500";
+        }
+      }
+
+      function updateStatusUI(data) {
+        // Status badge
+        const badge = document.getElementById("status-badge");
+        badge.textContent =
+          data.status === "running" ? "🟢 Running" : "🔴 Stopped";
+        badge.className = `px-3 py-1 rounded-full text-sm ${
+          data.status === "running" ? "bg-green-500" : "bg-red-500"
+        }`;
+
+        // Telegram status
+        document.getElementById(
+          "telegram-status"
+        ).textContent = `📱 Telegram: ${
+          data.telegram_connected ? "✅ Connected" : "❌ Not connected"
+        }`;
+
+        // Monitor stats
+        document.getElementById("stat-status").textContent = data.monitor
+          .is_running
+          ? "🟢 Active"
+          : "🔴 Stopped";
+        document.getElementById("stat-signals").textContent =
+          data.monitor.signals_sent_today || 0;
+        document.getElementById("stat-active").textContent =
+          data.monitor.active_signals_count || 0;
+
+        // Uptime
+        const hours = Math.floor(data.uptime_seconds / 3600);
+        const mins = Math.floor((data.uptime_seconds % 3600) / 60);
+        document.getElementById(
+          "stat-uptime"
+        ).textContent = `${hours}h ${mins}m`;
+
+        // Last check
+        if (data.monitor.last_check) {
+          const lastCheck = new Date(data.monitor.last_check);
+          document.getElementById("stat-lastcheck").textContent =
+            lastCheck.toLocaleTimeString();
+        }
+
+        // Next check
+        if (data.monitor.next_check) {
+          const nextCheck = new Date(data.monitor.next_check);
+          document.getElementById("stat-nextcheck").textContent =
+            nextCheck.toLocaleTimeString();
+        }
+
+        // Update signals from status
+        if (data.last_signals) {
+          updateSignalsFromStatus(data.last_signals);
+        }
+      }
+
+      function updateSignalsFromStatus(signals) {
+        const grid = document.getElementById("signals-grid");
+        grid.innerHTML = "";
+
+        const TIMEFRAMES = ["H1", "H4", "D1"];
+
+        for (const pair of PAIRS) {
+          // Find the best signal across all timeframes
+          // Priority: signals with actual side (long/short) over "none", then by confidence
+          let bestSignal = null;
+          let bestTimeframe = null;
+
+          for (const tf of TIMEFRAMES) {
+            const key = `${pair}_${tf}`;
+            const signal = signals[key];
+
+            if (!signal) continue;
+
+            // If no best signal yet, use this one
+            if (!bestSignal) {
+              bestSignal = signal;
+              bestTimeframe = tf;
+              continue;
+            }
+
+            // Prefer signals with actual direction over "none"
+            const hasDirection =
+              signal.side === "long" || signal.side === "short";
+            const bestHasDirection =
+              bestSignal.side === "long" || bestSignal.side === "short";
+
+            if (hasDirection && !bestHasDirection) {
+              bestSignal = signal;
+              bestTimeframe = tf;
+            } else if (hasDirection && bestHasDirection) {
+              // Both have direction, prefer higher confidence
+              if (signal.confidence > bestSignal.confidence) {
+                bestSignal = signal;
+                bestTimeframe = tf;
+              }
+            } else if (!hasDirection && !bestHasDirection) {
+              // Both are "none", prefer higher confidence (for display purposes)
+              if (signal.confidence > bestSignal.confidence) {
+                bestSignal = signal;
+                bestTimeframe = tf;
+              }
+            }
+          }
+
+          // Add timeframe info to the signal for display
+          if (bestSignal && bestTimeframe) {
+            bestSignal._displayTimeframe = bestTimeframe;
+          }
+
+          grid.appendChild(createSignalCard(pair, bestSignal));
+        }
+      }
+
+      function createSignalCard(pair, signal) {
+        const card = document.createElement("div");
+        card.className = "signal-card bg-white rounded-lg shadow-md p-6";
+
+        if (!signal) {
+          card.innerHTML = `
+                    <div class="text-center">
+                        <h3 class="text-lg font-semibold mb-2">${PAIR_NAMES[pair]}</h3>
+                        <p class="text-gray-500">No signal available</p>
+                        <button onclick="getSignal('${pair}')" class="mt-4 px-4 py-2 bg-blue-500 text-white rounded text-sm">
+                            Get Signal
+                        </button>
+                    </div>
+                `;
+          return card;
+        }
+
+        const isNoSignal = signal.side === "none" || signal.side === "wait";
+
+        const sideClass =
+          signal.side === "long"
+            ? "bg-green-100 text-green-800"
+            : signal.side === "short"
+            ? "bg-red-100 text-red-800"
+            : "bg-yellow-100 text-yellow-800";
+
+        const sideEmoji =
+          signal.side === "long"
+            ? "🟢 BUY"
+            : signal.side === "short"
+            ? "🔴 SELL"
+            : "⏳ NO SIGNAL";
+
+        const confLevel =
+          signal.confidence >= 0.85
+            ? "🎯 HIGH"
+            : signal.confidence >= 0.75
+            ? "✅ MEDIUM"
+            : "⚠️ LOW";
+
+        // Build confidence info text
+        let confInfo = "";
+        if (isNoSignal) {
+          confInfo = `<p class="text-xs text-gray-500 mt-2">Market conditions not favorable for trading</p>`;
+        }
+
+        // Get timeframe info
+        const timeframe = signal._displayTimeframe || signal.timeframe || "H1";
+        const tfBadge =
+          timeframe === "D1"
+            ? "bg-purple-100 text-purple-800"
+            : timeframe === "H4"
+            ? "bg-blue-100 text-blue-800"
+            : "bg-gray-100 text-gray-800";
+
+        card.innerHTML = `
+                <div class="flex justify-between items-start mb-4">
+                    <div>
+                        <h3 class="text-lg font-semibold">${
+                          PAIR_NAMES[pair]
+                        }</h3>
+                        <span class="text-xs px-2 py-0.5 rounded ${tfBadge}">${timeframe}</span>
+                    </div>
+                    <span class="px-2 py-1 rounded text-sm ${sideClass}">${sideEmoji}</span>
+                </div>
+                
+                <div class="space-y-2 text-sm">
+                    <div class="flex justify-between">
+                        <span class="text-gray-600">Entry:</span>
+                        <span class="font-mono">${
+                          signal.entry_price?.toFixed(5) || "--"
+                        }</span>
+                    </div>
+                    <div class="flex justify-between">
+                        <span class="text-gray-600">Stop Loss:</span>
+                        <span class="font-mono text-red-600">${
+                          signal.stop_loss?.toFixed(5) || "--"
+                        }</span>
+                    </div>
+                    <div class="flex justify-between">
+                        <span class="text-gray-600">Take Profit:</span>
+                        <span class="font-mono text-green-600">${
+                          signal.take_profit?.toFixed(5) || "--"
+                        }</span>
+                    </div>
+                    <div class="flex justify-between">
+                        <span class="text-gray-600">R:R Ratio:</span>
+                        <span>${
+                          signal.risk_reward_ratio?.toFixed(2) || "--"
+                        }</span>
+                    </div>
+                </div>
+
+                <div class="mt-4 pt-4 border-t">
+                    ${
+                      isNoSignal
+                        ? ``
+                        : `
+                    <div class="flex justify-between items-center mb-2">
+                        <span class="text-gray-600">Confidence:</span>
+                        <span>${confLevel} (${(signal.confidence * 100).toFixed(
+                            1
+                          )}%)</span>
+                    </div>
+                    <div class="w-full bg-gray-200 rounded-full h-2">
+                        <div class="h-2 rounded-full ${
+                          signal.confidence >= 0.75
+                            ? "bg-green-500"
+                            : "bg-yellow-500"
+                        }" 
+                             style="width: ${signal.confidence * 100}%"></div>
+                    </div>
+                    `
+                    }
+                </div>
+
+                ${
+                  signal.market_health
+                    ? `
+                <div class="mt-4 p-2 bg-gray-50 rounded text-xs">
+                    <div class="flex justify-between mb-1">
+                        <span class="text-gray-600">Market Health:</span>
+                        <span class="${
+                          signal.market_health.score >= 60
+                            ? "text-green-600"
+                            : signal.market_health.score >= 40
+                            ? "text-yellow-600"
+                            : "text-red-600"
+                        } font-semibold">${
+                        signal.market_health.score
+                      }/100</span>
+                    </div>
+                    <div class="flex justify-between">
+                        <span class="text-gray-600">Momentum:</span>
+                        <span class="${
+                          signal.market_health.momentum === "bullish"
+                            ? "text-green-600"
+                            : signal.market_health.momentum === "bearish"
+                            ? "text-red-600"
+                            : "text-gray-600"
+                        }">${signal.market_health.momentum || "neutral"}</span>
+                    </div>
+                </div>
+                `
+                    : ""
+                }
+
+                ${
+                  isNoSignal
+                    ? `
+                <div class="mt-3 p-2 bg-yellow-50 border border-yellow-200 rounded text-xs text-yellow-700">
+                    <p>⏳ Waiting for favorable market conditions.</p>
+                    <p class="mt-1 text-yellow-600">No high-confidence trade opportunity detected.</p>
+                </div>
+                `
+                    : `
+                <div class="mt-3 p-2 bg-blue-50 border border-blue-200 rounded text-xs">
+                    <div class="flex justify-between items-center">
+                        <span class="text-blue-600">⏱️ Valid Until:</span>
+                        <span class="font-semibold text-blue-800">${
+                          signal.valid_until
+                            ? new Date(signal.valid_until).toLocaleString()
+                            : "--"
+                        }</span>
+                    </div>
+                </div>
+                `
+                }
+
+                <div class="mt-4 text-xs text-gray-400 flex justify-between items-center">
+                    <span>${
+                      signal.created_at
+                        ? new Date(signal.created_at).toLocaleString()
+                        : ""
+                    }</span>
+                    <button onclick="getSignal('${pair}')" class="text-blue-500 hover:text-blue-700 text-xs">↻ Refresh</button>
+                </div>
+            `;
+
+        return card;
+      }
+
+      async function getSignal(pair) {
+        try {
+          const res = await fetch(`${API_BASE}/api/signal/${pair}`);
+          const signal = await res.json();
+
+          // Refresh the grid
+          fetchStatus();
+        } catch (e) {
+          console.error("Error getting signal:", e);
+          alert("Error getting signal: " + e.message);
+        }
+      }
+
+      async function startMonitor() {
+        try {
+          const res = await fetch(`${API_BASE}/api/monitor/start`, {
+            method: "POST",
+          });
+          const data = await res.json();
+          alert(data.message);
+          fetchStatus();
+        } catch (e) {
+          alert("Error starting monitor: " + e.message);
+        }
+      }
+
+      async function stopMonitor() {
+        try {
+          const res = await fetch(`${API_BASE}/api/monitor/stop`, {
+            method: "POST",
+          });
+          const data = await res.json();
+          alert(data.message);
+          fetchStatus();
+        } catch (e) {
+          alert("Error stopping monitor: " + e.message);
+        }
+      }
+
+      async function analyzeNow() {
+        try {
+          const res = await fetch(`${API_BASE}/api/monitor/analyze`, {
+            method: "POST",
+          });
+          const data = await res.json();
+          alert(`Analyzed ${data.analyzed} pairs`);
+          fetchStatus();
+        } catch (e) {
+          alert("Error analyzing: " + e.message);
+        }
+      }
+
+      async function trainModels() {
+        const pair = document.getElementById("train-pair").value;
+        const statusEl = document.getElementById("train-status");
+
+        statusEl.textContent = "Training in progress...";
+
+        try {
+          const url = pair
+            ? `${API_BASE}/api/train/${pair}`
+            : `${API_BASE}/api/train`;
+          const res = await fetch(url, { method: "POST" });
+          const data = await res.json();
+          statusEl.textContent = "Training complete!";
+          setTimeout(() => (statusEl.textContent = ""), 3000);
+        } catch (e) {
+          statusEl.textContent = "Training failed: " + e.message;
+        }
+      }
+
+      async function testTelegram() {
+        const resultEl = document.getElementById("telegram-result");
+        resultEl.textContent = "Testing connection...";
+
+        try {
+          const res = await fetch(`${API_BASE}/api/telegram/test`, {
+            method: "POST",
+          });
+          const data = await res.json();
+
+          if (data.connected) {
+            resultEl.innerHTML = `<span class="text-green-600">✅ Connected to @${data.bot_username}</span>`;
+          } else {
+            resultEl.innerHTML = `<span class="text-red-600">❌ ${
+              data.error || "Not connected"
+            }</span>`;
+          }
+        } catch (e) {
+          resultEl.innerHTML = `<span class="text-red-600">❌ Error: ${e.message}</span>`;
+        }
+      }
+
+      async function sendTelegramMessage() {
+        const message = document.getElementById("telegram-message").value;
+        const resultEl = document.getElementById("telegram-result");
+
+        if (!message) {
+          resultEl.textContent = "Please enter a message";
+          return;
+        }
+
+        try {
+          const res = await fetch(
+            `${API_BASE}/api/telegram/send?message=${encodeURIComponent(
+              message
+            )}`,
+            {
+              method: "POST",
+            }
+          );
+          const data = await res.json();
+          resultEl.textContent = data.sent
+            ? "✅ Message sent!"
+            : "❌ Failed to send";
+        } catch (e) {
+          resultEl.textContent = "❌ Error: " + e.message;
+        }
+      }
+
+      function refreshAll() {
+        fetchStatus();
+        fetchModelsInfo();
+      }
+
+      async function fetchModelsInfo() {
+        try {
+          const res = await fetch(`${API_BASE}/api/models`);
+          const data = await res.json();
+          updateModelsUI(data);
+        } catch (e) {
+          console.error("Error fetching models info:", e);
+        }
+      }
+
+      function updateModelsUI(data) {
+        // Update summary
+        document.getElementById("models-total").textContent =
+          data.summary.total;
+        document.getElementById("models-trained").textContent =
+          data.summary.trained;
+        document.getElementById("models-outdated").textContent =
+          data.summary.outdated;
+        document.getElementById("models-missing").textContent =
+          data.summary.not_trained;
+
+        // Group models by pair
+        const byPair = {};
+        for (const model of data.models) {
+          if (!byPair[model.pair]) byPair[model.pair] = {};
+          byPair[model.pair][model.timeframe] = model;
+        }
+
+        // Build table
+        const tbody = document.getElementById("models-table");
+        tbody.innerHTML = "";
+
+        for (const pair of PAIRS) {
+          const row = document.createElement("tr");
+          row.className = "border-b hover:bg-gray-50";
+
+          let html = `<td class="px-3 py-2 font-medium">${PAIR_NAMES[pair]}</td>`;
+
+          for (const tf of ["H1", "H4", "D1"]) {
+            const model = byPair[pair]?.[tf];
+            if (model && model.exists) {
+              const ageClass =
+                model.age_hours > 6 ? "text-yellow-600" : "text-green-600";
+              const trainedAt = model.trained_at
+                ? new Date(model.trained_at).toLocaleString()
+                : "Unknown";
+              html += `
+                <td class="px-3 py-2 text-center">
+                  <div class="text-xs ${ageClass}" title="Trained: ${trainedAt}">
+                    ✅ ${model.age_hours}h ago
+                  </div>
+                </td>
+              `;
+            } else {
+              html += `<td class="px-3 py-2 text-center text-red-500 text-xs">❌ Not trained</td>`;
+            }
+          }
+
+          row.innerHTML = html;
+          tbody.appendChild(row);
+        }
+      }
+
+      // ===== Reliability Functions =====
+      async function fetchReliability() {
+        try {
+          const res = await fetch(`${API_BASE}/api/models/reliability-summary`);
+          const data = await res.json();
+          updateReliabilityUI(data);
+        } catch (e) {
+          console.error("Error fetching reliability:", e);
+        }
+      }
+
+      function updateReliabilityUI(data) {
+        // Update summary
+        const summary = data.summary || {};
+        document.getElementById("rel-avg-score").textContent =
+          summary.average_score ? summary.average_score.toFixed(1) : "--";
+        document.getElementById("rel-excellent").textContent =
+          summary.excellent || 0;
+        document.getElementById("rel-good").textContent = summary.good || 0;
+        document.getElementById("rel-fair").textContent = summary.fair || 0;
+        document.getElementById("rel-poor").textContent = summary.poor || 0;
+
+        // Build table
+        const tbody = document.getElementById("reliability-table");
+        tbody.innerHTML = "";
+
+        if (!data.models || data.models.length === 0) {
+          tbody.innerHTML =
+            '<tr><td colspan="7" class="text-center py-4 text-gray-500">No models found</td></tr>';
+          return;
+        }
+
+        // Sort by score descending
+        const sortedModels = [...data.models].sort(
+          (a, b) => (b.score || 0) - (a.score || 0)
+        );
+
+        for (const model of sortedModels) {
+          const row = document.createElement("tr");
+          row.className = "border-b hover:bg-gray-50";
+
+          const ratingClass = getRatingClass(model.rating);
+
+          // Trading simulation metrics (mimics real trading)
+          const tradingAccuracy = model.trading_accuracy;
+          const winRate = model.win_rate;
+          const totalTrades = model.total_trades;
+          const needsBacktest = model.needs_backtest;
+
+          row.innerHTML = `
+            <td class="px-3 py-2 font-medium">${model.pair} ${
+            model.timeframe
+          }</td>
+            <td class="px-3 py-2 text-center font-bold ${ratingClass}">${
+            model.score ? model.score.toFixed(1) : "--"
+          }</td>
+            <td class="px-3 py-2 text-center">
+              <span class="px-2 py-1 rounded text-xs ${ratingClass} bg-opacity-20">${
+            model.rating || "Unknown"
+          }</span>
+            </td>
+            <td class="px-3 py-2 text-center font-semibold ${
+              tradingAccuracy != null && tradingAccuracy >= 60
+                ? "text-green-600"
+                : tradingAccuracy != null && tradingAccuracy >= 50
+                ? "text-yellow-600"
+                : "text-red-500"
+            }">${
+            tradingAccuracy != null
+              ? tradingAccuracy.toFixed(1) + "%"
+              : needsBacktest
+              ? "Run backtest"
+              : "--"
+          }</td>
+            <td class="px-3 py-2 text-center">${
+              winRate != null ? winRate.toFixed(1) + "%" : "--"
+            }</td>
+            <td class="px-3 py-2 text-center text-gray-600">${
+              totalTrades != null ? totalTrades : "--"
+            }</td>
+            <td class="px-3 py-2 text-center">
+              <button onclick="runBacktest('${model.pair}', '${
+            model.timeframe
+          }')" 
+                      class="px-2 py-1 bg-purple-100 text-purple-700 rounded text-xs hover:bg-purple-200">
+                🧪 Backtest
+              </button>
+            </td>
+          `;
+          tbody.appendChild(row);
+        }
+      }
+
+      function getRatingClass(rating) {
+        switch (rating) {
+          case "Excellent":
+            return "text-green-600";
+          case "Good":
+            return "text-blue-600";
+          case "Fair":
+            return "text-yellow-600";
+          case "Poor":
+            return "text-red-600";
+          default:
+            return "text-gray-600";
+        }
+      }
+
+      async function runBacktest(pair, timeframe) {
+        const statusEl = document.getElementById("backtest-status");
+        statusEl.textContent = `Running backtest for ${pair} ${timeframe}...`;
+
+        try {
+          const res = await fetch(
+            `${API_BASE}/api/models/${pair}/${timeframe}/backtest`,
+            {
+              method: "POST",
+            }
+          );
+          const data = await res.json();
+
+          if (data.error) {
+            statusEl.innerHTML = `<span class="text-red-600">❌ ${data.error}</span>`;
+          } else {
+            const acc = data.backtest_results?.accuracy || 0;
+            statusEl.innerHTML = `<span class="text-green-600">✅ Backtest complete! Accuracy: ${(
+              acc * 100
+            ).toFixed(1)}%</span>`;
+            fetchReliability(); // Refresh table
+          }
+        } catch (e) {
+          statusEl.innerHTML = `<span class="text-red-600">❌ Error: ${e.message}</span>`;
+        }
+      }
+
+      async function runBacktestAll() {
+        const statusEl = document.getElementById("backtest-status");
+        const btn = document.getElementById("backtest-all-btn");
+        btn.disabled = true;
+        btn.textContent = "⏳ Running...";
+
+        const models = [];
+        for (const pair of PAIRS) {
+          for (const tf of ["H1", "H4", "D1"]) {
+            models.push({ pair, timeframe: tf });
+          }
+        }
+
+        let completed = 0;
+        let failed = 0;
+
+        for (const m of models) {
+          statusEl.textContent = `Backtesting ${m.pair} ${m.timeframe}... (${
+            completed + 1
+          }/${models.length})`;
+          try {
+            const res = await fetch(
+              `${API_BASE}/api/models/${m.pair}/${m.timeframe}/backtest`,
+              {
+                method: "POST",
+              }
+            );
+            const data = await res.json();
+            if (data.error) failed++;
+            else completed++;
+          } catch (e) {
+            failed++;
+          }
+        }
+
+        btn.disabled = false;
+        btn.textContent = "🧪 Run Backtest All";
+        statusEl.innerHTML = `<span class="text-green-600">✅ Completed: ${completed} successful, ${failed} failed</span>`;
+        fetchReliability(); // Refresh table
+      }
+
+      // Initial load
+      fetchStatus();
+      fetchModelsInfo();
+      fetchReliability();
+
+      // Auto-refresh every 30 seconds
+      setInterval(fetchStatus, 30000);
+      setInterval(fetchModelsInfo, 60000);
+      setInterval(fetchReliability, 60000);
+    </script>
+  </body>
+</html>

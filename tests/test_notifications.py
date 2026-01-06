@@ -1,0 +1,84 @@
+"""
+Tests for the notification module
+"""
+import pytest
+from unittest.mock import AsyncMock, patch, MagicMock
+from datetime import datetime
+
+from app.schemas import Signal, SignalSide, ConfidenceLevel, MarketHealth
+
+
+def create_mock_signal() -> Signal:
+    """Create a mock signal for testing"""
+    return Signal(
+        id="test123",
+        pair="EURUSD",
+        timeframe="H1",
+        side=SignalSide.LONG,
+        confidence=0.85,
+        confidence_level=ConfidenceLevel.HIGH,
+        entry_price=1.1000,
+        stop_loss=1.0950,
+        take_profit=1.1100,
+        take_profit_levels=[
+            {"r": 1.0, "price": 1.1050, "size": 0.33},
+            {"r": 2.0, "price": 1.1100, "size": 0.33}
+        ],
+        risk_reward_ratio=2.0,
+        position_size=0.5,
+        market_health=MarketHealth(
+            score=75,
+            trend_strength=0.6,
+            volatility="normal",
+            momentum="bullish",
+            recommendation="Good conditions"
+        ),
+        rationale=["Test signal", "ML confidence: 85%"],
+        created_at=datetime.now(),
+        notified=False
+    )
+
+
+class TestTelegramNotifier:
+    """Tests for Telegram notification"""
+    
+    def test_format_message(self):
+        from app.notifications.telegram import TelegramNotifier
+        
+        notifier = TelegramNotifier()
+        signal = create_mock_signal()
+        
+        message = notifier._format_signal_message(signal)
+        
+        assert "EUR/USD" in message
+        assert "BUY" in message
+        assert "1.1000" in message
+    
+    @pytest.mark.asyncio
+    async def test_not_configured(self):
+        from app.notifications.telegram import TelegramNotifier
+        
+        notifier = TelegramNotifier()
+        # Without credentials, should return False
+        result = await notifier.connect()
+        
+        # Will fail if not configured
+        assert notifier.is_configured == False or result == False
+    
+    def test_signal_message_format(self):
+        from app.notifications.telegram import TelegramNotifier
+        
+        notifier = TelegramNotifier()
+        signal = create_mock_signal()
+        
+        message = notifier._format_signal_message(signal)
+        
+        # Check key elements are present
+        assert "TRADING SIGNAL" in message
+        assert "Entry" in message
+        assert "Stop Loss" in message
+        assert "Take Profit" in message
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

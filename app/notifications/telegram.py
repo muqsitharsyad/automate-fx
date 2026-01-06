@@ -1,0 +1,336 @@
+"""
+Telegram Notifier Module - Send trading signals to Telegram
+"""
+import asyncio
+import aiohttp
+from typing import Optional
+from datetime import datetime
+from loguru import logger
+
+try:
+    from telegram import Bot
+    from telegram.error import TelegramError
+    HAS_TELEGRAM = True
+except ImportError:
+    HAS_TELEGRAM = False
+    logger.warning("python-telegram-bot not installed")
+
+from ..config import get_settings, PAIR_NAMES
+from ..schemas import Signal, SignalSide, ConfidenceLevel
+
+
+class TelegramNotifier:
+    """Send notifications to Telegram"""
+    
+    def __init__(self):
+        self.settings = get_settings()
+        self._bot: Optional[Bot] = None
+        self._connected = False
+        self._http_fallback = False
+    
+    @property
+    def is_configured(self) -> bool:
+        """Check if Telegram is configured"""
+        token = self.settings.TELEGRAM_BOT_TOKEN
+        chat_id = self.settings.TELEGRAM_CHAT_ID
+        # Validate token format (should be like "123456789:ABCdefGHIjklMNOpqrsTUVwxyz")
+        if not token or not chat_id:
+            return False
+        if token == "your_bot_token_here" or chat_id == "your_chat_id_here":
+            return False
+        return True
+    
+    async def connect(self) -> bool:
+        """Initialize Telegram bot connection"""
+        if not self.is_configured:
+            logger.warning("Telegram not configured. Please set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
+            return False
+        
+        # Always use HTTP API for stability (no pool timeout issues)
+        try:
+            url = f"https://api.telegram.org/bot{self.settings.TELEGRAM_BOT_TOKEN}/getMe"
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    data = await resp.json()
+                    if data.get("ok"):
+                        username = data.get("result", {}).get("username", "unknown")
+                        logger.info(f"Connected to Telegram bot: @{username}")
+                        self._connected = True
+                        self._http_fallback = True  # Always use HTTP
+                        return True
+                    else:
+                        error_msg = data.get("description", "Unknown error")
+                        logger.error(f"Telegram API error: {error_msg}")
+                        return False
+        except aiohttp.ClientConnectorError as e:
+            logger.error(f"Failed to connect to Telegram (network issue): {type(e).__name__}: {e}")
+            self._connected = False
+            return False
+        except asyncio.TimeoutError:
+            logger.error("Failed to connect to Telegram: Connection timeout")
+            self._connected = False
+            return False
+        except Exception as e:
+            error_msg = str(e) if str(e) else type(e).__name__
+            logger.error(f"Failed to connect to Telegram: {error_msg}")
+            self._connected = False
+            return False
+    
+    def _format_signal_message(self, signal: Signal) -> str:
+        """Format signal as clean, mobile-friendly Telegram message"""
+        pair_name = PAIR_NAMES.get(signal.pair, signal.pair)
+        
+        # Direction
+        if signal.side == SignalSide.LONG:
+            direction = "🟢 BUY"
+        elif signal.side == SignalSide.SHORT:
+            direction = "🔴 SELL"
+        else:
+            direction = "⚪ WAIT"
+        
+        # Confidence stars
+        if signal.confidence >= 0.85:
+            stars = "⭐⭐⭐"
+        elif signal.confidence >= 0.75:
+            stars = "⭐⭐"
+        else:
+            stars = "⭐"
+        
+        # Format prices
+        decimals = 3 if 'JPY' in signal.pair else 5
+        if signal.pair == 'XAUUSD':
+            decimals = 2
+        
+        entry = f"{signal.entry_price:.{decimals}f}"
+        entry_min = f"{signal.entry_zone_min:.{decimals}f}" if signal.entry_zone_min else entry
+        entry_max = f"{signal.entry_zone_max:.{decimals}f}" if signal.entry_zone_max else entry
+        sl = f"{signal.stop_loss:.{decimals}f}" if signal.stop_loss else "-"
+        tp1 = f"{signal.take_profit_1:.{decimals}f}" if signal.take_profit_1 else "-"
+        tp2 = f"{signal.take_profit_2:.{decimals}f}" if signal.take_profit_2 else "-"
+        tp3 = f"{signal.take_profit_3:.{decimals}f}" if signal.take_profit_3 else "-"
+        
+        # Pip calculations
+        pip_val = signal.pip_value if signal.pip_value else 0.0001
+        tp1_pips = abs(signal.take_profit_1 - signal.entry_price) / pip_val if signal.take_profit_1 else 0
+        tp2_pips = abs(signal.take_profit_2 - signal.entry_price) / pip_val if signal.take_profit_2 else 0
+        tp3_pips = abs(signal.take_profit_3 - signal.entry_price) / pip_val if signal.take_profit_3 else 0
+        
+        # Timeframe type
+        tf_type = {'H1': 'Intraday', 'H4': 'Swing', 'D1': 'Position'}.get(signal.timeframe, 'Trade')
+        
+        # Valid until - show actual time with AM/PM format
+        validity = ""
+        if signal.valid_until:
+            validity = signal.valid_until.strftime("%I:%M %p")
+        
+        # Build clean message
+        message = f"""
+{direction} *{pair_name}* | {signal.timeframe} | {tf_type}
+━━━━━━━━━━━━━━━━━━━━
+
+📍 *Entry:* `{entry}`
+   └ Zone: `{entry_min}` - `{entry_max}`
+🛑 *SL:* `{sl}` ({signal.sl_pips:.0f} pips)
+
+🎯 *TP1:* `{tp1}` (+{tp1_pips:.0f} pips) → 33%
+🎯 *TP2:* `{tp2}` (+{tp2_pips:.0f} pips) → 33%
+🎯 *TP3:* `{tp3}` (+{tp3_pips:.0f} pips) → 34%
+
+━━━━━━━━━━━━━━━━━━━━
+📊 *R:R* 1:{signal.risk_reward_ratio:.1f} | *Conf:* {signal.confidence:.0%} {stars}
+💰 *Lot:* {signal.position_size:.2f} | *Risk:* ${signal.potential_loss:.0f}
+"""
+
+        # Add trend info if available
+        if signal.technical_analysis:
+            ta = signal.technical_analysis
+            trend_icon = "📈" if ta.trend_direction == "bullish" else ("📉" if ta.trend_direction == "bearish" else "➡️")
+            message += f"📈 *Trend:* {ta.trend_direction.title()} ({ta.trend_strength})\n"
+        
+        # Add key patterns if any
+        if signal.candlestick_patterns:
+            patterns = [p.name for p in signal.candlestick_patterns[:2]]
+            if patterns:
+                message += f"🕯 *Pattern:* {', '.join(patterns)}\n"
+        
+        # Add top reasons (max 3)
+        if signal.rationale:
+            reasons = [r.replace('✓ ', '').replace('📈 ', '').replace('📉 ', '') for r in signal.rationale[2:5]]
+            if reasons:
+                message += f"\n💡 *Reasons:*\n"
+                for r in reasons:
+                    message += f"• {r}\n"
+        
+        # Footer
+        message += f"""
+━━━━━━━━━━━━━━━━━━━━
+⏱ Valid: {validity} | ID: `{signal.id}`
+
+_Move SL → BE after TP1_
+_⚠️ Not financial advice_
+"""
+        
+        return message
+    
+    async def _send_via_http(self, message: str, parse_mode: str = 'Markdown') -> bool:
+        """Send message via HTTP API fallback"""
+        try:
+            url = f"https://api.telegram.org/bot{self.settings.TELEGRAM_BOT_TOKEN}/sendMessage"
+            data = {
+                'chat_id': self.settings.TELEGRAM_CHAT_ID,
+                'text': message,
+                'parse_mode': parse_mode
+            }
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, json=data) as resp:
+                    result = await resp.json()
+                    if result.get("ok"):
+                        return True
+                    else:
+                        logger.error(f"HTTP send failed: {result.get('description')}")
+                        return False
+        except Exception as e:
+            logger.error(f"HTTP fallback send error: {e}")
+            return False
+    
+    async def send_signal(self, signal: Signal) -> bool:
+        """Send signal notification to Telegram"""
+        if not self._connected:
+            await self.connect()
+        
+        if not self._connected:
+            logger.warning("Telegram not connected, skipping notification")
+            return False
+        
+        # Only send for actionable signals with good confidence
+        if signal.side in [SignalSide.NONE, SignalSide.WAIT]:
+            logger.debug(f"Skipping notification for {signal.side.value} signal")
+            return False
+        
+        if signal.confidence < self.settings.MIN_CONFIDENCE:
+            logger.debug(f"Skipping notification, confidence {signal.confidence:.2%} below threshold")
+            return False
+        
+        message = self._format_signal_message(signal)
+        
+        # Use HTTP fallback if needed
+        if self._http_fallback:
+            success = await self._send_via_http(message)
+        else:
+            try:
+                await self._bot.send_message(
+                    chat_id=self.settings.TELEGRAM_CHAT_ID,
+                    text=message,
+                    parse_mode='Markdown'
+                )
+                success = True
+            except TelegramError as e:
+                logger.error(f"Failed to send Telegram message: {e}")
+                success = False
+            except Exception as e:
+                logger.error(f"Unexpected error sending Telegram message: {e}")
+                success = False
+        
+        if success:
+            logger.info(f"Telegram notification sent for {signal.pair} {signal.side.value}")
+        return success
+    
+    async def send_message(self, message: str) -> bool:
+        """Send a custom message to Telegram"""
+        if not self._connected:
+            await self.connect()
+        
+        if not self._connected:
+            return False
+        
+        # Use HTTP fallback if needed
+        if self._http_fallback:
+            return await self._send_via_http(message)
+        
+        try:
+            await self._bot.send_message(
+                chat_id=self.settings.TELEGRAM_CHAT_ID,
+                text=message,
+                parse_mode='Markdown'
+            )
+            return True
+        except Exception as e:
+            logger.error(f"Failed to send message: {e}")
+            return False
+    
+    async def send_startup_message(self) -> bool:
+        """Send startup notification"""
+        message = """
+🚀 *Automate Analysis Forex Started*
+
+✅ System is now monitoring:
+• EUR/USD
+• GBP/USD
+• USD/JPY
+• AUD/USD
+• USD/CAD
+• USD/CHF
+• XAU/USD
+
+📊 Real-time analysis active
+🔔 Notifications enabled
+
+_Monitoring interval: {interval}s_
+_Min confidence: {confidence:.0%}_
+""".format(
+            interval=self.settings.MONITOR_INTERVAL_SECONDS,
+            confidence=self.settings.MIN_CONFIDENCE
+        )
+        
+        return await self.send_message(message)
+    
+    async def send_daily_summary(self, signals_today: list) -> bool:
+        """Send daily summary of signals"""
+        if not signals_today:
+            message = "📊 *Daily Summary*\n\nNo trading signals today."
+        else:
+            message = f"📊 *Daily Summary*\n\n"
+            message += f"Total signals: {len(signals_today)}\n\n"
+            
+            for signal in signals_today[:10]:
+                emoji = "🟢" if signal.side == SignalSide.LONG else "🔴"
+                message += f"{emoji} {signal.pair} {signal.side.value} ({signal.confidence:.0%})\n"
+        
+        return await self.send_message(message)
+    
+    async def test_connection(self) -> dict:
+        """Test Telegram connection and return status"""
+        result = {
+            'configured': self.is_configured,
+            'connected': False,
+            'bot_username': None,
+            'error': None
+        }
+        
+        if not self.is_configured:
+            result['error'] = "Telegram not configured"
+            return result
+        
+        try:
+            connected = await self.connect()
+            result['connected'] = connected
+            
+            if connected and self._bot:
+                me = await self._bot.get_me()
+                result['bot_username'] = me.username
+                
+                # Send test message
+                await self.send_message("✅ *Test Message*\n\nTelegram connection successful!")
+        except Exception as e:
+            result['error'] = str(e)
+        
+        return result
+
+
+# Global instance
+telegram_notifier = TelegramNotifier()
+
+
+async def send_signal_notification(signal: Signal) -> bool:
+    """Convenience function to send signal notification"""
+    return await telegram_notifier.send_signal(signal)
