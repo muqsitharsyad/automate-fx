@@ -16,6 +16,7 @@ from ..schemas import Signal, SignalSide, MonitorStatus
 from ..signals.generator import signal_generator
 from ..notifications.telegram import telegram_notifier, send_signal_notification
 from ..data.fetcher import data_fetcher
+from ..trading import mt5_trader
 
 
 # File path for persisting active signals
@@ -269,6 +270,17 @@ class MarketMonitor:
                     
                     # Persist active signals to disk
                     self._save_active_signals()
+                    
+                    # Execute MT5 auto trade if enabled
+                    if self.settings.MT5_AUTO_TRADE:
+                        try:
+                            trade_result = await mt5_trader.execute_signal(signal)
+                            if trade_result.get('success'):
+                                logger.info(f"🤖 MT5 Auto trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
+                            else:
+                                logger.warning(f"MT5 trade failed: {trade_result.get('error')}")
+                        except Exception as e:
+                            logger.error(f"MT5 auto trade error: {e}")
         
         except Exception as e:
             logger.error(f"Error analyzing {pair}: {e}")
@@ -358,6 +370,14 @@ class MarketMonitor:
         if telegram_notifier._connected:
             await telegram_notifier.send_startup_message()
         
+        # Initialize MT5 if auto-trading is enabled
+        if self.settings.MT5_AUTO_TRADE:
+            mt5_connected = await mt5_trader.connect()
+            if mt5_connected:
+                logger.info("🤖 MT5 Auto Trading enabled and connected")
+            else:
+                logger.warning("⚠️ MT5 Auto Trading enabled but connection failed")
+        
         # Check and retrain outdated models at startup
         await self._check_and_retrain_outdated_models()
         
@@ -402,6 +422,11 @@ class MarketMonitor:
         if self.scheduler:
             self.scheduler.shutdown(wait=False)
             self.scheduler = None
+        
+        # Disconnect MT5 if connected
+        if self.settings.MT5_AUTO_TRADE:
+            mt5_trader.disconnect()
+            logger.info("MT5 disconnected")
         
         self.is_running = False
         logger.info("Market Monitor stopped")

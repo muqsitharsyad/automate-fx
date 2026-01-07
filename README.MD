@@ -108,6 +108,29 @@ RISK_PER_TRADE=0.01
 > ⚠️ **Note**: This project uses TA-Lib for accurate technical analysis calculations.
 > The wheel file `ta_lib-0.6.3-cp311-cp311-win_amd64.whl` is included in the project.
 
+## MT5 Auto Trading (New!)
+
+The system now supports automatic trading via MetaTrader 5:
+
+- **Auto Entry** - Automatically open trades when high-confidence signals detected
+- **Partial Close** - Close 33% at TP1, 33% at TP2, 34% at TP3
+- **Auto Breakeven** - Move SL to breakeven after TP1 hit
+- **Trailing Stop** - Dynamic trailing stop after breakeven
+
+### MT5 Configuration
+
+Add to your `.env` file:
+
+```env
+MT5_AUTO_TRADE=true
+MT5_PARTIAL_CLOSE=true
+MT5_TRAILING_STOP=true
+MT5_TRAILING_STOP_PIPS=20
+MT5_LOT_SIZE=0.01
+```
+
+> ⚠️ **Note**: Requires MetaTrader 5 terminal installed and running on the same PC.
+
 ## Model Training
 
 The system uses an ensemble of:
@@ -121,15 +144,27 @@ Models are retrained automatically every 6 hours.
 
 ## Storage
 
-- `data/` - Cached market data
-- `models/` - Trained ML models
+- `data/` - Active signals, MT5 trade data
+- `models/` - Trained ML models (\*.joblib)
 - `logs/` - Application logs
-- `history/` - Signal history
+- `history/` - Trade history, partial closes, signal history
+- `catboost_info/` - CatBoost training artifacts
+
+## Dashboard Features
+
+- **Monitor Status** - Start/stop monitoring, view uptime
+- **Trading Signals** - Real-time signals with confidence levels
+- **Active Positions** - Live view of open MT5 positions with TP levels
+- **Trading Statistics** - Win rate, realized/floating P/L, TP hits
+- **Signal History** - Historical signal records
+- **Model Training** - Train/retrain models per pair
+- **Model Reliability** - Backtest results and accuracy metrics
 
 ## Requirements
 
 - Python 3.11+ (required for TA-Lib wheel compatibility)
 - TA-Lib 0.6.3 (included wheel file, installed automatically)
+- MetaTrader 5 terminal (optional, for auto trading)
 - Internet connection for market data
 - Telegram Bot (for notifications)
 

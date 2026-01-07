@@ -1,0 +1,849 @@
+"""
+MT5 Auto Trading Module
+
+Features:
+- Auto connect to MT5
+- Auto entry when signal generated
+- Set SL & TP from signal
+- Move SL to breakeven after TP1 hit
+- Partial close at each TP level
+- Trailing stop after breakeven
+- Close all positions
+"""
+
+import asyncio
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, Dict, List, Tuple
+from loguru import logger
+
+try:
+    import MetaTrader5 as mt5
+    MT5_AVAILABLE = True
+except ImportError:
+    MT5_AVAILABLE = False
+    logger.warning("MetaTrader5 library not installed. Run: pip install MetaTrader5")
+
+from ..config import Settings, DATA_DIR, HISTORY_DIR
+from ..schemas import Signal, SignalSide
+
+# File to persist trade info
+TRADES_FILE = DATA_DIR / "mt5_trades.json"
+PARTIAL_CLOSES_FILE = HISTORY_DIR / "partial_closes.json"
+TRADE_HISTORY_FILE = HISTORY_DIR / "trade_history.json"
+
+
+class MT5Trader:
+    """MT5 Auto Trading Handler"""
+    
+    def __init__(self):
+        self.settings = Settings()
+        self.connected = False
+        self.account_info = None
+        self.magic_number = 202601  # Unique ID for our trades
+        self._position_monitor_task = None
+        self._running = False
+        
+        # TP distribution (33%, 33%, 34%)
+        self.tp_distribution = [0.33, 0.33, 0.34]
+        
+    def is_available(self) -> bool:
+        """Check if MT5 library is available"""
+        return MT5_AVAILABLE
+    
+    async def connect(self) -> bool:
+        """Connect to MT5 terminal"""
+        if not MT5_AVAILABLE:
+            logger.error("MetaTrader5 library not available")
+            return False
+        
+        # Check if MT5 settings are configured
+        if not self.settings.MT5_ACCOUNT:
+            logger.warning("MT5 account not configured. Set MT5_ACCOUNT in .env")
+            return False
+        
+        # Initialize MT5
+        if not mt5.initialize():
+            logger.error(f"MT5 initialize failed: {mt5.last_error()}")
+            return False
+        
+        # Login to account
+        authorized = mt5.login(
+            login=self.settings.MT5_ACCOUNT,
+            password=self.settings.MT5_PASSWORD,
+            server=self.settings.MT5_SERVER
+        )
+        
+        if not authorized:
+            logger.error(f"MT5 login failed: {mt5.last_error()}")
+            mt5.shutdown()
+            return False
+        
+        self.account_info = mt5.account_info()
+        self.connected = True
+        
+        # Load persisted trades
+        self._load_trades()
+        
+        logger.info(f"✅ Connected to MT5: {self.account_info.name} (Balance: ${self.account_info.balance:.2f})")
+        
+        # Start position monitor
+        await self.start_position_monitor()
+        
+        return True
+    
+    def disconnect(self):
+        """Disconnect from MT5"""
+        # Stop position monitor
+        if self._running:
+            self._running = False
+            if self._position_monitor_task:
+                self._position_monitor_task.cancel()
+        
+        if MT5_AVAILABLE and self.connected:
+            mt5.shutdown()
+            self.connected = False
+            logger.info("Disconnected from MT5")
+    
+    def get_account_info(self) -> Optional[Dict]:
+        """Get current account information"""
+        if not self.connected:
+            return None
+        
+        info = mt5.account_info()
+        if info is None:
+            return None
+        
+        return {
+            "login": info.login,
+            "name": info.name,
+            "balance": info.balance,
+            "equity": info.equity,
+            "margin": info.margin,
+            "free_margin": info.margin_free,
+            "leverage": info.leverage,
+            "profit": info.profit,
+            "server": info.server
+        }
+    
+    def _get_symbol_info(self, pair: str) -> Optional[object]:
+        """Get symbol info, handling broker-specific symbol names"""
+        # Try original symbol first
+        symbol_info = mt5.symbol_info(pair)
+        if symbol_info is not None:
+            return symbol_info
+        
+        # Try with 'm' suffix (micro lots - common for Exness)
+        symbol_info = mt5.symbol_info(f"{pair}m")
+        if symbol_info is not None:
+            return symbol_info
+        
+        # Try with '.s' suffix (some brokers)
+        symbol_info = mt5.symbol_info(f"{pair}.s")
+        if symbol_info is not None:
+            return symbol_info
+        
+        # Try with 'pro' suffix
+        symbol_info = mt5.symbol_info(f"{pair}pro")
+        if symbol_info is not None:
+            return symbol_info
+        
+        return None
+    
+    def _normalize_volume(self, symbol: str, volume: float) -> float:
+        """Normalize volume to broker's requirements"""
+        symbol_info = self._get_symbol_info(symbol)
+        if symbol_info is None:
+            return volume
+        
+        min_lot = symbol_info.volume_min
+        max_lot = symbol_info.volume_max
+        lot_step = symbol_info.volume_step
+        
+        # Round to lot step
+        volume = round(volume / lot_step) * lot_step
+        
+        # Clamp to min/max
+        volume = max(min_lot, min(max_lot, volume))
+        
+        return round(volume, 2)
+    
+    async def execute_signal(self, signal: Signal) -> Dict:
+        """Execute a trade based on signal"""
+        if not self.connected:
+            logger.warning("MT5 not connected, cannot execute trade")
+            return {"success": False, "error": "MT5 not connected"}
+        
+        if signal.side not in [SignalSide.LONG, SignalSide.SHORT]:
+            return {"success": False, "error": "Invalid signal side"}
+        
+        # Check if auto-trading is enabled
+        if not self.settings.MT5_AUTO_TRADE:
+            logger.info(f"Auto-trade disabled. Signal: {signal.pair} {signal.side.value}")
+            return {"success": False, "error": "Auto-trading is disabled"}
+        
+        # Get symbol info
+        symbol_info = self._get_symbol_info(signal.pair)
+        if symbol_info is None:
+            logger.error(f"Symbol {signal.pair} not found in MT5")
+            return {"success": False, "error": f"Symbol {signal.pair} not found"}
+        
+        symbol = symbol_info.name
+        
+        # Ensure symbol is enabled for trading
+        if not mt5.symbol_select(symbol, True):
+            logger.error(f"Failed to select symbol {symbol}")
+            return {"success": False, "error": f"Failed to select symbol {symbol}"}
+        
+        # Determine order type
+        if signal.side == SignalSide.LONG:
+            order_type = mt5.ORDER_TYPE_BUY
+            price = mt5.symbol_info_tick(symbol).ask
+        else:
+            order_type = mt5.ORDER_TYPE_SELL
+            price = mt5.symbol_info_tick(symbol).bid
+        
+        # Calculate volume
+        volume = self._normalize_volume(symbol, signal.position_size)
+        if volume <= 0:
+            volume = self._normalize_volume(symbol, 0.01)  # Minimum lot
+        
+        # Prepare order request
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": symbol,
+            "volume": volume,
+            "type": order_type,
+            "price": price,
+            "sl": signal.stop_loss,
+            "tp": signal.take_profit_1,  # First TP target
+            "magic": self.magic_number,
+            "comment": f"Signal {signal.id}",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+        
+        # Send order
+        result = mt5.order_send(request)
+        
+        if result is None:
+            logger.error(f"Order send failed: {mt5.last_error()}")
+            return {"success": False, "error": str(mt5.last_error())}
+        
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            logger.error(f"Order failed: {result.retcode} - {result.comment}")
+            return {"success": False, "error": result.comment, "retcode": result.retcode}
+        
+        logger.info(f"✅ Trade executed: {signal.pair} {signal.side.value} {volume} lots @ {result.price}")
+        logger.info(f"   SL: {signal.stop_loss}, TP1: {signal.take_profit_1}")
+        logger.info(f"   Ticket: {result.order}")
+        
+        # Store trade info for management
+        await self._store_trade_info(result.order, signal)
+        
+        return {
+            "success": True,
+            "ticket": result.order,
+            "symbol": symbol,
+            "side": signal.side.value,
+            "volume": volume,
+            "price": result.price,
+            "sl": signal.stop_loss,
+            "tp": signal.take_profit_1
+        }
+    
+    def _save_trades(self):
+        """Save trades to file for persistence across restarts"""
+        try:
+            with open(TRADES_FILE, 'w') as f:
+                json.dump(self._trades, f, indent=2, default=str)
+            logger.debug(f"Saved {len(self._trades)} trades to {TRADES_FILE}")
+        except Exception as e:
+            logger.error(f"Failed to save trades: {e}")
+    
+    def _load_trades(self):
+        """Load trades from file on startup"""
+        self._trades = {}
+        try:
+            if TRADES_FILE.exists():
+                with open(TRADES_FILE, 'r') as f:
+                    loaded = json.load(f)
+                    # Convert string keys back to int (JSON only supports string keys)
+                    self._trades = {int(k): v for k, v in loaded.items()}
+                logger.info(f"Loaded {len(self._trades)} trades from {TRADES_FILE}")
+        except Exception as e:
+            logger.error(f"Failed to load trades: {e}")
+            self._trades = {}
+    
+    async def _store_trade_info(self, ticket: int, signal: Signal):
+        """Store trade info for position management"""
+        # Store in a simple dict for now (could be persisted to file/db)
+        if not hasattr(self, '_trades'):
+            self._trades = {}
+        
+        self._trades[ticket] = {
+            "signal_id": signal.id,
+            "pair": signal.pair,
+            "side": signal.side.value,
+            "entry_price": signal.entry_price,
+            "stop_loss": signal.stop_loss,
+            "tp1": signal.take_profit_1,
+            "tp2": signal.take_profit_2,
+            "tp3": signal.take_profit_3,
+            "tp1_hit": False,
+            "tp2_hit": False,
+            "tp3_hit": False,
+            "breakeven_set": False,
+            "opened_at": datetime.now().isoformat()
+        }
+        
+        # Persist to file
+        self._save_trades()
+    
+    def get_open_positions(self) -> List[Dict]:
+        """Get all open positions for our magic number"""
+        if not self.connected:
+            return []
+        
+        positions = mt5.positions_get()
+        if positions is None:
+            return []
+        
+        our_positions = []
+        for pos in positions:
+            if pos.magic == self.magic_number:
+                our_positions.append({
+                    "ticket": pos.ticket,
+                    "symbol": pos.symbol,
+                    "type": "buy" if pos.type == 0 else "sell",
+                    "volume": pos.volume,
+                    "price_open": pos.price_open,
+                    "price_current": pos.price_current,
+                    "sl": pos.sl,
+                    "tp": pos.tp,
+                    "profit": pos.profit,
+                    "comment": pos.comment
+                })
+        
+        return our_positions
+    
+    def get_positions(self) -> List[Dict]:
+        """Alias for get_open_positions"""
+        return self.get_open_positions()
+    
+    def get_status(self) -> Dict:
+        """Get MT5 connection status and account info"""
+        if not MT5_AVAILABLE:
+            return {
+                "enabled": True,
+                "connected": False,
+                "error": "MetaTrader5 library not installed"
+            }
+        
+        if not self.connected:
+            return {
+                "enabled": True,
+                "connected": False,
+                "message": "Not connected to MT5"
+            }
+        
+        account = self.get_account_info()
+        positions = self.get_open_positions()
+        
+        return {
+            "enabled": True,
+            "connected": True,
+            "account": account,
+            "open_positions": len(positions),
+            "positions": positions,
+            "auto_breakeven": self.settings.MT5_AUTO_BREAKEVEN,
+            "partial_close": self.settings.MT5_PARTIAL_CLOSE,
+            "trailing_stop": self.settings.MT5_TRAILING_STOP,
+            "trailing_stop_pips": self.settings.MT5_TRAILING_STOP_PIPS
+        }
+    
+    async def move_to_breakeven(self, ticket: int) -> Dict:
+        """Manually move SL to breakeven for a position"""
+        if not self.connected:
+            return {"success": False, "error": "Not connected to MT5"}
+        
+        position = mt5.positions_get(ticket=ticket)
+        if position is None or len(position) == 0:
+            return {"success": False, "error": f"Position {ticket} not found"}
+        
+        pos = position[0]
+        is_buy = pos.type == 0
+        entry_price = pos.price_open
+        
+        # Get symbol info for point calculation
+        symbol_info = self._get_symbol_info(pos.symbol)
+        if symbol_info is None:
+            return {"success": False, "error": f"Symbol {pos.symbol} not found"}
+        
+        point = symbol_info.point
+        buffer_pips = 5  # 5 pips buffer
+        
+        if is_buy:
+            new_sl = entry_price + (buffer_pips * point * 10)
+        else:
+            new_sl = entry_price - (buffer_pips * point * 10)
+        
+        success = await self._modify_sl(ticket, new_sl)
+        
+        if success:
+            return {"success": True, "ticket": ticket, "new_sl": new_sl}
+        else:
+            return {"success": False, "error": "Failed to modify SL"}
+    
+    async def check_and_manage_positions(self):
+        """Check positions and manage TP/Breakeven"""
+        if not self.connected:
+            return
+        
+        positions = mt5.positions_get()
+        if positions is None or len(positions) == 0:
+            return
+        
+        for pos in positions:
+            if pos.magic != self.magic_number:
+                continue
+            
+            ticket = pos.ticket
+            
+            # Get stored trade info
+            if not hasattr(self, '_trades'):
+                self._trades = {}
+            
+            if ticket not in self._trades:
+                # Try to recover trade info from position
+                recovered = self._recover_trade_info(pos)
+                if recovered:
+                    self._trades[ticket] = recovered
+                    self._save_trades()
+                    logger.info(f"📋 Recovered trade info for {pos.symbol} ticket {ticket}")
+                else:
+                    continue
+            
+            trade_info = self._trades[ticket]
+            current_price = pos.price_current
+            is_buy = pos.type == 0
+            
+            # Check TP levels
+            await self._check_tp_levels(pos, trade_info, is_buy)
+            
+            # Check and set breakeven
+            await self._check_breakeven(pos, trade_info, is_buy)
+            
+            # Apply trailing stop (after breakeven is set)
+            await self._apply_trailing_stop(pos, trade_info, is_buy)
+    
+    def _recover_trade_info(self, position) -> Optional[Dict]:
+        """Try to recover trade info from an existing position"""
+        try:
+            symbol = position.symbol
+            is_buy = position.type == 0
+            entry_price = position.price_open
+            
+            # Get symbol info for pip calculation
+            symbol_info = self._get_symbol_info(symbol)
+            if symbol_info is None:
+                return None
+            
+            point = symbol_info.point
+            pip_multiplier = 10 if "JPY" not in symbol else 1
+            pip_value = point * pip_multiplier
+            
+            # Estimate TP levels based on typical pip distances
+            # Use 30, 60, 90 pips as default targets
+            if is_buy:
+                tp1 = entry_price + (30 * pip_value)
+                tp2 = entry_price + (60 * pip_value)
+                tp3 = entry_price + (90 * pip_value)
+            else:
+                tp1 = entry_price - (30 * pip_value)
+                tp2 = entry_price - (60 * pip_value)
+                tp3 = entry_price - (90 * pip_value)
+            
+            # Check if TPs are already hit based on current profit
+            current_price = position.price_current
+            if is_buy:
+                tp1_hit = current_price >= tp1
+                tp2_hit = current_price >= tp2
+            else:
+                tp1_hit = current_price <= tp1
+                tp2_hit = current_price <= tp2
+            
+            # Check if breakeven might be already set (SL >= entry for buy, SL <= entry for sell)
+            sl = position.sl
+            if is_buy:
+                breakeven_set = sl >= entry_price if sl > 0 else False
+            else:
+                breakeven_set = sl <= entry_price if sl > 0 else False
+            
+            recovered = {
+                "signal_id": f"recovered_{position.ticket}",
+                "pair": symbol,
+                "side": "buy" if is_buy else "sell",
+                "entry_price": entry_price,
+                "stop_loss": sl,
+                "tp1": tp1,
+                "tp2": tp2,
+                "tp3": tp3,
+                "tp1_hit": tp1_hit,
+                "tp2_hit": tp2_hit,
+                "tp3_hit": False,
+                "breakeven_set": breakeven_set,
+                "opened_at": datetime.now().isoformat(),
+                "recovered": True
+            }
+            
+            logger.info(f"📋 Recovered trade: {symbol} {'BUY' if is_buy else 'SELL'} @ {entry_price}, "
+                       f"TP1: {tp1:.5f}, TP2: {tp2:.5f}, TP3: {tp3:.5f}")
+            
+            return recovered
+            
+        except Exception as e:
+            logger.error(f"Failed to recover trade info: {e}")
+            return None
+    
+    async def _check_tp_levels(self, position, trade_info: Dict, is_buy: bool):
+        """Check if TP levels are hit and do partial close"""
+        current_price = position.price_current
+        entry_price = trade_info["entry_price"]
+        
+        # TP1 check
+        if not trade_info["tp1_hit"] and trade_info["tp1"]:
+            tp1_hit = (is_buy and current_price >= trade_info["tp1"]) or \
+                      (not is_buy and current_price <= trade_info["tp1"])
+            
+            if tp1_hit:
+                # Close 33% of position
+                close_volume = round(position.volume * self.tp_distribution[0], 2)
+                if close_volume >= 0.01:
+                    success, profit = await self._partial_close(position.ticket, close_volume, "TP1")
+                    if success:
+                        trade_info["tp1_hit"] = True
+                        trade_info["tp1_profit"] = profit
+                        self._save_trades()  # Persist change
+                        logger.info(f"🎯 TP1 hit for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
+        
+        # TP2 check
+        if trade_info["tp1_hit"] and not trade_info["tp2_hit"] and trade_info["tp2"]:
+            tp2_hit = (is_buy and current_price >= trade_info["tp2"]) or \
+                      (not is_buy and current_price <= trade_info["tp2"])
+            
+            if tp2_hit:
+                # Close another 33%
+                remaining = mt5.positions_get(ticket=position.ticket)
+                if remaining and len(remaining) > 0:
+                    close_volume = round(remaining[0].volume * 0.5, 2)  # Half of remaining
+                    if close_volume >= 0.01:
+                        success, profit = await self._partial_close(position.ticket, close_volume, "TP2")
+                        if success:
+                            trade_info["tp2_hit"] = True
+                            trade_info["tp2_profit"] = profit
+                            self._save_trades()  # Persist change
+                            logger.info(f"🎯 TP2 hit for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
+        
+        # TP3 - let it hit the TP set on position (remaining will close automatically)
+    
+    async def _check_breakeven(self, position, trade_info: Dict, is_buy: bool):
+        """Move SL to breakeven after TP1 is hit"""
+        if not trade_info["tp1_hit"] or trade_info["breakeven_set"]:
+            return
+        
+        entry_price = trade_info["entry_price"]
+        current_sl = position.sl
+        
+        # Add a few pips buffer for breakeven
+        symbol_info = self._get_symbol_info(position.symbol)
+        if symbol_info is None:
+            return
+        
+        point = symbol_info.point
+        buffer_pips = 5  # 5 pips buffer
+        
+        if is_buy:
+            new_sl = entry_price + (buffer_pips * point * 10)
+            if current_sl < new_sl:
+                success = await self._modify_sl(position.ticket, new_sl)
+                if success:
+                    trade_info["breakeven_set"] = True
+                    self._save_trades()  # Persist change
+                    logger.info(f"🔒 Breakeven set for {position.symbol} @ {new_sl}")
+        else:
+            new_sl = entry_price - (buffer_pips * point * 10)
+            if current_sl > new_sl or current_sl == 0:
+                success = await self._modify_sl(position.ticket, new_sl)
+                if success:
+                    trade_info["breakeven_set"] = True
+                    self._save_trades()  # Persist change
+                    logger.info(f"🔒 Breakeven set for {position.symbol} @ {new_sl}")
+    
+    async def _apply_trailing_stop(self, position, trade_info: Dict, is_buy: bool):
+        """Apply trailing stop after breakeven is set"""
+        # Only trail after breakeven is set
+        if not trade_info["breakeven_set"]:
+            return
+        
+        # Check if trailing stop is enabled
+        if not self.settings.MT5_TRAILING_STOP:
+            return
+        
+        current_price = position.price_current
+        current_sl = position.sl
+        entry_price = trade_info["entry_price"]
+        
+        # Get symbol info for pip calculation
+        symbol_info = self._get_symbol_info(position.symbol)
+        if symbol_info is None:
+            return
+        
+        point = symbol_info.point
+        trailing_pips = self.settings.MT5_TRAILING_STOP_PIPS
+        
+        # Calculate trailing distance in price
+        # For JPY pairs and XAUUSD, pip calculation is different
+        symbol_name = position.symbol.upper()
+        if "JPY" in symbol_name:
+            pip_value = point * 100  # JPY pairs: 1 pip = 0.01
+        elif "XAU" in symbol_name:
+            pip_value = point * 10  # Gold: 1 pip = 0.1
+        else:
+            pip_value = point * 10  # Standard pairs: 1 pip = 0.0001
+        
+        trailing_distance = trailing_pips * pip_value
+        
+        if is_buy:
+            # For buy: trail SL up as price goes up
+            # New SL = current_price - trailing_distance
+            new_sl = current_price - trailing_distance
+            
+            # Only move SL if:
+            # 1. New SL is higher than current SL (tightening the stop)
+            # 2. Price has moved enough in profit
+            profit_distance = current_price - entry_price
+            
+            if profit_distance > trailing_distance and new_sl > current_sl:
+                success = await self._modify_sl(position.ticket, new_sl)
+                if success:
+                    logger.info(f"📈 Trailing stop updated for {position.symbol}: SL {current_sl:.5f} → {new_sl:.5f}")
+        else:
+            # For sell: trail SL down as price goes down
+            # New SL = current_price + trailing_distance
+            new_sl = current_price + trailing_distance
+            
+            # Only move SL if:
+            # 1. New SL is lower than current SL (tightening the stop)
+            # 2. Price has moved enough in profit
+            profit_distance = entry_price - current_price
+            
+            if profit_distance > trailing_distance and (new_sl < current_sl or current_sl == 0):
+                success = await self._modify_sl(position.ticket, new_sl)
+                if success:
+                    logger.info(f"📈 Trailing stop updated for {position.symbol}: SL {current_sl:.5f} → {new_sl:.5f}")
+    
+    async def _partial_close(self, ticket: int, volume: float, reason: str = "") -> Tuple[bool, float]:
+        """Partially close a position. Returns (success, profit)"""
+        position = mt5.positions_get(ticket=ticket)
+        if position is None or len(position) == 0:
+            return False, 0.0
+        
+        pos = position[0]
+        
+        # Calculate profit for this partial close (proportional)
+        total_volume = pos.volume
+        total_profit = pos.profit
+        partial_profit = (volume / total_volume) * total_profit if total_volume > 0 else 0
+        
+        # Determine close order type (opposite of position)
+        if pos.type == 0:  # Buy position
+            order_type = mt5.ORDER_TYPE_SELL
+            price = mt5.symbol_info_tick(pos.symbol).bid
+        else:  # Sell position
+            order_type = mt5.ORDER_TYPE_BUY
+            price = mt5.symbol_info_tick(pos.symbol).ask
+        
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": pos.symbol,
+            "volume": volume,
+            "type": order_type,
+            "position": ticket,
+            "price": price,
+            "magic": self.magic_number,
+            "comment": f"Partial close {reason}",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+        
+        result = mt5.order_send(request)
+        
+        if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
+            logger.error(f"Partial close failed: {result.comment if result else 'Unknown error'}")
+            return False, 0.0
+        
+        # Record this partial close
+        self._record_partial_close(ticket, pos.symbol, reason, volume, price, partial_profit)
+        
+        return True, partial_profit
+    
+    def _record_partial_close(self, ticket: int, symbol: str, reason: str, volume: float, price: float, profit: float):
+        """Record partial close to history file"""
+        try:
+            # Get trade info
+            trade_info = self._trades.get(ticket, {})
+            
+            entry = {
+                "ticket": ticket,
+                "symbol": symbol,
+                "pair": trade_info.get("pair", symbol.replace("m", "")),
+                "side": trade_info.get("side", "unknown"),
+                "reason": reason,
+                "volume": volume,
+                "close_price": price,
+                "entry_price": trade_info.get("entry_price", 0),
+                "profit": profit,
+                "closed_at": datetime.now().isoformat(),
+                "type": "partial"
+            }
+            
+            # Load existing partial closes
+            partial_closes = []
+            if PARTIAL_CLOSES_FILE.exists():
+                try:
+                    with open(PARTIAL_CLOSES_FILE, 'r') as f:
+                        partial_closes = json.load(f)
+                except:
+                    pass
+            
+            partial_closes.append(entry)
+            
+            # Save
+            with open(PARTIAL_CLOSES_FILE, 'w') as f:
+                json.dump(partial_closes, f, indent=2)
+            
+            logger.info(f"💰 Recorded partial close: {symbol} {reason} profit=${profit:.2f}")
+            
+            # Also update trade info with realized profit
+            if ticket in self._trades:
+                if "realized_profit" not in self._trades[ticket]:
+                    self._trades[ticket]["realized_profit"] = 0
+                self._trades[ticket]["realized_profit"] += profit
+                self._save_trades()
+                
+        except Exception as e:
+            logger.error(f"Failed to record partial close: {e}")
+    
+    async def _modify_sl(self, ticket: int, new_sl: float) -> bool:
+        """Modify stop loss of a position"""
+        position = mt5.positions_get(ticket=ticket)
+        if position is None or len(position) == 0:
+            return False
+        
+        pos = position[0]
+        
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP,
+            "symbol": pos.symbol,
+            "position": ticket,
+            "sl": new_sl,
+            "tp": pos.tp,
+            "magic": self.magic_number,
+        }
+        
+        result = mt5.order_send(request)
+        
+        if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
+            logger.error(f"Modify SL failed: {result.comment if result else 'Unknown error'}")
+            return False
+        
+        return True
+    
+    async def close_position(self, ticket: int) -> Dict:
+        """Close a specific position"""
+        if not self.connected:
+            return {"success": False, "error": "Not connected to MT5"}
+        
+        position = mt5.positions_get(ticket=ticket)
+        if position is None or len(position) == 0:
+            return {"success": False, "error": f"Position {ticket} not found"}
+        
+        pos = position[0]
+        
+        if pos.type == 0:  # Buy
+            order_type = mt5.ORDER_TYPE_SELL
+            price = mt5.symbol_info_tick(pos.symbol).bid
+        else:  # Sell
+            order_type = mt5.ORDER_TYPE_BUY
+            price = mt5.symbol_info_tick(pos.symbol).ask
+        
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": pos.symbol,
+            "volume": pos.volume,
+            "type": order_type,
+            "position": ticket,
+            "price": price,
+            "magic": self.magic_number,
+            "comment": "Manual close",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+        
+        result = mt5.order_send(request)
+        
+        if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
+            logger.error(f"Close position failed: {result.comment if result else 'Unknown error'}")
+            return {"success": False, "error": result.comment if result else "Unknown error"}
+        
+        logger.info(f"✅ Position {ticket} closed")
+        return {"success": True, "ticket": ticket, "profit": pos.profit}
+    
+    async def close_all_positions(self) -> List[Dict]:
+        """Close all positions opened by this bot"""
+        positions = self.get_open_positions()
+        results = []
+        
+        for pos in positions:
+            result = await self.close_position(pos["ticket"])
+            results.append(result)
+        
+        closed = sum(1 for r in results if r.get("success"))
+        logger.info(f"Closed {closed}/{len(positions)} positions")
+        return results
+    
+    async def start_position_monitor(self):
+        """Start background task to monitor positions"""
+        if self._running:
+            return
+        
+        self._running = True
+        self._position_monitor_task = asyncio.create_task(self._position_monitor_loop())
+        logger.info("Position monitor started")
+    
+    async def stop_position_monitor(self):
+        """Stop position monitor"""
+        self._running = False
+        if self._position_monitor_task:
+            self._position_monitor_task.cancel()
+            try:
+                await self._position_monitor_task
+            except asyncio.CancelledError:
+                pass
+        logger.info("Position monitor stopped")
+    
+    async def _position_monitor_loop(self):
+        """Background loop to check and manage positions"""
+        while self._running:
+            try:
+                await self.check_and_manage_positions()
+            except Exception as e:
+                logger.error(f"Position monitor error: {e}")
+            
+            await asyncio.sleep(5)  # Check every 5 seconds
+
+
+# Global instance
+mt5_trader = MT5Trader()

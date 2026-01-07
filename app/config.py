@@ -28,6 +28,16 @@ class Settings(BaseSettings):
     RETRAIN_INTERVAL_HOURS: int = 6
     LOOKBACK_BARS: int = 1000
     
+    # MT5 Auto Trading Configuration
+    MT5_ACCOUNT: int = 0  # MT5 account number
+    MT5_PASSWORD: str = ""  # MT5 password
+    MT5_SERVER: str = ""  # MT5 server (e.g., "Exness-MT5Real", "ForexIMF-MT5")
+    MT5_AUTO_TRADE: bool = False  # Enable/disable auto trading
+    MT5_AUTO_BREAKEVEN: bool = True  # Auto move SL to breakeven after TP1
+    MT5_PARTIAL_CLOSE: bool = True  # Enable partial close at TP levels
+    MT5_TRAILING_STOP: bool = True  # Enable trailing stop
+    MT5_TRAILING_STOP_PIPS: int = 20  # Trailing stop distance in pips
+    
     # Logging
     LOG_LEVEL: str = "INFO"
     

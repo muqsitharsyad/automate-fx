@@ -36,11 +36,16 @@ env/
 *.swp
 *.swo
 
-# Project specific
+# Project specific - Data directories
 data/
 models/
 logs/
 history/
+
+# ML Training artifacts
+catboost_info/
+
+# Environment variables
 .env
 
 # OS files
@@ -53,3 +58,6 @@ Thumbs.db
 # Coverage
 .coverage
 htmlcov/
+
+# Local testing
+*.log

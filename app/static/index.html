@@ -143,6 +143,186 @@
         <div class="loading h-64 rounded-lg"></div>
       </div>
 
+      <!-- Active Positions Section -->
+      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
+        <div class="flex justify-between items-center mb-4">
+          <h2 class="text-xl font-semibold">💼 Active Positions</h2>
+          <div class="flex items-center space-x-2">
+            <span id="positions-profit" class="text-lg font-bold">$0.00</span>
+            <button
+              onclick="fetchPositions()"
+              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm"
+            >
+              🔄 Refresh
+            </button>
+          </div>
+        </div>
+
+        <div id="positions-container">
+          <div class="text-center py-4 text-gray-500">Loading positions...</div>
+        </div>
+      </div>
+
+      <!-- Trading Statistics Section -->
+      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
+        <div class="flex justify-between items-center mb-4">
+          <h2 class="text-xl font-semibold">📊 Trading Statistics</h2>
+          <div class="flex space-x-2">
+            <button
+              onclick="syncDeals()"
+              id="sync-deals-btn"
+              class="px-3 py-1 bg-blue-500 text-white rounded hover:bg-blue-600 text-sm"
+            >
+              🔄 Sync MT5 Deals
+            </button>
+            <button
+              onclick="fetchStatistics()"
+              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm"
+            >
+              🔄 Refresh
+            </button>
+          </div>
+        </div>
+
+        <!-- Main Stats Row -->
+        <div
+          id="stats-summary"
+          class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-4"
+        >
+          <div class="text-center p-3 bg-blue-50 rounded">
+            <div
+              class="text-xl font-bold text-blue-600"
+              id="stats-total-trades"
+            >
+              0
+            </div>
+            <div class="text-xs text-gray-600">Total Trades</div>
+          </div>
+          <div class="text-center p-3 bg-purple-50 rounded">
+            <div class="text-xl font-bold text-purple-600" id="stats-win-rate">
+              0%
+            </div>
+            <div class="text-xs text-gray-600">Win Rate</div>
+          </div>
+          <div class="text-center p-3 bg-green-50 rounded">
+            <div class="text-xl font-bold text-green-600" id="stats-tp1-hits">
+              0
+            </div>
+            <div class="text-xs text-gray-600">TP1 Hits</div>
+          </div>
+          <div class="text-center p-3 bg-green-50 rounded">
+            <div class="text-xl font-bold text-green-600" id="stats-tp2-hits">
+              0
+            </div>
+            <div class="text-xs text-gray-600">TP2 Hits</div>
+          </div>
+          <div class="text-center p-3 bg-green-50 rounded">
+            <div class="text-xl font-bold text-green-600" id="stats-realized">
+              $0
+            </div>
+            <div class="text-xs text-gray-600">Realized P/L</div>
+          </div>
+          <div class="text-center p-3 bg-yellow-50 rounded">
+            <div class="text-xl font-bold text-yellow-600" id="stats-floating">
+              $0
+            </div>
+            <div class="text-xs text-gray-600">Floating P/L</div>
+          </div>
+          <div class="text-center p-3 bg-green-50 rounded">
+            <div class="text-xl font-bold text-green-600" id="stats-net-profit">
+              $0
+            </div>
+            <div class="text-xs text-gray-600">Net Profit</div>
+          </div>
+          <div class="text-center p-3 bg-blue-50 rounded">
+            <div class="text-xl font-bold text-blue-600" id="stats-open">0</div>
+            <div class="text-xs text-gray-600">Open Now</div>
+          </div>
+        </div>
+
+        <!-- Secondary Stats Row -->
+        <div class="grid grid-cols-4 gap-3 mb-4">
+          <div
+            class="text-center p-2 bg-green-50 rounded border border-green-200"
+          >
+            <div class="text-lg font-bold text-green-600" id="stats-winning">
+              0
+            </div>
+            <div class="text-xs text-gray-600">Winning</div>
+          </div>
+          <div class="text-center p-2 bg-red-50 rounded border border-red-200">
+            <div class="text-lg font-bold text-red-600" id="stats-losing">
+              0
+            </div>
+            <div class="text-xs text-gray-600">Losing</div>
+          </div>
+          <div
+            class="text-center p-2 bg-gray-50 rounded border border-gray-200"
+          >
+            <div class="text-lg font-bold text-gray-600" id="stats-breakeven">
+              0
+            </div>
+            <div class="text-xs text-gray-600">Breakeven</div>
+          </div>
+          <div
+            class="text-center p-2 bg-purple-50 rounded border border-purple-200"
+          >
+            <div class="text-lg font-bold text-purple-600" id="stats-partial">
+              0
+            </div>
+            <div class="text-xs text-gray-600">Partial Closes</div>
+          </div>
+        </div>
+
+        <!-- By Pair Stats -->
+        <div id="stats-by-pair" class="mt-4">
+          <h3 class="text-sm font-semibold mb-2 text-gray-600">
+            Performance by Pair
+          </h3>
+          <div
+            class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2"
+            id="pair-stats-grid"
+          >
+            <!-- Pair stats will be inserted here -->
+          </div>
+        </div>
+      </div>
+
+      <!-- Signal History Section -->
+      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
+        <div class="flex justify-between items-center mb-4">
+          <h2 class="text-xl font-semibold">📜 Signal History</h2>
+          <button
+            onclick="fetchSignalHistory()"
+            class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm"
+          >
+            🔄 Refresh
+          </button>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-sm">
+            <thead class="bg-gray-100">
+              <tr>
+                <th class="px-3 py-2 text-left">Time</th>
+                <th class="px-3 py-2 text-left">Pair</th>
+                <th class="px-3 py-2 text-center">Side</th>
+                <th class="px-3 py-2 text-center">Confidence</th>
+                <th class="px-3 py-2 text-center">Traded</th>
+                <th class="px-3 py-2 text-right">Entry Price</th>
+              </tr>
+            </thead>
+            <tbody id="signal-history-table">
+              <tr>
+                <td colspan="6" class="text-center py-4 text-gray-500">
+                  Loading...
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       <!-- Model Training Info -->
       <div class="bg-white rounded-lg shadow-md p-6 mb-8">
         <div class="flex justify-between items-center mb-4">
@@ -1034,15 +1214,368 @@
         fetchReliability(); // Refresh table
       }
 
+      // ============== Active Positions ==============
+      async function fetchPositions() {
+        try {
+          const res = await fetch(`${API_BASE}/api/mt5/positions/detailed`);
+          const data = await res.json();
+          updatePositionsUI(data.positions || []);
+        } catch (e) {
+          console.error("Error fetching positions:", e);
+          document.getElementById("positions-container").innerHTML =
+            '<div class="text-center py-4 text-red-500">Error loading positions</div>';
+        }
+      }
+
+      function updatePositionsUI(positions) {
+        const container = document.getElementById("positions-container");
+        const profitEl = document.getElementById("positions-profit");
+
+        if (positions.length === 0) {
+          container.innerHTML =
+            '<div class="text-center py-4 text-gray-500">No open positions</div>';
+          profitEl.textContent = "$0.00";
+          profitEl.className = "text-lg font-bold text-gray-600";
+          return;
+        }
+
+        // Calculate total profit
+        const totalProfit = positions.reduce(
+          (sum, pos) => sum + (pos.profit || 0),
+          0
+        );
+        profitEl.textContent = `${
+          totalProfit >= 0 ? "+" : ""
+        }$${totalProfit.toFixed(2)}`;
+        profitEl.className = `text-lg font-bold ${
+          totalProfit >= 0 ? "text-green-600" : "text-red-600"
+        }`;
+
+        // Build positions table
+        let html = `
+          <div class="overflow-x-auto">
+            <table class="w-full text-sm">
+              <thead class="bg-gray-100">
+                <tr>
+                  <th class="px-2 py-2 text-left">Symbol</th>
+                  <th class="px-2 py-2 text-center">Side</th>
+                  <th class="px-2 py-2 text-right">Entry</th>
+                  <th class="px-2 py-2 text-right">Current</th>
+                  <th class="px-2 py-2 text-right">SL</th>
+                  <th class="px-2 py-2 text-center">TP1</th>
+                  <th class="px-2 py-2 text-center">TP2</th>
+                  <th class="px-2 py-2 text-center">TP3</th>
+                  <th class="px-2 py-2 text-center">BE</th>
+                  <th class="px-2 py-2 text-right">Profit</th>
+                  <th class="px-2 py-2 text-center">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+        `;
+
+        for (const pos of positions) {
+          const isProfit = pos.profit >= 0;
+          const sideClass =
+            pos.type === "buy"
+              ? "bg-green-100 text-green-800"
+              : "bg-red-100 text-red-800";
+          const profitClass = isProfit ? "text-green-600" : "text-red-600";
+
+          html += `
+            <tr class="border-b hover:bg-gray-50">
+              <td class="px-2 py-2 font-medium">${pos.symbol}</td>
+              <td class="px-2 py-2 text-center">
+                <span class="px-2 py-1 rounded text-xs ${sideClass}">${pos.type?.toUpperCase()}</span>
+              </td>
+              <td class="px-2 py-2 text-right font-mono text-xs">${pos.price_open?.toFixed(
+                5
+              )}</td>
+              <td class="px-2 py-2 text-right font-mono text-xs">${pos.price_current?.toFixed(
+                5
+              )}</td>
+              <td class="px-2 py-2 text-right font-mono text-xs ${
+                pos.breakeven_set ? "text-green-600 font-bold" : ""
+              }">${pos.sl?.toFixed(5)}</td>
+              <td class="px-2 py-2 text-center">
+                ${
+                  pos.tp1_hit
+                    ? "✅"
+                    : pos.tp1
+                    ? `<span class="font-mono text-xs">${pos.tp1.toFixed(
+                        5
+                      )}</span>`
+                    : "-"
+                }
+              </td>
+              <td class="px-2 py-2 text-center">
+                ${
+                  pos.tp2_hit
+                    ? "✅"
+                    : pos.tp2
+                    ? `<span class="font-mono text-xs">${pos.tp2.toFixed(
+                        5
+                      )}</span>`
+                    : "-"
+                }
+              </td>
+              <td class="px-2 py-2 text-center">
+                ${
+                  pos.tp3_hit
+                    ? "✅"
+                    : pos.tp3
+                    ? `<span class="font-mono text-xs">${pos.tp3.toFixed(
+                        5
+                      )}</span>`
+                    : "-"
+                }
+              </td>
+              <td class="px-2 py-2 text-center">
+                ${pos.breakeven_set ? "🔒" : "-"}
+              </td>
+              <td class="px-2 py-2 text-right font-bold ${profitClass}">
+                ${isProfit ? "+" : ""}$${pos.profit?.toFixed(2)}
+              </td>
+              <td class="px-2 py-2 text-center">
+                <button onclick="closePosition(${
+                  pos.ticket
+                })" class="px-2 py-1 bg-red-100 text-red-700 rounded text-xs hover:bg-red-200">
+                  Close
+                </button>
+              </td>
+            </tr>
+          `;
+        }
+
+        html += "</tbody></table></div>";
+        container.innerHTML = html;
+      }
+
+      async function closePosition(ticket) {
+        if (!confirm("Are you sure you want to close this position?")) return;
+
+        try {
+          const res = await fetch(`${API_BASE}/api/mt5/close/${ticket}`, {
+            method: "POST",
+          });
+          const data = await res.json();
+          if (data.success) {
+            fetchPositions();
+          } else {
+            alert(
+              "Failed to close position: " + (data.error || "Unknown error")
+            );
+          }
+        } catch (e) {
+          alert("Error closing position: " + e.message);
+        }
+      }
+
+      // ============== Trading Statistics ==============
+      async function syncDeals() {
+        const btn = document.getElementById("sync-deals-btn");
+        btn.disabled = true;
+        btn.textContent = "⏳ Syncing...";
+
+        try {
+          const res = await fetch(`${API_BASE}/api/mt5/sync-deals`, {
+            method: "POST",
+          });
+          const data = await res.json();
+
+          if (data.success) {
+            alert(
+              `✅ Synced ${data.partial_closes_synced} partial closes from MT5`
+            );
+            fetchStatistics(); // Refresh stats
+            fetchPositions(); // Refresh positions
+          } else {
+            alert("❌ Sync failed: " + (data.error || "Unknown error"));
+          }
+        } catch (e) {
+          alert("Error syncing deals: " + e.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "🔄 Sync MT5 Deals";
+        }
+      }
+
+      async function fetchStatistics() {
+        try {
+          const res = await fetch(`${API_BASE}/api/signals/statistics`);
+          const data = await res.json();
+          updateStatisticsUI(data);
+        } catch (e) {
+          console.error("Error fetching statistics:", e);
+        }
+      }
+
+      function updateStatisticsUI(stats) {
+        // Main stats
+        document.getElementById("stats-total-trades").textContent =
+          stats.total_trades || 0;
+        document.getElementById("stats-win-rate").textContent = `${(
+          stats.win_rate || 0
+        ).toFixed(1)}%`;
+        document.getElementById("stats-tp1-hits").textContent =
+          stats.tp1_hits || 0;
+        document.getElementById("stats-tp2-hits").textContent =
+          stats.tp2_hits || 0;
+        document.getElementById("stats-open").textContent =
+          stats.open_positions || 0;
+
+        // Secondary stats
+        document.getElementById("stats-winning").textContent =
+          stats.winning_trades || 0;
+        document.getElementById("stats-losing").textContent =
+          stats.losing_trades || 0;
+        document.getElementById("stats-breakeven").textContent =
+          stats.breakeven_trades || 0;
+        document.getElementById("stats-partial").textContent =
+          stats.partial_closes || 0;
+
+        // Realized profit (from partial closes + closed trades)
+        const realized = stats.realized_profit || 0;
+        const realizedEl = document.getElementById("stats-realized");
+        realizedEl.textContent = `${
+          realized >= 0 ? "+" : ""
+        }$${realized.toFixed(2)}`;
+        realizedEl.className = `text-xl font-bold ${
+          realized >= 0 ? "text-green-600" : "text-red-600"
+        }`;
+
+        // Floating profit
+        const floating = stats.floating_profit || 0;
+        const floatingEl = document.getElementById("stats-floating");
+        floatingEl.textContent = `${
+          floating >= 0 ? "+" : ""
+        }$${floating.toFixed(2)}`;
+        floatingEl.className = `text-xl font-bold ${
+          floating >= 0 ? "text-green-600" : "text-red-600"
+        }`;
+
+        // Net profit
+        const netProfit = stats.net_profit || 0;
+        const netEl = document.getElementById("stats-net-profit");
+        netEl.textContent = `${netProfit >= 0 ? "+" : ""}$${netProfit.toFixed(
+          2
+        )}`;
+        netEl.className = `text-xl font-bold ${
+          netProfit >= 0 ? "text-green-600" : "text-red-600"
+        }`;
+
+        // By pair stats
+        const pairGrid = document.getElementById("pair-stats-grid");
+        pairGrid.innerHTML = "";
+
+        for (const pair of PAIRS) {
+          const pairStats = stats.by_pair?.[pair] ||
+            stats.by_pair?.[pair + "m"] || {
+              wins: 0,
+              losses: 0,
+              profit: 0,
+              partial_profit: 0,
+            };
+          const total = pairStats.wins + pairStats.losses;
+          const winRate = total > 0 ? (pairStats.wins / total) * 100 : 0;
+          const pairProfit =
+            (pairStats.profit || 0) + (pairStats.partial_profit || 0);
+
+          const card = document.createElement("div");
+          card.className = "text-center p-2 bg-gray-50 rounded text-xs";
+          card.innerHTML = `
+            <div class="font-semibold">${pair}</div>
+            <div class="${
+              pairProfit > 0
+                ? "text-green-600"
+                : pairProfit < 0
+                ? "text-red-600"
+                : "text-gray-400"
+            }">
+              ${
+                pairProfit !== 0
+                  ? (pairProfit >= 0 ? "+" : "") + "$" + pairProfit.toFixed(2)
+                  : "-"
+              }
+            </div>
+            <div class="text-gray-500">${pairStats.wins || 0}W / ${
+            pairStats.losses || 0
+          }L</div>
+          `;
+          pairGrid.appendChild(card);
+        }
+      }
+
+      // ============== Signal History ==============
+      async function fetchSignalHistory() {
+        try {
+          const res = await fetch(`${API_BASE}/api/signals/history`);
+          const data = await res.json();
+          updateSignalHistoryUI(data.history || []);
+        } catch (e) {
+          console.error("Error fetching signal history:", e);
+        }
+      }
+
+      function updateSignalHistoryUI(history) {
+        const tbody = document.getElementById("signal-history-table");
+        tbody.innerHTML = "";
+
+        if (history.length === 0) {
+          tbody.innerHTML =
+            '<tr><td colspan="6" class="text-center py-4 text-gray-500">No signal history</td></tr>';
+          return;
+        }
+
+        for (const signal of history.slice(0, 50)) {
+          // Show last 50
+          const row = document.createElement("tr");
+          row.className = "border-b hover:bg-gray-50";
+
+          const sideClass =
+            signal.side === "long"
+              ? "bg-green-100 text-green-800"
+              : signal.side === "short"
+              ? "bg-red-100 text-red-800"
+              : "bg-gray-100 text-gray-800";
+
+          const timestamp = signal.timestamp
+            ? new Date(signal.timestamp).toLocaleString()
+            : "-";
+
+          row.innerHTML = `
+            <td class="px-3 py-2 text-xs">${timestamp}</td>
+            <td class="px-3 py-2 font-medium">${signal.pair}</td>
+            <td class="px-3 py-2 text-center">
+              <span class="px-2 py-1 rounded text-xs ${sideClass}">${signal.side?.toUpperCase()}</span>
+            </td>
+            <td class="px-3 py-2 text-center">${(
+              signal.confidence || 0
+            ).toFixed(1)}%</td>
+            <td class="px-3 py-2 text-center">
+              ${signal.trade_executed ? "✅" : "❌"}
+            </td>
+            <td class="px-3 py-2 text-right font-mono text-xs">
+              ${signal.entry_price ? signal.entry_price.toFixed(5) : "-"}
+            </td>
+          `;
+          tbody.appendChild(row);
+        }
+      }
+
       // Initial load
       fetchStatus();
       fetchModelsInfo();
       fetchReliability();
+      fetchPositions();
+      fetchStatistics();
+      fetchSignalHistory();
 
       // Auto-refresh every 30 seconds
       setInterval(fetchStatus, 30000);
       setInterval(fetchModelsInfo, 60000);
       setInterval(fetchReliability, 60000);
+      setInterval(fetchPositions, 10000); // Refresh positions every 10s
+      setInterval(fetchStatistics, 60000);
     </script>
   </body>
 </html>

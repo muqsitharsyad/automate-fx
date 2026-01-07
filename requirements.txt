@@ -25,6 +25,9 @@ joblib==1.3.2
 # Market Data
 yfinance>=0.2.36
 
+# MT5 Auto Trading (requires MT5 terminal installed)
+MetaTrader5>=5.0.45
+
 # Telegram
 python-telegram-bot==20.7
 
