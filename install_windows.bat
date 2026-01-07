@@ -4,6 +4,9 @@ echo  Automate Analysis Forex - Installation
 echo =====================================================
 echo.
 
+:: Change to the directory where the batch file is located
+cd /d "%~dp0"
+
 :: Check Python version
 python --version 2>nul
 if errorlevel 1 (

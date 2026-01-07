@@ -4,6 +4,9 @@ echo  Automate Analysis Forex - Starting Server
 echo =====================================================
 echo.
 
+:: Change to the directory where the batch file is located
+cd /d "%~dp0"
+
 :: Activate virtual environment
 if not exist ".venv\Scripts\activate.bat" (
     echo ERROR: Virtual environment not found!
@@ -12,7 +15,8 @@ if not exist ".venv\Scripts\activate.bat" (
     exit /b 1
 )
 
-call .venv\Scripts\activate.bat
+:: Activate virtual environment properly
+call ".venv\Scripts\activate.bat"
 
 :: Check if required directories exist
 if not exist "data" mkdir data
@@ -29,4 +33,5 @@ echo.
 echo Press Ctrl+C to stop
 echo.
 
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+:: Use cmd /k to keep the environment and run in same process
+cmd /k ".venv\Scripts\python.exe" -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload

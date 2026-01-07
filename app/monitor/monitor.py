@@ -321,9 +321,10 @@ class MarketMonitor:
         logger.info(f"Model retraining complete. Retrained {retrained_count} models")
     
     async def _check_and_retrain_outdated_models(self):
-        """Check for outdated models and retrain them at startup"""
+        """Check for outdated models and retrain them - runs periodically"""
         from ..ml.trainer import get_outdated_models, train_model
         
+        logger.info(f"Checking for outdated models (max age: {self.settings.RETRAIN_INTERVAL_HOURS}h)...")
         outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
         
         if not outdated:
@@ -378,9 +379,6 @@ class MarketMonitor:
             else:
                 logger.warning("⚠️ MT5 Auto Trading enabled but connection failed")
         
-        # Check and retrain outdated models at startup
-        await self._check_and_retrain_outdated_models()
-        
         # Create scheduler
         self.scheduler = AsyncIOScheduler()
         
@@ -393,12 +391,23 @@ class MarketMonitor:
             replace_existing=True
         )
         
-        # Add retraining job (every N hours)
+        # Add retraining job - check every hour for outdated models
+        # This ensures models get retrained even after app restart
         self.scheduler.add_job(
-            self._retrain_models,
-            IntervalTrigger(hours=self.settings.RETRAIN_INTERVAL_HOURS),
+            self._check_and_retrain_outdated_models,
+            IntervalTrigger(hours=1),  # Check every hour
             id='retrain_models',
-            name='Model Retraining',
+            name='Model Retraining Check',
+            replace_existing=True
+        )
+        
+        # Schedule retraining check after initial monitoring (30 seconds delay)
+        self.scheduler.add_job(
+            self._check_and_retrain_outdated_models,
+            'date',  # One-time job
+            run_date=datetime.now() + timedelta(seconds=30),
+            id='retrain_models_startup',
+            name='Startup Model Retraining Check',
             replace_existing=True
         )
         
