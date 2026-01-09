@@ -101,14 +101,19 @@ async def get_status():
         trainer = get_trainer(pair, "H1")
         models_loaded[pair] = bool(trainer.models)
     
+    # Get risk management status
+    risk_status = market_monitor.get_risk_management_status()
+    
     return SystemStatus(
         status="running",
         version="2.0.0",
         uptime_seconds=time.time() - START_TIME,
         monitor=market_monitor.get_status(),
+        risk_management=risk_status,
         models_loaded=models_loaded,
         telegram_connected=telegram_notifier._connected,
-        last_signals={k: v for k, v in market_monitor.get_last_signals().items()}
+        last_signals={k: v for k, v in market_monitor.get_last_signals().items()},
+        account_size=settings.ACCOUNT_SIZE  # Include current account size
     )
 
 
@@ -268,6 +273,85 @@ async def get_models_info():
         },
         "models": models
     }
+
+
+@app.post("/api/retrain/outdated")
+async def retrain_outdated_models(background_tasks: BackgroundTasks):
+    """Manually trigger retraining of outdated models"""
+    from .ml.trainer import get_outdated_models
+    
+    outdated = get_outdated_models(get_settings().RETRAIN_INTERVAL_HOURS)
+    
+    if not outdated:
+        return {
+            "message": "All models are up-to-date",
+            "outdated_count": 0,
+            "models": []
+        }
+    
+    async def retrain_task():
+        await market_monitor._check_and_retrain_outdated_models()
+    
+    background_tasks.add_task(retrain_task)
+    
+    return {
+        "message": f"Retraining {len(outdated)} outdated models in background",
+        "outdated_count": len(outdated),
+        "models": [{"pair": m['pair'], "timeframe": m['timeframe'], "age_hours": m['age_hours']} for m in outdated]
+    }
+
+
+@app.get("/api/scheduler/status")
+async def get_scheduler_status():
+    """Get scheduler status and job information"""
+    if not market_monitor.scheduler:
+        return {
+            "running": False,
+            "message": "Scheduler not initialized"
+        }
+    
+    jobs = []
+    for job in market_monitor.scheduler.get_jobs():
+        next_run = job.next_run_time.isoformat() if job.next_run_time else None
+        jobs.append({
+            "id": job.id,
+            "name": job.name,
+            "next_run": next_run,
+            "trigger": str(job.trigger)
+        })
+    
+    return {
+        "running": market_monitor.scheduler.running,
+        "jobs": jobs,
+        "monitor_running": market_monitor.is_running
+    }
+
+
+@app.post("/api/account/sync-balance")
+async def sync_account_balance():
+    """Manually sync account size from MT5 balance"""
+    from app.config import sync_account_size_from_mt5
+    from app.trading.mt5_trader import mt5_trader
+    
+    if not mt5_trader.connected:
+        raise HTTPException(status_code=400, detail="MT5 not connected")
+    
+    success = sync_account_size_from_mt5()
+    account_info = mt5_trader.get_account_info()
+    
+    if success and account_info:
+        return {
+            "success": True,
+            "message": "Account balance synced",
+            "balance": account_info['balance'],
+            "equity": account_info['equity']
+        }
+    else:
+        return {
+            "success": False,
+            "message": "No significant change or sync failed",
+            "balance": account_info['balance'] if account_info else None
+        }
 
 
 @app.get("/api/models/{pair}/{timeframe}/reliability")
@@ -505,6 +589,34 @@ async def get_mt5_status():
     
     status = mt5_trader.get_status()
     return status
+
+
+@app.get("/api/mt5/account")
+async def get_mt5_account():
+    """Get MT5 account information (balance, equity, etc.)"""
+    from .trading import mt5_trader
+    
+    settings = get_settings()
+    
+    if not settings.MT5_AUTO_TRADE:
+        return {
+            "connected": False,
+            "account": None,
+            "message": "MT5 Auto Trading is disabled"
+        }
+    
+    if not mt5_trader.connected:
+        return {
+            "connected": False,
+            "account": None,
+            "message": "MT5 not connected"
+        }
+    
+    account_info = mt5_trader.get_account_info()
+    return {
+        "connected": True,
+        "account": account_info
+    }
 
 
 @app.get("/api/mt5/positions")

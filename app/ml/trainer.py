@@ -278,21 +278,34 @@ class EnsembleTrainer:
         
         return results
     
-    def save(self, pair: str, timeframe: str):
+    def save(self, pair: str, timeframe: str) -> Dict[str, Any]:
         """Save trained models to disk"""
-        model_path = MODELS_DIR / f"{pair}_{timeframe}.joblib"
-        
-        artifact = {
-            'models': self.models,
-            'scaler': self.scaler,
-            'feature_columns': self.feature_columns,
-            'trained_at': self.trained_at,
-            'metrics': self.metrics,
-            'backtest_results': self.backtest_results
-        }
-        
-        joblib.dump(artifact, model_path)
-        logger.info(f"Models saved to {model_path}")
+        try:
+            model_path = MODELS_DIR / f"{pair}_{timeframe}.joblib"
+            
+            artifact = {
+                'models': self.models,
+                'scaler': self.scaler,
+                'feature_columns': self.feature_columns,
+                'trained_at': self.trained_at,
+                'metrics': self.metrics,
+                'backtest_results': self.backtest_results
+            }
+            
+            joblib.dump(artifact, model_path)
+            logger.info(f"Models saved to {model_path}")
+            
+            return {
+                'success': True,
+                'path': str(model_path),
+                'size': model_path.stat().st_size
+            }
+        except Exception as e:
+            logger.error(f"Error saving model: {e}")
+            return {
+                'success': False,
+                'error': str(e)
+            }
     
     def load(self, pair: str, timeframe: str) -> bool:
         """Load trained models from disk"""
@@ -650,10 +663,21 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
     if 'error' not in result:
         _trainers[f"{pair}_{timeframe}"] = trainer
         
-        # Auto-backtest after training
+        # Save model first
+        save_result = trainer.save(pair, timeframe)
+        if save_result and save_result.get('success'):
+            logger.info(f"✅ Model saved for {pair} {timeframe}: {save_result.get('path')}")
+        else:
+            logger.error(f"❌ Failed to save model for {pair} {timeframe}: {save_result.get('error') if save_result else 'Unknown error'}")
+            result['save_error'] = save_result.get('error') if save_result else 'Failed to save'
+        
+        # Auto-backtest after training - MANDATORY
         try:
-            logger.info(f"Running auto-backtest for {pair} {timeframe}...")
+            logger.info(f"🔍 Running auto-backtest for {pair} {timeframe}...")
             backtest_results = trainer.backtest(df, test_size=0.2)
+            
+            # Store backtest results
+            trainer.backtest_results = backtest_results
             result['backtest_results'] = backtest_results
             
             # Get trading simulation summary
@@ -663,11 +687,21 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
             result['total_trades'] = trading_sim.get('total_signals', 0)
             
             # Save again with backtest results included
-            trainer.save(pair, timeframe)
+            save_result = trainer.save(pair, timeframe)
+            if save_result and save_result.get('success'):
+                logger.info(f"✅ Model saved with backtest results for {pair} {timeframe}")
             
-            logger.info(f"Auto-backtest complete: Trading Acc={result['trading_accuracy']:.1%}, Trades={result['total_trades']}")
+            logger.info(f"✅ Auto-backtest complete for {pair} {timeframe}: "
+                       f"Trading Acc={result['trading_accuracy']:.1%}, "
+                       f"Win Rate={result['trading_win_rate']:.1%}, "
+                       f"Trades={result['total_trades']}")
         except Exception as e:
-            logger.error(f"Auto-backtest failed for {pair} {timeframe}: {e}")
+            logger.error(f"❌ Auto-backtest FAILED for {pair} {timeframe}: {e}")
+            import traceback
+            logger.error(f"Traceback: {traceback.format_exc()}")
+            result['backtest_error'] = str(e)
+    else:
+        logger.error(f"❌ Training FAILED for {pair} {timeframe}: {result.get('error')}")
     
     return result
 

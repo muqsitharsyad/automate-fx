@@ -161,15 +161,28 @@ class MonitorStatus(BaseModel):
     next_check: Optional[datetime] = None
 
 
+class RiskManagementStatus(BaseModel):
+    """Risk management status"""
+    open_positions: int = 0
+    max_positions: int = 4
+    daily_risk_percent: float = 0.0
+    max_daily_risk_percent: float = 5.0
+    positions_available: int = 4
+    risk_available_percent: float = 5.0
+    correlation_warnings: List[str] = []
+
+
 class SystemStatus(BaseModel):
     """System status"""
     status: str
     version: str = "2.0.0"
     uptime_seconds: float
     monitor: MonitorStatus
+    risk_management: Optional[RiskManagementStatus] = None
     models_loaded: Dict[str, bool] = {}
     telegram_connected: bool = False
     last_signals: Dict[str, Signal] = {}
+    account_size: Optional[float] = None  # Current account size (auto-synced from MT5)
 
 
 class TelegramMessage(BaseModel):

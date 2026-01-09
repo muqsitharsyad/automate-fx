@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     RR_RATIO: float = 2.0
     MAX_SIGNALS_PER_DAY: int = 10
     
+    # Risk Management
+    MAX_OPEN_POSITIONS: int = 4  # Max concurrent positions
+    MAX_DAILY_RISK_PERCENT: float = 5.0  # Max daily risk as % of account
+    
     # Model Settings
     RETRAIN_INTERVAL_HOURS: int = 6
     LOOKBACK_BARS: int = 1000
@@ -44,12 +48,41 @@ class Settings(BaseSettings):
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
+    
+    def update_account_size(self, new_size: float):
+        """Update account size dynamically (from MT5 balance)"""
+        self.ACCOUNT_SIZE = new_size
 
 
 @lru_cache()
 def get_settings() -> Settings:
     """Get cached settings instance"""
     return Settings()
+
+
+def sync_account_size_from_mt5():
+    """Sync account size from MT5 balance if connected"""
+    try:
+        from app.trading.mt5_trader import mt5_trader
+        
+        if mt5_trader.connected:
+            account_info = mt5_trader.get_account_info()
+            if account_info and account_info.get('balance'):
+                new_balance = account_info['balance']
+                settings = get_settings()
+                old_balance = settings.ACCOUNT_SIZE
+                
+                # Update if balance changed significantly (>1% difference)
+                if abs(new_balance - old_balance) / old_balance > 0.01:
+                    settings.update_account_size(new_balance)
+                    from loguru import logger
+                    logger.info(f"💰 Account size updated: ${old_balance:.2f} → ${new_balance:.2f}")
+                    return True
+        return False
+    except Exception as e:
+        from loguru import logger
+        logger.error(f"Error syncing account size from MT5: {e}")
+        return False
 
 
 # Directories
@@ -72,7 +105,11 @@ TRADING_PAIRS = [
     "AUDUSD",  # AUD/USD
     "USDCAD",  # USD/CAD
     "USDCHF",  # USD/CHF
-    "XAUUSD",  # XAU/USD (Gold)
+    "NZDUSD",  # NZD/USD - Low SL (~90 pips)
+    "EURGBP",  # EUR/GBP - Very Low SL (~72 pips)
+    "AUDNZD",  # AUD/NZD - Very Low SL (~63 pips)
+    "EURAUD",  # EUR/AUD - Low SL (~117 pips)
+    # "XAUUSD",  # XAU/USD (Gold) - Disabled: SL too large for small accounts
 ]
 
 # Pair display names
@@ -83,7 +120,11 @@ PAIR_NAMES = {
     "AUDUSD": "AUD/USD",
     "USDCAD": "USD/CAD",
     "USDCHF": "USD/CHF",
-    "XAUUSD": "XAU/USD",
+    "NZDUSD": "NZD/USD",
+    "EURGBP": "EUR/GBP",
+    "AUDNZD": "AUD/NZD",
+    "EURAUD": "EUR/AUD",
+    # "XAUUSD": "XAU/USD",
 }
 
 # yfinance ticker mapping
@@ -94,7 +135,11 @@ YFINANCE_TICKERS = {
     "AUDUSD": "AUDUSD=X",
     "USDCAD": "USDCAD=X",
     "USDCHF": "USDCHF=X",
-    "XAUUSD": "GC=F",  # Gold futures
+    "NZDUSD": "NZDUSD=X",
+    "EURGBP": "EURGBP=X",
+    "AUDNZD": "AUDNZD=X",
+    "EURAUD": "EURAUD=X",
+    # "XAUUSD": "GC=F",  # Gold futures - Disabled
 }
 
 # Timeframes for analysis
@@ -119,4 +164,19 @@ TIMEFRAME_WEIGHTS = {
     "H1": 0.30,
     "H4": 0.25,
     "D1": 0.20,
+}
+
+# Correlated pairs - avoid trading highly correlated pairs simultaneously
+# Correlation coefficient > 0.75 considered high
+CORRELATED_PAIRS = {
+    "EURUSD": ["GBPUSD", "EURGBP", "EURAUD"],
+    "GBPUSD": ["EURUSD", "EURGBP"],
+    "AUDUSD": ["NZDUSD", "AUDNZD", "EURAUD"],
+    "NZDUSD": ["AUDUSD", "AUDNZD"],
+    "USDCAD": ["USDCHF"],
+    "USDCHF": ["USDCAD"],
+    "USDJPY": [],  # Low correlation with others
+    "EURGBP": ["EURUSD", "GBPUSD"],
+    "AUDNZD": ["AUDUSD", "NZDUSD"],
+    "EURAUD": ["EURUSD", "AUDUSD"],
 }

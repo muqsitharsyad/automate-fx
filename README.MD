@@ -15,15 +15,20 @@ This is an enhanced, optimized version of the analisis-fx project with higher fo
 
 ## Supported Pairs
 
-| Pair    | Description                   |
-| ------- | ----------------------------- |
-| EUR/USD | Euro / US Dollar              |
-| GBP/USD | British Pound / US Dollar     |
-| USD/JPY | US Dollar / Japanese Yen      |
-| AUD/USD | Australian Dollar / US Dollar |
-| USD/CAD | US Dollar / Canadian Dollar   |
-| USD/CHF | US Dollar / Swiss Franc       |
-| XAU/USD | Gold / US Dollar              |
+| Pair    | Description                   | Risk Level      |
+| ------- | ----------------------------- | --------------- |
+| EUR/USD | Euro / US Dollar              | ⭐ Moderate     |
+| GBP/USD | British Pound / US Dollar     | ⚠️ High         |
+| USD/JPY | US Dollar / Japanese Yen      | ⚠️ Moderate-High|
+| AUD/USD | Australian Dollar / US Dollar | ⭐ Low-Moderate |
+| USD/CAD | US Dollar / Canadian Dollar   | ⭐ Low          |
+| USD/CHF | US Dollar / Swiss Franc       | ⭐ Low          |
+| NZD/USD | New Zealand Dollar / US Dollar| ⭐ Low          |
+| EUR/GBP | Euro / British Pound          | ⭐ Very Low     |
+| AUD/NZD | Australian Dollar / NZ Dollar | ⭐ Very Low     |
+| EUR/AUD | Euro / Australian Dollar      | ⭐ Low-Moderate |
+
+> ⚠️ **Note**: XAU/USD (Gold) is disabled by default for small accounts due to high SL requirements.
 
 ## Quick Start (Windows)
 
@@ -38,6 +43,8 @@ MIN_CONFIDENCE=0.75
 MONITOR_INTERVAL_SECONDS=60
 ACCOUNT_SIZE=10000
 RISK_PER_TRADE=0.01
+MAX_OPEN_POSITIONS=4
+MAX_DAILY_RISK_PERCENT=5.0
 ```
 
 3. **Install and run:**
@@ -95,6 +102,54 @@ RISK_PER_TRADE=0.01
 | 🟡 MEDIUM | 75-85%     | Good signal, auto-notified   |
 | 🔴 LOW    | < 75%      | Weak signal, not notified    |
 
+## Risk Management System
+
+The system implements comprehensive risk management to protect your trading account:
+
+### 1. Position Sizing
+- **Automatic calculation** based on account size and risk percentage
+- Each trade risks only **1% of account** by default
+- Position size adjusted for Stop Loss distance
+- Formula: `position_size = risk_amount / (pips × pip_value_per_lot)`
+
+### 2. Max Concurrent Positions
+- **Maximum 4 open positions** at any time (configurable)
+- Prevents over-exposure to the market
+- Helps maintain focus on quality trades
+- Setting: `MAX_OPEN_POSITIONS=4`
+
+### 3. Daily Risk Limit
+- **Maximum 5% total risk per day** (configurable)
+- Calculated from all open positions' stop losses
+- Stops new trades when daily limit reached
+- Prevents catastrophic drawdowns
+- Setting: `MAX_DAILY_RISK_PERCENT=5.0`
+
+### 4. Correlation Filter
+- **Prevents trading highly correlated pairs** simultaneously
+- Correlation threshold: > 0.75
+- Examples:
+  - Won't open AUDUSD + NZDUSD together
+  - Won't open EURUSD + GBPUSD together
+- Reduces portfolio risk concentration
+
+### 5. Signal Quality Filters
+- Minimum confidence: 75%
+- Market health score: > 50
+- Maximum signals per day: 10
+- Signal cooldown based on timeframe validity
+
+### Risk Management Example (Account: $100)
+
+| Scenario | Action | Reason |
+|----------|--------|--------|
+| 3 open positions, new signal | ✅ Allow | Under max (4) positions |
+| 4 open positions, new signal | ❌ Block | Max positions reached |
+| Daily risk 4.5%, new $1 trade | ✅ Allow | Under 5% daily limit |
+| Daily risk 4.8%, new $0.5 trade | ❌ Block | Would exceed 5% limit |
+| AUDUSD open, NZDUSD signal | ❌ Block | High correlation (0.87) |
+| AUDUSD open, EURUSD signal | ✅ Allow | Low correlation |
+
 ## Technical Indicators Used (TA-Lib)
 
 - **Trend**: EMA (9, 21, 50, 200), SMA, DEMA, TEMA, Parabolic SAR, MACD
@@ -122,11 +177,21 @@ The system now supports automatic trading via MetaTrader 5:
 Add to your `.env` file:
 
 ```env
+# MT5 Auto Trading
+MT5_ACCOUNT=your_account_number
+MT5_PASSWORD=your_password
+MT5_SERVER=your_broker_server
 MT5_AUTO_TRADE=true
+MT5_AUTO_BREAKEVEN=true
 MT5_PARTIAL_CLOSE=true
 MT5_TRAILING_STOP=true
 MT5_TRAILING_STOP_PIPS=20
-MT5_LOT_SIZE=0.01
+
+# Risk Management
+ACCOUNT_SIZE=100
+RISK_PER_TRADE=0.01
+MAX_OPEN_POSITIONS=4
+MAX_DAILY_RISK_PERCENT=5.0
 ```
 
 > ⚠️ **Note**: Requires MetaTrader 5 terminal installed and running on the same PC.

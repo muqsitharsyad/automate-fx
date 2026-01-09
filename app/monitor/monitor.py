@@ -11,7 +11,7 @@ from loguru import logger
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from ..config import get_settings, TRADING_PAIRS, TIMEFRAMES, PRIMARY_TIMEFRAME, SIGNAL_TIMEFRAMES, DATA_DIR
+from ..config import get_settings, TRADING_PAIRS, TIMEFRAMES, PRIMARY_TIMEFRAME, SIGNAL_TIMEFRAMES, DATA_DIR, CORRELATED_PAIRS
 from ..schemas import Signal, SignalSide, MonitorStatus
 from ..signals.generator import signal_generator
 from ..notifications.telegram import telegram_notifier, send_signal_notification
@@ -186,6 +186,105 @@ class MarketMonitor:
         # Cooldown is now based on signal's valid_until, no need to track separately
         pass
     
+    def _get_open_positions_count(self) -> int:
+        """Get number of currently open positions"""
+        try:
+            if mt5_trader.connected:
+                positions = mt5_trader.get_open_positions()
+                return len(positions) if positions else 0
+            return 0
+        except Exception as e:
+            logger.error(f"Error getting open positions count: {e}")
+            return 0
+    
+    def _get_daily_risk_exposure(self) -> float:
+        """Calculate total risk exposure for today's trades as percentage of account
+        
+        This calculates POTENTIAL risk from open positions only (not realized losses).
+        Daily risk limit prevents opening new trades if total AT-RISK capital exceeds limit.
+        """
+        try:
+            if not mt5_trader.connected:
+                return 0.0
+            
+            positions = mt5_trader.get_open_positions()
+            if not positions:
+                return 0.0
+            
+            account_size = self.settings.ACCOUNT_SIZE
+            total_risk = 0.0
+            
+            logger.debug(f"📊 Calculating daily risk for {len(positions)} positions, account size: ${account_size}")
+            
+            for pos in positions:
+                # Calculate POTENTIAL risk for each position (entry to SL)
+                entry_price = pos.get('price_open', 0)
+                sl = pos.get('sl', 0)
+                volume = pos.get('volume', 0)
+                symbol = pos.get('symbol', '').upper()
+                
+                if entry_price > 0 and sl > 0 and volume > 0:
+                    # Calculate pip distance
+                    distance = abs(entry_price - sl)
+                    
+                    # Determine pip value based on pair
+                    if 'XAU' in symbol:
+                        pip_value = 0.01
+                        pip_usd_per_lot = 1
+                    elif 'JPY' in symbol:
+                        pip_value = 0.01
+                        pip_usd_per_lot = 10
+                    else:
+                        pip_value = 0.0001
+                        pip_usd_per_lot = 10
+                    
+                    pips = distance / pip_value
+                    risk_usd = pips * pip_usd_per_lot * volume
+                    
+                    logger.debug(f"  {symbol}: Entry={entry_price}, SL={sl}, Vol={volume}, "
+                               f"Pips={pips:.1f}, Risk=${abs(risk_usd):.2f}")
+                    
+                    total_risk += abs(risk_usd)  # Use absolute value
+            
+            # Convert to percentage
+            risk_percent = (total_risk / account_size * 100) if account_size > 0 else 0
+            logger.debug(f"💰 Total risk: ${total_risk:.2f} = {risk_percent:.2f}% of account")
+            
+            return risk_percent
+            
+        except Exception as e:
+            logger.error(f"Error calculating daily risk exposure: {e}")
+            return 0.0
+    
+    def _check_correlation_conflict(self, pair: str) -> bool:
+        """Check if trading this pair would conflict with existing correlated positions"""
+        try:
+            if not mt5_trader.connected:
+                return False
+            
+            positions = mt5_trader.get_open_positions()
+            if not positions:
+                return False
+            
+            # Get correlated pairs for the signal pair
+            correlated = CORRELATED_PAIRS.get(pair, [])
+            if not correlated:
+                return False  # No correlation conflicts
+            
+            # Check if any open position is on a correlated pair
+            open_pairs = [pos.get('symbol', '').replace('m', '').replace('.s', '').replace('pro', '') for pos in positions]
+            
+            for open_pair in open_pairs:
+                if open_pair in correlated:
+                    logger.info(f"⚠️ Correlation conflict: {pair} correlates with open position {open_pair}")
+                    return True
+            
+            return False
+            
+        except Exception as e:
+            logger.error(f"Error checking correlation conflict: {e}")
+            return False
+    
     def _should_send_signal(self, signal: Signal) -> bool:
         """Determine if signal should be sent to Telegram"""
         # Check daily limit
@@ -210,6 +309,25 @@ class MarketMonitor:
         # Check cooldown (only applies if same signal direction)
         if self._is_signal_cooldown(signal.pair, signal.timeframe, signal.side):
             logger.debug(f"Signal in cooldown: {signal.pair} {signal.timeframe}")
+            return False
+        
+        # === NEW RISK MANAGEMENT CHECKS ===
+        
+        # Check max open positions
+        open_positions = self._get_open_positions_count()
+        if open_positions >= self.settings.MAX_OPEN_POSITIONS:
+            logger.info(f"🛑 Max open positions reached ({open_positions}/{self.settings.MAX_OPEN_POSITIONS})")
+            return False
+        
+        # Check daily risk limit
+        daily_risk = self._get_daily_risk_exposure()
+        if daily_risk >= self.settings.MAX_DAILY_RISK_PERCENT:
+            logger.info(f"🛑 Max daily risk reached ({daily_risk:.2f}%/{self.settings.MAX_DAILY_RISK_PERCENT}%)")
+            return False
+        
+        # Check correlation conflicts
+        if self._check_correlation_conflict(signal.pair):
+            logger.info(f"🛑 Correlation conflict detected for {signal.pair}")
             return False
         
         logger.info(f"✅ Signal approved for sending: {signal.pair} {signal.timeframe} {signal.side.value} ({signal.confidence:.2%})")
@@ -290,6 +408,10 @@ class MarketMonitor:
         self.last_check = datetime.now()
         logger.info("Running monitoring cycle...")
         
+        # Sync account size from MT5 (if connected)
+        from app.config import sync_account_size_from_mt5
+        sync_account_size_from_mt5()
+        
         # Analyze all pairs across all signal timeframes
         tasks = []
         for pair in TRADING_PAIRS:
@@ -324,14 +446,17 @@ class MarketMonitor:
         """Check for outdated models and retrain them - runs periodically"""
         from ..ml.trainer import get_outdated_models, train_model
         
-        logger.info(f"Checking for outdated models (max age: {self.settings.RETRAIN_INTERVAL_HOURS}h)...")
+        logger.info(f"🔍 Checking for outdated models (max age: {self.settings.RETRAIN_INTERVAL_HOURS}h)...")
         outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
         
         if not outdated:
-            logger.info("All models are up-to-date")
+            logger.info("✅ All models are up-to-date")
             return
         
-        logger.info(f"Found {len(outdated)} outdated models, retraining...")
+        logger.warning(f"⚠️ Found {len(outdated)} outdated models, starting retrain...")
+        
+        success_count = 0
+        fail_count = 0
         
         for model_info in outdated:
             pair = model_info['pair']
@@ -339,22 +464,52 @@ class MarketMonitor:
             age = model_info['age_hours']
             
             if age is not None:
-                logger.info(f"Retraining {pair} {timeframe} (age: {age:.1f} hours)")
+                logger.info(f"🔄 Retraining {pair} {timeframe} (age: {age:.1f}h / max: {self.settings.RETRAIN_INTERVAL_HOURS}h)")
             else:
-                logger.info(f"Training {pair} {timeframe} (no existing model)")
+                logger.info(f"🆕 Training {pair} {timeframe} (no existing model)")
             
             try:
                 df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=self.settings.LOOKBACK_BARS)
-                if not df.empty:
-                    result = train_model(df, pair, timeframe)
-                    if 'error' in result:
-                        logger.warning(f"Failed to train {pair} {timeframe}: {result['error']}")
+                if df.empty:
+                    logger.warning(f"❌ No data available for {pair} {timeframe}")
+                    fail_count += 1
+                    continue
+                
+                # Train with auto-backtest
+                result = train_model(df, pair, timeframe)
+                
+                if 'error' in result:
+                    logger.error(f"❌ Training failed for {pair} {timeframe}: {result['error']}")
+                    fail_count += 1
                 else:
-                    logger.warning(f"No data available for {pair} {timeframe}")
+                    # Check if backtest was successful
+                    if 'backtest_results' in result:
+                        logger.info(f"✅ {pair} {timeframe} trained & backtested successfully - "
+                                   f"Accuracy: {result.get('training_accuracy', 0):.1%}, "
+                                   f"Trading Acc: {result.get('trading_accuracy', 0):.1%}")
+                    else:
+                        logger.warning(f"⚠️ {pair} {timeframe} trained but backtest missing")
+                    success_count += 1
+                    
             except Exception as e:
-                logger.error(f"Error retraining {pair} {timeframe}: {e}")
+                logger.error(f"❌ Error retraining {pair} {timeframe}: {e}")
+                import traceback
+                logger.error(f"Traceback: {traceback.format_exc()}")
+                fail_count += 1
         
-        logger.info("Outdated model retraining complete")
+        logger.info(f"📊 Retrain complete: ✅ {success_count} success, ❌ {fail_count} failed")
+        
+        # Send notification if there were failures
+        if fail_count > 0 and telegram_notifier._connected:
+            try:
+                await telegram_notifier.send_message(
+                    f"⚠️ Model Retraining Report\n"
+                    f"✅ Success: {success_count}\n"
+                    f"❌ Failed: {fail_count}\n"
+                    f"Check logs for details."
+                )
+            except:
+                pass
     
     async def start(self):
         """Start the market monitor"""
@@ -391,11 +546,11 @@ class MarketMonitor:
             replace_existing=True
         )
         
-        # Add retraining job - check every hour for outdated models
-        # This ensures models get retrained even after app restart
+        # Add retraining job - check every 2 hours for outdated models
+        # This ensures models get retrained soon after they become outdated
         self.scheduler.add_job(
             self._check_and_retrain_outdated_models,
-            IntervalTrigger(hours=1),  # Check every hour
+            IntervalTrigger(hours=2),  # Check every 2 hours (more frequent)
             id='retrain_models',
             name='Model Retraining Check',
             replace_existing=True
@@ -468,6 +623,38 @@ class MarketMonitor:
     def get_last_signals(self) -> Dict[str, Signal]:
         """Get last signals for all pairs"""
         return self.last_signals.copy()
+    
+    def get_risk_management_status(self):
+        """Get current risk management metrics"""
+        from ..schemas import RiskManagementStatus
+        
+        open_positions = self._get_open_positions_count()
+        daily_risk = self._get_daily_risk_exposure()
+        
+        # Get correlation warnings
+        warnings = []
+        if mt5_trader.connected:
+            positions = mt5_trader.get_open_positions()
+            if positions:
+                open_pairs = set(pos.get('symbol', '').replace('m', '').replace('.s', '').replace('pro', '') for pos in positions)
+                for pair in open_pairs:
+                    correlated = CORRELATED_PAIRS.get(pair, [])
+                    for other_pair in open_pairs:
+                        if other_pair != pair and other_pair in correlated:
+                            warnings.append(f"{pair} ↔️ {other_pair}")
+        
+        # Remove duplicates
+        warnings = list(set(warnings))
+        
+        return RiskManagementStatus(
+            open_positions=open_positions,
+            max_positions=self.settings.MAX_OPEN_POSITIONS,
+            daily_risk_percent=round(daily_risk, 2),
+            max_daily_risk_percent=self.settings.MAX_DAILY_RISK_PERCENT,
+            positions_available=max(0, self.settings.MAX_OPEN_POSITIONS - open_positions),
+            risk_available_percent=round(max(0, self.settings.MAX_DAILY_RISK_PERCENT - daily_risk), 2),
+            correlation_warnings=warnings
+        )
     
     async def analyze_now(self, pair: str = None) -> Dict[str, Signal]:
         """Manually trigger analysis"""

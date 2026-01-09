@@ -47,25 +47,74 @@
           background-position: -200% 0;
         }
       }
+      /* Mobile responsive */
+      @media (max-width: 768px) {
+        .container {
+          padding-left: 1rem;
+          padding-right: 1rem;
+        }
+        h1 {
+          font-size: 1.25rem;
+        }
+        h2 {
+          font-size: 1.125rem;
+        }
+        .grid {
+          grid-template-columns: 1fr !important;
+        }
+        .md\:grid-cols-2, .md\:grid-cols-3, .md\:grid-cols-4, .md\:grid-cols-6,
+        .lg\:grid-cols-3, .xl\:grid-cols-4 {
+          grid-template-columns: 1fr !important;
+        }
+        /* Stack buttons vertically on mobile */
+        nav .flex {
+          flex-direction: column;
+          gap: 0.5rem;
+        }
+        /* Smaller text on mobile */
+        .text-2xl {
+          font-size: 1.5rem;
+        }
+        .text-xl {
+          font-size: 1.25rem;
+        }
+        /* Table responsive */
+        .overflow-x-auto {
+          -webkit-overflow-scrolling: touch;
+        }
+        table {
+          font-size: 0.875rem;
+        }
+      }
+      @media (max-width: 480px) {
+        .px-4 {
+          padding-left: 0.75rem;
+          padding-right: 0.75rem;
+        }
+        .py-2 {
+          padding-top: 0.5rem;
+          padding-bottom: 0.5rem;
+        }
+      }
     </style>
   </head>
   <body class="bg-gray-100 min-h-screen">
     <nav class="bg-blue-800 text-white shadow-lg">
-      <div class="container mx-auto px-4 py-4">
-        <div class="flex justify-between items-center">
-          <div class="flex items-center space-x-4">
-            <h1 class="text-2xl font-bold">📈 Automate Analysis Forex</h1>
+      <div class="container mx-auto px-2 md:px-4 py-3 md:py-4">
+        <div class="flex flex-col md:flex-row justify-between items-center gap-2 md:gap-0">
+          <div class="flex items-center space-x-2 md:space-x-4">
+            <h1 class="text-lg md:text-2xl font-bold">📈 Automate Analysis Forex</h1>
             <span
               id="status-badge"
-              class="px-3 py-1 rounded-full text-sm bg-gray-500"
+              class="px-2 md:px-3 py-1 rounded-full text-xs md:text-sm bg-gray-500"
               >Loading...</span
             >
           </div>
-          <div class="flex items-center space-x-4">
-            <span id="telegram-status" class="text-sm">📱 Telegram: --</span>
+          <div class="flex items-center space-x-2 md:space-x-4">
+            <span id="telegram-status" class="text-xs md:text-sm">📱 Telegram: --</span>
             <button
               onclick="refreshAll()"
-              class="px-4 py-2 bg-blue-600 rounded hover:bg-blue-700"
+              class="px-3 md:px-4 py-1.5 md:py-2 text-sm md:text-base bg-blue-600 rounded hover:bg-blue-700"
             >
               🔄 Refresh
             </button>
@@ -74,110 +123,77 @@
       </div>
     </nav>
 
-    <main class="container mx-auto px-4 py-8">
+    <main class="container mx-auto px-2 md:px-4 py-4 md:py-8">
       <!-- Monitor Status -->
-      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
-        <div class="flex justify-between items-center mb-4">
-          <h2 class="text-xl font-semibold">🖥️ Monitor Status</h2>
-          <div class="space-x-2">
+      <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-6 md:mb-8">
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-3">
+          <h2 class="text-lg md:text-xl font-semibold">🖥️ Monitor Status</h2>
+          <div class="flex flex-wrap gap-2">
             <button
               onclick="startMonitor()"
-              class="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600"
+              class="px-3 md:px-4 py-1.5 md:py-2 text-sm md:text-base bg-green-500 text-white rounded hover:bg-green-600"
             >
               ▶️ Start
             </button>
             <button
               onclick="stopMonitor()"
-              class="px-4 py-2 bg-red-500 text-white rounded hover:bg-red-600"
+              class="px-3 md:px-4 py-1.5 md:py-2 text-sm md:text-base bg-red-500 text-white rounded hover:bg-red-600"
             >
               ⏹️ Stop
             </button>
             <button
               onclick="analyzeNow()"
-              class="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
+              class="px-3 md:px-4 py-1.5 md:py-2 text-sm md:text-base bg-blue-500 text-white rounded hover:bg-blue-600"
             >
               🔍 Analyze Now
             </button>
           </div>
         </div>
-        <div id="monitor-info" class="grid grid-cols-2 md:grid-cols-6 gap-4">
-          <div class="text-center p-4 bg-gray-50 rounded">
-            <div class="text-2xl font-bold" id="stat-status">--</div>
-            <div class="text-sm text-gray-600">Status</div>
+        <div id="monitor-info" class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 md:gap-4">
+          <div class="text-center p-3 md:p-4 bg-gray-50 rounded">
+            <div class="text-lg md:text-2xl font-bold" id="stat-status">--</div>
+            <div class="text-xs md:text-sm text-gray-600">Status</div>
           </div>
-          <div class="text-center p-4 bg-gray-50 rounded">
-            <div class="text-2xl font-bold" id="stat-signals">0</div>
-            <div class="text-sm text-gray-600">Signals Today</div>
+          <div class="text-center p-3 md:p-4 bg-gray-50 rounded">
+            <div class="text-lg md:text-2xl font-bold" id="stat-signals">0</div>
+            <div class="text-xs md:text-sm text-gray-600">Signals Today</div>
           </div>
-          <div class="text-center p-4 bg-green-50 rounded">
-            <div class="text-2xl font-bold text-green-600" id="stat-active">
+          <div class="text-center p-3 md:p-4 bg-green-50 rounded">
+            <div class="text-lg md:text-2xl font-bold text-green-600" id="stat-active">
               0
             </div>
-            <div class="text-sm text-gray-600">Active Now</div>
+            <div class="text-xs md:text-sm text-gray-600">Active Now</div>
           </div>
-          <div class="text-center p-4 bg-gray-50 rounded">
-            <div class="text-2xl font-bold" id="stat-uptime">--</div>
-            <div class="text-sm text-gray-600">Uptime</div>
+          <div class="text-center p-3 md:p-4 bg-gray-50 rounded">
+            <div class="text-lg md:text-2xl font-bold" id="stat-uptime">--</div>
+            <div class="text-xs md:text-sm text-gray-600">Uptime</div>
           </div>
-          <div class="text-center p-4 bg-gray-50 rounded">
-            <div class="text-2xl font-bold" id="stat-lastcheck">--</div>
-            <div class="text-sm text-gray-600">Last Check</div>
+          <div class="text-center p-3 md:p-4 bg-gray-50 rounded">
+            <div class="text-lg md:text-2xl font-bold" id="stat-lastcheck">--</div>
+            <div class="text-xs md:text-sm text-gray-600">Last Check</div>
           </div>
-          <div class="text-center p-4 bg-gray-50 rounded">
-            <div class="text-2xl font-bold" id="stat-nextcheck">--</div>
-            <div class="text-sm text-gray-600">Next Check</div>
+          <div class="text-center p-3 md:p-4 bg-gray-50 rounded">
+            <div class="text-lg md:text-2xl font-bold" id="stat-nextcheck">--</div>
+            <div class="text-xs md:text-sm text-gray-600">Next Check</div>
           </div>
-        </div>
-      </div>
-
-      <!-- Signals Grid -->
-      <h2 class="text-xl font-semibold mb-4">📊 Trading Signals</h2>
-      <div
-        id="signals-grid"
-        class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 mb-8"
-      >
-        <!-- Signal cards will be inserted here -->
-        <div class="loading h-64 rounded-lg"></div>
-        <div class="loading h-64 rounded-lg"></div>
-        <div class="loading h-64 rounded-lg"></div>
-        <div class="loading h-64 rounded-lg"></div>
-      </div>
-
-      <!-- Active Positions Section -->
-      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
-        <div class="flex justify-between items-center mb-4">
-          <h2 class="text-xl font-semibold">💼 Active Positions</h2>
-          <div class="flex items-center space-x-2">
-            <span id="positions-profit" class="text-lg font-bold">$0.00</span>
-            <button
-              onclick="fetchPositions()"
-              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm"
-            >
-              🔄 Refresh
-            </button>
-          </div>
-        </div>
-
-        <div id="positions-container">
-          <div class="text-center py-4 text-gray-500">Loading positions...</div>
         </div>
       </div>
 
       <!-- Trading Statistics Section -->
-      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
-        <div class="flex justify-between items-center mb-4">
-          <h2 class="text-xl font-semibold">📊 Trading Statistics</h2>
-          <div class="flex space-x-2">
+      <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-6 md:mb-8">
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
+          <h2 class="text-lg md:text-xl font-semibold">📊 Trading Statistics</h2>
+          <div class="flex flex-wrap gap-2">
             <button
               onclick="syncDeals()"
               id="sync-deals-btn"
-              class="px-3 py-1 bg-blue-500 text-white rounded hover:bg-blue-600 text-sm"
+              class="px-2 md:px-3 py-1 bg-blue-500 text-white rounded hover:bg-blue-600 text-xs md:text-sm"
             >
               🔄 Sync MT5 Deals
             </button>
             <button
               onclick="fetchStatistics()"
-              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm"
+              class="px-2 md:px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-xs md:text-sm"
             >
               🔄 Refresh
             </button>
@@ -187,61 +203,61 @@
         <!-- Main Stats Row -->
         <div
           id="stats-summary"
-          class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-4"
+          class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 md:gap-3 mb-4"
         >
-          <div class="text-center p-3 bg-blue-50 rounded">
+          <div class="text-center p-2 md:p-3 bg-blue-50 rounded">
             <div
-              class="text-xl font-bold text-blue-600"
+              class="text-base md:text-xl font-bold text-blue-600"
               id="stats-total-trades"
             >
               0
             </div>
             <div class="text-xs text-gray-600">Total Trades</div>
           </div>
-          <div class="text-center p-3 bg-purple-50 rounded">
-            <div class="text-xl font-bold text-purple-600" id="stats-win-rate">
+          <div class="text-center p-2 md:p-3 bg-purple-50 rounded">
+            <div class="text-base md:text-xl font-bold text-purple-600" id="stats-win-rate">
               0%
             </div>
             <div class="text-xs text-gray-600">Win Rate</div>
           </div>
-          <div class="text-center p-3 bg-green-50 rounded">
-            <div class="text-xl font-bold text-green-600" id="stats-tp1-hits">
+          <div class="text-center p-2 md:p-3 bg-green-50 rounded">
+            <div class="text-base md:text-xl font-bold text-green-600" id="stats-tp1-hits">
               0
             </div>
             <div class="text-xs text-gray-600">TP1 Hits</div>
           </div>
-          <div class="text-center p-3 bg-green-50 rounded">
-            <div class="text-xl font-bold text-green-600" id="stats-tp2-hits">
+          <div class="text-center p-2 md:p-3 bg-green-50 rounded">
+            <div class="text-base md:text-xl font-bold text-green-600" id="stats-tp2-hits">
               0
             </div>
             <div class="text-xs text-gray-600">TP2 Hits</div>
           </div>
-          <div class="text-center p-3 bg-green-50 rounded">
-            <div class="text-xl font-bold text-green-600" id="stats-realized">
+          <div class="text-center p-2 md:p-3 bg-green-50 rounded">
+            <div class="text-base md:text-xl font-bold text-green-600" id="stats-realized">
               $0
             </div>
             <div class="text-xs text-gray-600">Realized P/L</div>
           </div>
-          <div class="text-center p-3 bg-yellow-50 rounded">
-            <div class="text-xl font-bold text-yellow-600" id="stats-floating">
+          <div class="text-center p-2 md:p-3 bg-yellow-50 rounded">
+            <div class="text-base md:text-xl font-bold text-yellow-600" id="stats-floating">
               $0
             </div>
             <div class="text-xs text-gray-600">Floating P/L</div>
           </div>
-          <div class="text-center p-3 bg-green-50 rounded">
-            <div class="text-xl font-bold text-green-600" id="stats-net-profit">
+          <div class="text-center p-2 md:p-3 bg-green-50 rounded">
+            <div class="text-base md:text-xl font-bold text-green-600" id="stats-net-profit">
               $0
             </div>
             <div class="text-xs text-gray-600">Net Profit</div>
           </div>
-          <div class="text-center p-3 bg-blue-50 rounded">
-            <div class="text-xl font-bold text-blue-600" id="stats-open">0</div>
+          <div class="text-center p-2 md:p-3 bg-blue-50 rounded">
+            <div class="text-base md:text-xl font-bold text-blue-600" id="stats-open">0</div>
             <div class="text-xs text-gray-600">Open Now</div>
           </div>
         </div>
 
         <!-- Secondary Stats Row -->
-        <div class="grid grid-cols-4 gap-3 mb-4">
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 md:gap-3 mb-4">
           <div
             class="text-center p-2 bg-green-50 rounded border border-green-200"
           >
@@ -288,28 +304,139 @@
         </div>
       </div>
 
+      <!-- Active Positions Section -->
+      <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-6 md:mb-8">
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
+          <h2 class="text-lg md:text-xl font-semibold">💼 Active Positions</h2>
+          <div class="flex items-center space-x-2">
+            <span id="positions-profit" class="text-base md:text-lg font-bold">$0.00</span>
+            <button
+              onclick="fetchPositions()"
+              class="px-2 md:px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-xs md:text-sm"
+            >
+              🔄 Refresh
+            </button>
+          </div>
+        </div>
+
+        <div id="positions-container" class="overflow-x-auto">
+          <div class="text-center py-4 text-gray-500">Loading positions...</div>
+        </div>
+      </div>
+
+      <!-- Risk Management Status -->
+      <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-8">
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
+          <h2 class="text-lg md:text-xl font-semibold">🛡️ Risk Management</h2>
+          <button
+            onclick="syncAccountBalance()"
+            class="px-2 md:px-3 py-1 bg-blue-500 text-white rounded hover:bg-blue-600 text-xs md:text-sm"
+            id="sync-balance-btn"
+          >
+            💰 Sync Balance
+          </button>
+        </div>
+        
+        <!-- Account Info Section -->
+        <div class="mb-4 p-3 bg-gradient-to-r from-blue-50 to-green-50 rounded-lg border border-blue-200">
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div class="text-center">
+              <div class="text-xs text-gray-500 mb-1">Account Size</div>
+              <div class="text-lg font-bold text-blue-600" id="account-size">$--</div>
+              <div class="text-xs text-gray-400" id="account-size-source">From .env</div>
+            </div>
+            <div class="text-center">
+              <div class="text-xs text-gray-500 mb-1">MT5 Balance</div>
+              <div class="text-lg font-bold text-green-600" id="mt5-balance">$--</div>
+              <div class="text-xs text-gray-400">Live</div>
+            </div>
+            <div class="text-center">
+              <div class="text-xs text-gray-500 mb-1">Equity</div>
+              <div class="text-lg font-bold text-purple-600" id="mt5-equity">$--</div>
+              <div class="text-xs text-gray-400">Current</div>
+            </div>
+            <div class="text-center">
+              <div class="text-xs text-gray-500 mb-1">Risk/Trade</div>
+              <div class="text-lg font-bold text-orange-600" id="risk-per-trade">1.0%</div>
+              <div class="text-xs text-gray-400" id="risk-per-trade-usd">$--</div>
+            </div>
+          </div>
+        </div>
+        
+        <!-- Risk Metrics -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 md:gap-4">
+          <div class="text-center p-3 md:p-4 bg-blue-50 rounded">
+            <div class="text-xl md:text-2xl font-bold text-blue-600" id="risk-positions">0/4</div>
+            <div class="text-xs md:text-sm text-gray-600">Open Positions</div>
+            <div class="text-xs text-gray-500 mt-1" id="risk-positions-available">4 available</div>
+          </div>
+          <div class="text-center p-3 md:p-4 bg-green-50 rounded">
+            <div class="text-xl md:text-2xl font-bold text-green-600" id="risk-daily">0.0%</div>
+            <div class="text-xs md:text-sm text-gray-600">Daily Risk</div>
+            <div class="text-xs text-gray-500 mt-1" id="risk-available">5.0% available</div>
+          </div>
+          <div class="text-center p-3 md:p-4 bg-purple-50 rounded">
+            <div class="text-xl md:text-2xl font-bold text-purple-600" id="risk-max-daily">5.0%</div>
+            <div class="text-xs md:text-sm text-gray-600">Max Daily Risk</div>
+          </div>
+          <div class="text-center p-3 md:p-4 bg-yellow-50 rounded">
+            <div class="text-xl md:text-2xl font-bold text-yellow-600" id="risk-correlations">0</div>
+            <div class="text-xs md:text-sm text-gray-600">Correlations</div>
+            <div class="text-xs text-gray-500 mt-1" id="risk-correlation-list">None</div>
+          </div>
+        </div>
+        <div id="risk-warnings" class="mt-4 hidden">
+          <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4">
+            <div class="flex">
+              <div class="flex-shrink-0">
+                <svg class="h-5 w-5 text-yellow-400" viewBox="0 0 20 20" fill="currentColor">
+                  <path fill-rule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clip-rule="evenodd" />
+                </svg>
+              </div>
+              <div class="ml-3">
+                <h3 class="text-sm font-medium text-yellow-800">Risk Warnings</h3>
+                <div class="mt-2 text-sm text-yellow-700" id="risk-warning-details"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Signals Grid -->
+      <h2 class="text-lg md:text-xl font-semibold mb-4">📶 Trading Signals</h2>
+      <div
+        id="signals-grid"
+        class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4 md:gap-6 mb-8"
+      >
+        <!-- Signal cards will be inserted here -->
+        <div class="loading h-64 rounded-lg"></div>
+        <div class="loading h-64 rounded-lg"></div>
+        <div class="loading h-64 rounded-lg"></div>
+        <div class="loading h-64 rounded-lg"></div>
+      </div>
+
       <!-- Signal History Section -->
-      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
-        <div class="flex justify-between items-center mb-4">
-          <h2 class="text-xl font-semibold">📜 Signal History</h2>
+      <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-6 md:mb-8">
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
+          <h2 class="text-lg md:text-xl font-semibold">📜 Signal History</h2>
           <button
             onclick="fetchSignalHistory()"
-            class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm"
+            class="px-2 md:px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-xs md:text-sm"
           >
             🔄 Refresh
           </button>
         </div>
 
-        <div class="overflow-x-auto">
-          <table class="w-full text-sm">
+        <div class="overflow-x-auto -mx-4 md:mx-0">
+          <table class="w-full text-xs md:text-sm min-w-full">
             <thead class="bg-gray-100">
               <tr>
-                <th class="px-3 py-2 text-left">Time</th>
-                <th class="px-3 py-2 text-left">Pair</th>
-                <th class="px-3 py-2 text-center">Side</th>
-                <th class="px-3 py-2 text-center">Confidence</th>
-                <th class="px-3 py-2 text-center">Traded</th>
-                <th class="px-3 py-2 text-right">Entry Price</th>
+                <th class="px-2 md:px-3 py-2 text-left sticky left-0 bg-gray-100">Time</th>
+                <th class="px-2 md:px-3 py-2 text-left">Pair</th>
+                <th class="px-2 md:px-3 py-2 text-center">Side</th>
+                <th class="px-2 md:px-3 py-2 text-center">Conf</th>
+                <th class="px-2 md:px-3 py-2 text-center">Traded</th>
+                <th class="px-2 md:px-3 py-2 text-right">Entry</th>
               </tr>
             </thead>
             <tbody id="signal-history-table">
@@ -324,39 +451,47 @@
       </div>
 
       <!-- Model Training Info -->
-      <div class="bg-white rounded-lg shadow-md p-6 mb-8">
-        <div class="flex justify-between items-center mb-4">
-          <h2 class="text-xl font-semibold">🤖 Model Training Status</h2>
-          <button
-            onclick="fetchModelsInfo()"
-            class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm"
-          >
-            🔄 Refresh
-          </button>
+      <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-6 md:mb-8">
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
+          <h2 class="text-lg md:text-xl font-semibold">🤖 Model Training Status</h2>
+          <div class="flex gap-2">
+            <button
+              onclick="fetchModelsInfo()"
+              class="px-2 md:px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-xs md:text-sm"
+            >
+              🔄 Refresh
+            </button>
+            <button
+              onclick="retrainOutdatedModels()"
+              class="px-2 md:px-3 py-1 bg-yellow-500 text-white rounded hover:bg-yellow-600 text-xs md:text-sm"
+            >
+              ⚡ Retrain Outdated
+            </button>
+          </div>
         </div>
 
         <!-- Summary -->
-        <div id="models-summary" class="grid grid-cols-4 gap-4 mb-4">
-          <div class="text-center p-3 bg-blue-50 rounded">
-            <div class="text-xl font-bold text-blue-600" id="models-total">
+        <div id="models-summary" class="grid grid-cols-2 sm:grid-cols-4 gap-2 md:gap-4 mb-4">
+          <div class="text-center p-2 md:p-3 bg-blue-50 rounded">
+            <div class="text-base md:text-xl font-bold text-blue-600" id="models-total">
               --
             </div>
             <div class="text-xs text-gray-600">Total Models</div>
           </div>
-          <div class="text-center p-3 bg-green-50 rounded">
-            <div class="text-xl font-bold text-green-600" id="models-trained">
+          <div class="text-center p-2 md:p-3 bg-green-50 rounded">
+            <div class="text-base md:text-xl font-bold text-green-600" id="models-trained">
               --
             </div>
             <div class="text-xs text-gray-600">Trained</div>
           </div>
-          <div class="text-center p-3 bg-yellow-50 rounded">
-            <div class="text-xl font-bold text-yellow-600" id="models-outdated">
+          <div class="text-center p-2 md:p-3 bg-yellow-50 rounded">
+            <div class="text-base md:text-xl font-bold text-yellow-600" id="models-outdated">
               --
             </div>
             <div class="text-xs text-gray-600">Outdated (&gt;6h)</div>
           </div>
-          <div class="text-center p-3 bg-red-50 rounded">
-            <div class="text-xl font-bold text-red-600" id="models-missing">
+          <div class="text-center p-2 md:p-3 bg-red-50 rounded">
+            <div class="text-base md:text-xl font-bold text-red-600" id="models-missing">
               --
             </div>
             <div class="text-xs text-gray-600">Not Trained</div>
@@ -364,14 +499,14 @@
         </div>
 
         <!-- Models Table -->
-        <div class="overflow-x-auto">
-          <table class="w-full text-sm">
+        <div class="overflow-x-auto -mx-4 md:mx-0">
+          <table class="w-full text-xs md:text-sm min-w-full">
             <thead class="bg-gray-100">
               <tr>
-                <th class="px-3 py-2 text-left">Pair</th>
-                <th class="px-3 py-2 text-center">H1</th>
-                <th class="px-3 py-2 text-center">H4</th>
-                <th class="px-3 py-2 text-center">D1</th>
+                <th class="px-2 md:px-3 py-2 text-left sticky left-0 bg-gray-100">Pair</th>
+                <th class="px-2 md:px-3 py-2 text-center">H1</th>
+                <th class="px-2 md:px-3 py-2 text-center">H4</th>
+                <th class="px-2 md:px-3 py-2 text-center">D1</th>
               </tr>
             </thead>
             <tbody id="models-table">
@@ -488,12 +623,12 @@
       </div>
 
       <!-- Telegram Test -->
-      <div class="bg-white rounded-lg shadow-md p-6">
-        <h2 class="text-xl font-semibold mb-4">📱 Telegram</h2>
-        <div class="flex items-center space-x-4">
+      <div class="bg-white rounded-lg shadow-md p-4 md:p-6">
+        <h2 class="text-lg md:text-xl font-semibold mb-4">📱 Telegram</h2>
+        <div class="flex flex-col md:flex-row items-stretch md:items-center gap-2 md:space-x-4">
           <button
             onclick="testTelegram()"
-            class="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
+            class="px-3 md:px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 text-sm md:text-base"
           >
             🧪 Test Connection
           </button>
@@ -501,22 +636,22 @@
             type="text"
             id="telegram-message"
             placeholder="Custom message..."
-            class="flex-1 px-4 py-2 border rounded"
+            class="flex-1 px-3 md:px-4 py-2 border rounded text-sm md:text-base"
           />
           <button
             onclick="sendTelegramMessage()"
-            class="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600"
+            class="px-3 md:px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600 text-sm md:text-base"
           >
             📤 Send
           </button>
         </div>
-        <div id="telegram-result" class="mt-4 text-sm"></div>
+        <div id="telegram-result" class="mt-4 text-xs md:text-sm"></div>
       </div>
     </main>
 
-    <footer class="bg-gray-800 text-white py-4 mt-8">
-      <div class="container mx-auto px-4 text-center">
-        <p>
+    <footer class="bg-gray-800 text-white py-3 md:py-4 mt-6 md:mt-8">
+      <div class="container mx-auto px-2 md:px-4 text-center">
+        <p class="text-xs md:text-base">
           Automate Analysis Forex v2.0.0 | Real-time Forex Analysis & Trading
           Signals
         </p>
@@ -532,7 +667,10 @@
         "AUDUSD",
         "USDCAD",
         "USDCHF",
-        "XAUUSD",
+        "NZDUSD",
+        "EURGBP",
+        "AUDNZD",
+        "EURAUD",
       ];
       const PAIR_NAMES = {
         EURUSD: "EUR/USD",
@@ -541,7 +679,10 @@
         AUDUSD: "AUD/USD",
         USDCAD: "USD/CAD",
         USDCHF: "USD/CHF",
-        XAUUSD: "XAU/USD",
+        NZDUSD: "NZD/USD",
+        EURGBP: "EUR/GBP",
+        AUDNZD: "AUD/NZD",
+        EURAUD: "EUR/AUD",
       };
 
       async function fetchStatus() {
@@ -549,11 +690,78 @@
           const res = await fetch(`${API_BASE}/api/status`);
           const data = await res.json();
           updateStatusUI(data);
+          
+          // Also fetch MT5 account info for balance display
+          await updateAccountInfo();
         } catch (e) {
           console.error("Error fetching status:", e);
           document.getElementById("status-badge").textContent = "Error";
           document.getElementById("status-badge").className =
             "px-3 py-1 rounded-full text-sm bg-red-500";
+        }
+      }
+
+      async function updateAccountInfo() {
+        try {
+          // First get account size from settings
+          const statusRes = await fetch(`${API_BASE}/api/status`);
+          const statusData = await statusRes.json();
+          const accountSizeFromSettings = statusData.account_size || 100;
+          
+          // Set Risk/Trade percent (from settings)
+          document.getElementById("risk-per-trade").textContent = "1.0%";
+          
+          // Try to fetch MT5 account data
+          try {
+            const res = await fetch(`${API_BASE}/api/mt5/account`);
+            const data = await res.json();
+            
+            console.log("MT5 Account Data:", data); // Debug log
+            
+            if (data.connected && data.account) {
+              // MT5 connected - show live data
+              document.getElementById("mt5-balance").textContent = 
+                `$${data.account.balance.toFixed(2)}`;
+              document.getElementById("mt5-equity").textContent = 
+                `$${data.account.equity.toFixed(2)}`;
+              
+              // Show account size (which may be auto-synced)
+              document.getElementById("account-size").textContent = 
+                `$${accountSizeFromSettings.toFixed(2)}`;
+              document.getElementById("account-size-source").textContent = 
+                accountSizeFromSettings === data.account.balance ? "Auto-synced" : "From .env";
+            } else {
+              // MT5 not connected
+              console.log("MT5 not connected:", data.message);
+              document.getElementById("mt5-balance").textContent = "N/A";
+              document.getElementById("mt5-equity").textContent = "N/A";
+              document.getElementById("account-size-source").textContent = "From .env";
+            }
+          } catch (mt5Error) {
+            console.error("Error fetching MT5 account:", mt5Error);
+            document.getElementById("mt5-balance").textContent = "N/A";
+            document.getElementById("mt5-equity").textContent = "N/A";
+            document.getElementById("account-size-source").textContent = "From .env";
+          }
+          
+          // Always show account size from settings
+          document.getElementById("account-size").textContent = 
+            `$${accountSizeFromSettings.toFixed(2)}`;
+          
+          // Calculate risk per trade in USD
+          const riskPercent = 0.01; // 1%
+          const riskUsd = accountSizeFromSettings * riskPercent;
+          document.getElementById("risk-per-trade-usd").textContent = 
+            `$${riskUsd.toFixed(2)}`;
+            
+        } catch (e) {
+          console.error("Error in updateAccountInfo:", e);
+          // Fallback to showing N/A
+          document.getElementById("mt5-balance").textContent = "N/A";
+          document.getElementById("mt5-equity").textContent = "N/A";
+          document.getElementById("account-size").textContent = "$100.00";
+          document.getElementById("account-size-source").textContent = "Error";
+          document.getElementById("risk-per-trade-usd").textContent = "$1.00";
         }
       }
 
@@ -607,6 +815,81 @@
         // Update signals from status
         if (data.last_signals) {
           updateSignalsFromStatus(data.last_signals);
+        }
+
+        // Update risk management UI
+        if (data.risk_management) {
+          updateRiskManagementUI(data.risk_management);
+        }
+      }
+
+      function updateRiskManagementUI(risk) {
+        // Open positions
+        document.getElementById("risk-positions").textContent = 
+          `${risk.open_positions}/${risk.max_positions}`;
+        document.getElementById("risk-positions-available").textContent = 
+          `${risk.positions_available} available`;
+        
+        // Daily risk
+        const riskPercent = risk.daily_risk_percent || 0;
+        const maxRisk = risk.max_daily_risk_percent || 5;
+        document.getElementById("risk-daily").textContent = `${riskPercent.toFixed(2)}%`;
+        document.getElementById("risk-available").textContent = 
+          `${risk.risk_available_percent.toFixed(2)}% available`;
+        document.getElementById("risk-max-daily").textContent = `${maxRisk}%`;
+        
+        // Update colors based on risk level
+        const dailyRiskEl = document.getElementById("risk-daily");
+        const riskRatio = riskPercent / maxRisk;
+        if (riskRatio >= 0.8) {
+          dailyRiskEl.className = "text-2xl font-bold text-red-600";
+        } else if (riskRatio >= 0.6) {
+          dailyRiskEl.className = "text-2xl font-bold text-yellow-600";
+        } else {
+          dailyRiskEl.className = "text-2xl font-bold text-green-600";
+        }
+        
+        // Positions color
+        const positionsEl = document.getElementById("risk-positions");
+        const posRatio = risk.open_positions / risk.max_positions;
+        if (posRatio >= 1.0) {
+          positionsEl.className = "text-2xl font-bold text-red-600";
+        } else if (posRatio >= 0.75) {
+          positionsEl.className = "text-2xl font-bold text-yellow-600";
+        } else {
+          positionsEl.className = "text-2xl font-bold text-blue-600";
+        }
+        
+        // Correlations
+        const correlations = risk.correlation_warnings || [];
+        document.getElementById("risk-correlations").textContent = correlations.length;
+        if (correlations.length > 0) {
+          document.getElementById("risk-correlation-list").textContent = 
+            correlations.join(", ");
+          
+          // Show warning box
+          const warningBox = document.getElementById("risk-warnings");
+          warningBox.classList.remove("hidden");
+          document.getElementById("risk-warning-details").innerHTML = 
+            `<strong>Correlated pairs detected:</strong><br>${correlations.map(c => `• ${c}`).join("<br>")}`;
+        } else {
+          document.getElementById("risk-correlation-list").textContent = "None";
+          document.getElementById("risk-warnings").classList.add("hidden");
+        }
+        
+        // Show warning if limits are close
+        const warnings = [];
+        if (posRatio >= 0.8) {
+          warnings.push(`⚠️ Positions near limit (${risk.open_positions}/${risk.max_positions})`);
+        }
+        if (riskRatio >= 0.8) {
+          warnings.push(`⚠️ Daily risk near limit (${riskPercent.toFixed(2)}%/${maxRisk}%)`);
+        }
+        
+        if (warnings.length > 0 && correlations.length === 0) {
+          const warningBox = document.getElementById("risk-warnings");
+          warningBox.classList.remove("hidden");
+          document.getElementById("risk-warning-details").innerHTML = warnings.join("<br>");
         }
       }
 
@@ -1516,6 +1799,117 @@
         }
       }
 
+      // ============== Manual Retrain ==============
+      async function retrainOutdatedModels() {
+        if (!confirm("⚡ Trigger manual retrain for outdated models?\n\nThis will retrain all models older than 6 hours. The process may take several minutes.")) {
+          return;
+        }
+
+        try {
+          const button = event.target;
+          button.disabled = true;
+          button.textContent = "⏳ Retraining...";
+          
+          const res = await fetch(`${API_BASE}/api/retrain/outdated`, {
+            method: 'POST'
+          });
+          const data = await res.json();
+          
+          if (data.outdated_count === 0) {
+            alert("✅ All models are up-to-date!\n\nNo retraining needed.");
+          } else {
+            alert(`🔄 Retraining ${data.outdated_count} outdated models:\n\n${data.models.map(m => `• ${m.pair} ${m.timeframe}`).join('\n')}\n\n⏳ Check logs for progress...`);
+            
+            // Refresh model info after 5 seconds
+            setTimeout(() => {
+              fetchModelsInfo();
+              fetchReliability();
+            }, 5000);
+          }
+          
+          button.disabled = false;
+          button.textContent = "⚡ Retrain Outdated";
+        } catch (e) {
+          console.error("Error triggering retrain:", e);
+          alert("❌ Failed to trigger retrain: " + e.message);
+          event.target.disabled = false;
+          event.target.textContent = "⚡ Retrain Outdated";
+        }
+      }
+
+      // ============== Scheduler Status ==============
+      async function checkSchedulerStatus() {
+        try {
+          const res = await fetch(`${API_BASE}/api/scheduler/status`);
+          const data = await res.json();
+          
+          if (data.running) {
+            console.log("✅ Scheduler is running");
+            console.log("📋 Active jobs:", data.jobs);
+          } else {
+            console.warn("⚠️ Scheduler is not running!");
+          }
+          
+          return data;
+        } catch (e) {
+          console.error("Error checking scheduler:", e);
+          return null;
+        }
+      }
+
+      // ============== Account Balance Sync ==============
+      async function syncAccountBalance() {
+        try {
+          const button = event.target;
+          button.disabled = true;
+          button.textContent = "⏳ Syncing...";
+          
+          const res = await fetch(`${API_BASE}/api/account/sync-balance`, {
+            method: 'POST'
+          });
+          const data = await res.json();
+          
+          if (data.success) {
+            // Update display immediately
+            document.getElementById("mt5-balance").textContent = 
+              `$${data.balance.toFixed(2)}`;
+            document.getElementById("mt5-equity").textContent = 
+              `$${data.equity.toFixed(2)}`;
+            document.getElementById("account-size").textContent = 
+              `$${data.balance.toFixed(2)}`;
+            document.getElementById("account-size-source").textContent = 
+              "✅ Just synced";
+            
+            // Show success message
+            const message = `✅ Balance Synced Successfully!\n\n` +
+              `Account Size: $${data.balance.toFixed(2)}\n` +
+              `Balance: $${data.balance.toFixed(2)}\n` +
+              `Equity: $${data.equity.toFixed(2)}\n\n` +
+              `Position sizing will now use updated balance.`;
+            alert(message);
+            
+            // Refresh full status after 1 second
+            setTimeout(() => {
+              fetchStatus();
+            }, 1000);
+          } else {
+            const balance = data.balance || 0;
+            const message = `ℹ️ ${data.message}\n\n` +
+              `Current Balance: $${balance.toFixed(2)}\n\n` +
+              (balance > 0 ? `No significant change detected (>1%).` : `MT5 not connected.`);
+            alert(message);
+          }
+          
+          button.disabled = false;
+          button.textContent = "💰 Sync Balance";
+        } catch (e) {
+          console.error("Error syncing balance:", e);
+          alert("❌ Failed to sync balance: " + e.message);
+          event.target.disabled = false;
+          event.target.textContent = "💰 Sync Balance";
+        }
+      }
+
       function updateSignalHistoryUI(history) {
         const tbody = document.getElementById("signal-history-table");
         tbody.innerHTML = "";
@@ -1569,6 +1963,7 @@
       fetchPositions();
       fetchStatistics();
       fetchSignalHistory();
+      checkSchedulerStatus(); // Check if scheduler is running
 
       // Auto-refresh every 30 seconds
       setInterval(fetchStatus, 30000);
