@@ -412,6 +412,13 @@ class MarketMonitor:
         from app.config import sync_account_size_from_mt5
         sync_account_size_from_mt5()
         
+        # Check model status before generating signals
+        from ..ml.trainer import get_outdated_models
+        outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+        if outdated:
+            outdated_count = len(outdated)
+            logger.warning(f"⚠️ Using {outdated_count} outdated models for signals (retrain scheduled)")
+        
         # Analyze all pairs across all signal timeframes
         tasks = []
         for pair in TRADING_PAIRS:
@@ -533,6 +540,37 @@ class MarketMonitor:
                 logger.info("🤖 MT5 Auto Trading enabled and connected")
             else:
                 logger.warning("⚠️ MT5 Auto Trading enabled but connection failed")
+        
+        # Check for outdated models BEFORE first monitoring cycle
+        from ..ml.trainer import get_outdated_models
+        outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+        
+        # Check for CRITICALLY outdated models (e.g., app was off for a week)
+        critically_outdated = get_outdated_models(self.settings.FORCE_RETRAIN_AFTER_HOURS)
+        
+        if critically_outdated:
+            # Models are too old - MUST retrain before any trading
+            logger.error(f"🚨 CRITICAL: {len(critically_outdated)} models are > {self.settings.FORCE_RETRAIN_AFTER_HOURS}h old!")
+            logger.warning("⛔ Trading BLOCKED until models are retrained (market may have changed significantly)")
+            logger.info("🔄 Starting mandatory retrain...")
+            
+            # Force retrain regardless of RETRAIN_ON_STARTUP setting
+            await self._check_and_retrain_outdated_models()
+            logger.info("✅ Mandatory retrain complete, trading unlocked")
+            
+        elif outdated:
+            logger.warning(f"⚠️ Found {len(outdated)} outdated models at startup (> {self.settings.RETRAIN_INTERVAL_HOURS}h)")
+            
+            # Option: retrain BEFORE first monitoring (if enabled in settings)
+            if self.settings.RETRAIN_ON_STARTUP:
+                logger.info("🔄 RETRAIN_ON_STARTUP=True, retraining before first signal...")
+                await self._check_and_retrain_outdated_models()
+                logger.info("✅ Retrain complete, proceeding with monitoring")
+            else:
+                logger.info("💡 Using existing models for first cycle (RETRAIN_ON_STARTUP=False)")
+                logger.info("💡 Models will be retrained in background after 30 seconds")
+        else:
+            logger.info("✅ All models are up-to-date")
         
         # Create scheduler
         self.scheduler = AsyncIOScheduler()

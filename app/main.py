@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pathlib import Path
 
-from .config import get_settings, TRADING_PAIRS, PAIR_NAMES, TIMEFRAMES, LOGS_DIR
+from .config import get_settings, TRADING_PAIRS, PAIR_NAMES, TIMEFRAMES, LOGS_DIR, cleanup_old_logs
 from .schemas import (
     Signal, TradingPair, TrainRequest, TrainResult, 
     SystemStatus, MonitorStatus, SignalSide
@@ -31,7 +31,7 @@ from .ml.trainer import train_model, get_trainer, get_all_models_info
 logger.add(
     LOGS_DIR / "app_{time}.log",
     rotation="1 day",
-    retention="7 days",
+    retention="3 days",  # Loguru auto-cleanup after 3 days
     level="INFO"
 )
 
@@ -43,6 +43,9 @@ START_TIME = time.time()
 async def lifespan(app: FastAPI):
     """Application lifespan handler"""
     logger.info("Starting Automate Analysis Forex...")
+    
+    # Cleanup old logs on startup
+    cleanup_old_logs(max_age_days=3)
     
     # Start market monitor automatically
     try:
@@ -121,6 +124,21 @@ async def get_status():
 async def health_check():
     """Health check endpoint"""
     return {"status": "healthy", "timestamp": datetime.now().isoformat()}
+
+
+@app.post("/api/logs/cleanup")
+async def cleanup_logs_endpoint(max_age_days: int = 3):
+    """Manually trigger log cleanup"""
+    try:
+        deleted_count = cleanup_old_logs(max_age_days)
+        return {
+            "success": True,
+            "deleted": deleted_count,
+            "message": f"Deleted {deleted_count} log files older than {max_age_days} days"
+        }
+    except Exception as e:
+        logger.error(f"Error in cleanup endpoint: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 # ============== Pairs Endpoints ==============

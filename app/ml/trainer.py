@@ -55,14 +55,14 @@ class EnsembleTrainer:
                 eval_metric='mlogloss',
                 use_label_encoder=False,
                 random_state=42,
-                n_jobs=-1
+                n_jobs=1  # Single job to prevent memory leak
             ),
             'rf': RandomForestClassifier(
                 n_estimators=100,
                 max_depth=10,
                 class_weight='balanced',
                 random_state=42,
-                n_jobs=-1
+                n_jobs=1  # Single job to prevent memory leak
             )
         }
         
@@ -73,7 +73,7 @@ class EnsembleTrainer:
                 learning_rate=0.1,
                 class_weight='balanced',
                 random_state=42,
-                n_jobs=-1,
+                n_jobs=1,  # Single job to prevent memory leak
                 verbose=-1
             )
         
@@ -84,7 +84,8 @@ class EnsembleTrainer:
                 learning_rate=0.1,
                 loss_function='MultiClass',
                 random_state=42,
-                verbose=False
+                verbose=False,
+                thread_count=1  # Single thread to prevent memory leak
             )
         
         return models
@@ -316,13 +317,20 @@ class EnsembleTrainer:
             return False
         
         try:
-            artifact = joblib.load(model_path)
+            # Load without memory mapping to prevent temp folder leaks
+            artifact = joblib.load(model_path, mmap_mode=None)
             self.models = artifact['models']
             self.scaler = artifact['scaler']
             self.feature_columns = artifact['feature_columns']
             self.trained_at = artifact.get('trained_at')
             self.metrics = artifact.get('metrics', {})
             self.backtest_results = artifact.get('backtest_results', {})
+            
+            # Set n_jobs=1 for all loaded models to prevent parallel processing leaks
+            for model_name, model in self.models.items():
+                if hasattr(model, 'n_jobs'):
+                    model.n_jobs = 1
+            
             logger.info(f"Models loaded from {model_path}")
             return True
         except Exception as e:

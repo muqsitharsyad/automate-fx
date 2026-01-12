@@ -3,8 +3,10 @@ Configuration module for Automate Analysis Forex
 """
 from pathlib import Path
 from typing import List
+from datetime import datetime, timedelta
 from pydantic_settings import BaseSettings
 from functools import lru_cache
+from loguru import logger
 
 
 class Settings(BaseSettings):
@@ -31,6 +33,8 @@ class Settings(BaseSettings):
     # Model Settings
     RETRAIN_INTERVAL_HOURS: int = 6
     LOOKBACK_BARS: int = 1000
+    RETRAIN_ON_STARTUP: bool = False  # Retrain outdated models before first signal (delays startup)
+    FORCE_RETRAIN_AFTER_HOURS: int = 48  # FORCE retrain if model older than this (no signal until retrained)
     
     # MT5 Auto Trading Configuration
     MT5_ACCOUNT: int = 0  # MT5 account number
@@ -180,3 +184,36 @@ CORRELATED_PAIRS = {
     "AUDNZD": ["AUDUSD", "NZDUSD"],
     "EURAUD": ["EURUSD", "AUDUSD"],
 }
+
+
+def cleanup_old_logs(max_age_days: int = 3) -> int:
+    """
+    Delete log files older than specified days
+    
+    Args:
+        max_age_days: Maximum age of log files to keep (default 3 days)
+        
+    Returns:
+        Number of files deleted
+    """
+    deleted_count = 0
+    cutoff_date = datetime.now() - timedelta(days=max_age_days)
+    
+    try:
+        for log_file in LOGS_DIR.glob("app_*.log"):
+            # Get file modification time
+            file_mtime = datetime.fromtimestamp(log_file.stat().st_mtime)
+            
+            if file_mtime < cutoff_date:
+                log_file.unlink()
+                deleted_count += 1
+                logger.debug(f"Deleted old log: {log_file.name}")
+        
+        if deleted_count > 0:
+            logger.info(f"🗑️ Cleaned up {deleted_count} old log files (older than {max_age_days} days)")
+        
+        return deleted_count
+    except Exception as e:
+        logger.error(f"Error cleaning up logs: {e}")
+        return 0
+
