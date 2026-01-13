@@ -482,19 +482,19 @@
             <div class="text-base md:text-xl font-bold text-green-600" id="models-trained">
               --
             </div>
-            <div class="text-xs text-gray-600">Trained</div>
+            <div class="text-xs text-gray-600">Up To Date</div>
           </div>
           <div class="text-center p-2 md:p-3 bg-yellow-50 rounded">
             <div class="text-base md:text-xl font-bold text-yellow-600" id="models-outdated">
               --
             </div>
-            <div class="text-xs text-gray-600">Outdated (&gt;6h)</div>
+            <div class="text-xs text-gray-600">Need Retrain</div>
           </div>
           <div class="text-center p-2 md:p-3 bg-red-50 rounded">
             <div class="text-base md:text-xl font-bold text-red-600" id="models-missing">
               --
             </div>
-            <div class="text-xs text-gray-600">Not Trained</div>
+            <div class="text-xs text-gray-600">Missing</div>
           </div>
         </div>
 
@@ -841,7 +841,12 @@
         // Update colors based on risk level
         const dailyRiskEl = document.getElementById("risk-daily");
         const riskRatio = riskPercent / maxRisk;
-        if (riskRatio >= 0.8) {
+        const exceededMax = riskPercent > maxRisk;
+        
+        if (exceededMax) {
+          dailyRiskEl.className = "text-2xl font-bold text-red-600 animate-pulse";
+          dailyRiskEl.title = `⚠️ EXCEEDED MAX! ${riskPercent.toFixed(2)}% > ${maxRisk}%`;
+        } else if (riskRatio >= 0.8) {
           dailyRiskEl.className = "text-2xl font-bold text-red-600";
         } else if (riskRatio >= 0.6) {
           dailyRiskEl.className = "text-2xl font-bold text-yellow-600";
@@ -877,19 +882,30 @@
           document.getElementById("risk-warnings").classList.add("hidden");
         }
         
-        // Show warning if limits are close
+        // Show warning if limits are close or exceeded
         const warnings = [];
-        if (posRatio >= 0.8) {
+        if (posRatio >= 1.0) {
+          warnings.push(`🚨 <strong>MAX POSITIONS REACHED!</strong> (${risk.open_positions}/${risk.max_positions})`);
+        } else if (posRatio >= 0.8) {
           warnings.push(`⚠️ Positions near limit (${risk.open_positions}/${risk.max_positions})`);
         }
-        if (riskRatio >= 0.8) {
+        
+        if (exceededMax) {
+          warnings.push(`🚨 <strong>DAILY RISK EXCEEDED!</strong> (${riskPercent.toFixed(2)}% > ${maxRisk}% max)`);
+        } else if (riskRatio >= 0.8) {
           warnings.push(`⚠️ Daily risk near limit (${riskPercent.toFixed(2)}%/${maxRisk}%)`);
         }
         
-        if (warnings.length > 0 && correlations.length === 0) {
-          const warningBox = document.getElementById("risk-warnings");
+        // Always show warning box if there are warnings (not just when no correlations)
+        const warningBox = document.getElementById("risk-warnings");
+        if (warnings.length > 0) {
           warningBox.classList.remove("hidden");
-          document.getElementById("risk-warning-details").innerHTML = warnings.join("<br>");
+          const existingWarnings = document.getElementById("risk-warning-details").innerHTML;
+          const correlationWarnings = correlations.length > 0 ? 
+            `<strong>Correlated pairs detected:</strong><br>${correlations.map(c => `• ${c}`).join("<br>")}<br>` : '';
+          document.getElementById("risk-warning-details").innerHTML = correlationWarnings + warnings.join("<br>");
+        } else if (correlations.length === 0) {
+          warningBox.classList.add("hidden");
         }
       }
 
@@ -979,10 +995,10 @@
 
         const sideEmoji =
           signal.side === "long"
-            ? "🟢 BUY"
+            ? "🟢 LONG"
             : signal.side === "short"
-            ? "🔴 SELL"
-            : "⏳ NO SIGNAL";
+            ? "🔴 SHORT"
+            : "⏸️ NO SIGNAL";
 
         const confLevel =
           signal.confidence >= 0.85
@@ -1932,9 +1948,19 @@
               ? "bg-red-100 text-red-800"
               : "bg-gray-100 text-gray-800";
 
-          const timestamp = signal.timestamp
-            ? new Date(signal.timestamp).toLocaleString()
-            : "-";
+          // Parse timestamp properly (format: "2026-01-12 08:36:15")
+          let timestamp = "-";
+          if (signal.timestamp) {
+            // Replace space with T for ISO format compatibility
+            const isoTimestamp = signal.timestamp.replace(' ', 'T');
+            const date = new Date(isoTimestamp);
+            if (!isNaN(date.getTime())) {
+              timestamp = date.toLocaleString();
+            } else {
+              // Fallback: display as-is
+              timestamp = signal.timestamp;
+            }
+          }
 
           row.innerHTML = `
             <td class="px-3 py-2 text-xs">${timestamp}</td>

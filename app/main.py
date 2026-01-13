@@ -276,17 +276,22 @@ async def train_pair_model(pair: str, timeframe: str = "H1"):
 async def get_models_info():
     """Get info about all trained models"""
     models = get_all_models_info()
+    settings = get_settings()
+    retrain_hours = settings.RETRAIN_INTERVAL_HOURS
     
     # Calculate summary
     total = len(models)
     trained = sum(1 for m in models if m['exists'])
-    outdated = sum(1 for m in models if m['age_hours'] and m['age_hours'] > 6)
+    # Up-to-date = trained and age < RETRAIN_INTERVAL_HOURS
+    up_to_date = sum(1 for m in models if m['exists'] and m['age_hours'] is not None and m['age_hours'] <= retrain_hours)
+    # Need retrain = trained but age > RETRAIN_INTERVAL_HOURS
+    need_retrain = sum(1 for m in models if m['exists'] and (m['age_hours'] is None or m['age_hours'] > retrain_hours))
     
     return {
         "summary": {
             "total": total,
-            "trained": trained,
-            "outdated": outdated,
+            "trained": up_to_date,  # "trained" now means "up to date"
+            "outdated": need_retrain,  # "outdated" means "need retrain"
             "not_trained": total - trained
         },
         "models": models
@@ -772,6 +777,63 @@ async def reset_signal_cooldown():
         active_signals_file.unlink()
     
     return {"success": True, "message": "All signal cooldowns reset"}
+
+
+@app.post("/api/mt5/trades/cleanup")
+async def cleanup_mt5_trades():
+    """
+    Cleanup stale trade data that no longer have corresponding MT5 positions.
+    This removes orphaned trade info from mt5_trades.json
+    """
+    from .trading import mt5_trader
+    from .config import DATA_DIR
+    import json
+    
+    trades_file = DATA_DIR / "mt5_trades.json"
+    
+    if not trades_file.exists():
+        return {"success": True, "message": "No trade file to cleanup", "removed": 0}
+    
+    # Load current trades
+    try:
+        with open(trades_file, 'r') as f:
+            trades_info = json.load(f)
+    except:
+        return {"success": False, "error": "Failed to read trades file"}
+    
+    # Get current MT5 positions
+    if not mt5_trader.connected:
+        return {"success": False, "error": "MT5 not connected"}
+    
+    positions = mt5_trader.get_positions()
+    active_tickets = {str(pos['ticket']) for pos in positions}
+    
+    # Find stale trades
+    stale_tickets = [ticket for ticket in trades_info.keys() if ticket not in active_tickets]
+    
+    # Remove stale trades
+    removed = []
+    for ticket in stale_tickets:
+        trade = trades_info.pop(ticket)
+        removed.append({
+            "ticket": ticket,
+            "pair": trade.get("pair"),
+            "side": trade.get("side"),
+            "realized_profit": trade.get("realized_profit", 0)
+        })
+    
+    # Save cleaned trades
+    if removed:
+        with open(trades_file, 'w') as f:
+            json.dump(trades_info, f, indent=2)
+    
+    return {
+        "success": True,
+        "message": f"Removed {len(removed)} stale trade records",
+        "removed": len(removed),
+        "removed_trades": removed,
+        "remaining": len(trades_info)
+    }
 
 
 # ============== Active Positions with Trade Info ==============

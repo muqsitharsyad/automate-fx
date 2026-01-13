@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     MT5_PARTIAL_CLOSE: bool = True  # Enable partial close at TP levels
     MT5_TRAILING_STOP: bool = True  # Enable trailing stop
     MT5_TRAILING_STOP_PIPS: int = 20  # Trailing stop distance in pips
+    MT5_LOT_SIZE: float = 0.01  # Default lot size for trades
     
     # Logging
     LOG_LEVEL: str = "INFO"
