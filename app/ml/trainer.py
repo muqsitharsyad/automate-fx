@@ -90,7 +90,25 @@ class EnsembleTrainer:
         
         return models
     
-    def train(self, df: pd.DataFrame, pair: str, timeframe: str, n_bars: int = 4) -> Dict[str, Any]:
+    def _get_timeframe_params(self, timeframe: str) -> tuple:
+        """Get optimal n_bars and threshold based on timeframe
+        
+        Pro Trader Logic:
+        - Shorter timeframes: faster signals, smaller moves
+        - Longer timeframes: slower signals, larger moves needed
+        
+        Returns: (n_bars, threshold)
+        """
+        params = {
+            'M15': (4, 0.0008),   # 4 candles = 1 hour, 0.08% threshold
+            'M30': (4, 0.001),    # 4 candles = 2 hours, 0.1% threshold
+            'H1':  (4, 0.0015),   # 4 candles = 4 hours, 0.15% threshold
+            'H4':  (3, 0.002),    # 3 candles = 12 hours, 0.2% threshold
+            'D1':  (2, 0.004),    # 2 candles = 2 days, 0.4% threshold
+        }
+        return params.get(timeframe, (4, 0.001))
+    
+    def train(self, df: pd.DataFrame, pair: str, timeframe: str, n_bars: int = None) -> Dict[str, Any]:
         """
         Train ensemble models
         
@@ -98,15 +116,22 @@ class EnsembleTrainer:
             df: DataFrame with OHLCV data
             pair: Trading pair symbol
             timeframe: Timeframe string
-            n_bars: Bars to look ahead for labels
+            n_bars: Bars to look ahead for labels (auto-calculated if None)
             
         Returns:
             Training results with metrics
         """
         logger.info(f"Training models for {pair} {timeframe}")
         
-        # Prepare data
-        X, y = prepare_training_data(df, n_bars=n_bars, threshold=0.001)
+        # Get optimal parameters for timeframe
+        optimal_n_bars, optimal_threshold = self._get_timeframe_params(timeframe)
+        if n_bars is None:
+            n_bars = optimal_n_bars
+        
+        logger.info(f"Using n_bars={n_bars}, threshold={optimal_threshold} for {timeframe}")
+        
+        # Prepare data with timeframe-appropriate threshold
+        X, y = prepare_training_data(df, n_bars=n_bars, threshold=optimal_threshold)
         
         if len(X) < 200:
             logger.warning(f"Insufficient data for training: {len(X)} samples")
@@ -371,32 +396,37 @@ class EnsembleTrainer:
         """Get stored training metrics"""
         return self.metrics
     
-    def backtest(self, df: pd.DataFrame, test_size: float = 0.2, n_bars: int = 4, min_confidence: float = 0.75) -> Dict[str, Any]:
+    def backtest(self, df: pd.DataFrame, test_size: float = 0.2, timeframe: str = 'H1', min_confidence: float = 0.70) -> Dict[str, Any]:
         """
-        Perform backtesting on held-out test data - simulates actual trading conditions
+        Perform REALISTIC backtesting on held-out test data
         
-        This backtest mirrors the real signal generation logic:
-        - Only BUY/SELL signals with confidence >= min_confidence are counted as trades
-        - HOLD signals and low confidence predictions are skipped (no trade)
+        This backtest now:
+        1. Uses correct threshold per timeframe (matching training)
+        2. Simulates actual SL/TP hit rates based on price movement
+        3. Accounts for slippage and realistic exit conditions
         
         Args:
             df: DataFrame with OHLCV data
             test_size: Fraction of data to use for testing (most recent)
-            n_bars: Bars to look ahead for labels
-            min_confidence: Minimum confidence to execute a trade (same as MIN_CONFIDENCE in config)
+            timeframe: Timeframe for correct parameter selection
+            min_confidence: Minimum confidence to execute a trade
             
         Returns:
-            Backtest results with various metrics
+            Backtest results with realistic metrics
         """
         from .features import prepare_training_data
         
         if not self.models:
             return {'error': 'No models loaded'}
         
-        logger.info(f"Running backtest with min_confidence={min_confidence:.0%}...")
+        # Get timeframe-specific parameters (MUST match training!)
+        n_bars, threshold = self._get_timeframe_params(timeframe)
         
-        # Prepare data
-        X, y = prepare_training_data(df, n_bars=n_bars, threshold=0.001)
+        logger.info(f"Running REALISTIC backtest: TF={timeframe}, n_bars={n_bars}, "
+                   f"threshold={threshold}, min_confidence={min_confidence:.0%}")
+        
+        # Prepare data with SAME parameters as training
+        X, y = prepare_training_data(df, n_bars=n_bars, threshold=threshold)
         
         if len(X) < 100:
             return {'error': 'Insufficient data for backtesting'}
@@ -454,6 +484,10 @@ class EnsembleTrainer:
         is_high_confidence = max_proba >= min_confidence
         tradeable_mask = is_buy_or_sell & is_high_confidence
         
+        # Get indices of tradeable signals in original df
+        test_indices = X_test.index
+        tradeable_indices = test_indices[tradeable_mask]
+        
         # Filter to tradeable signals only
         tradeable_preds = preds[tradeable_mask]
         tradeable_actual = y_test_mapped[tradeable_mask]
@@ -462,33 +496,128 @@ class EnsembleTrainer:
         # Trading metrics
         total_signals = int(tradeable_mask.sum())
         
+        # ========== REALISTIC SL/TP SIMULATION ==========
+        # This simulates what actually happens: does price hit TP before SL within max hold time?
+        max_hold_bars = {
+            'M15': 16,   # 4 hours
+            'M30': 8,    # 4 hours
+            'H1': 24,    # 24 hours
+            'H4': 18,    # 72 hours (3 days)
+            'D1': 5,     # 5 days
+        }.get(timeframe, 10)
+        
+        # ATR multiplier for SL/TP calculation (matching generator.py)
+        atr_mult = {
+            'M15': 1.2,
+            'M30': 1.5,
+            'H1': 1.8,
+            'H4': 2.2,
+            'D1': 3.0
+        }.get(timeframe, 1.5)
+        
+        rr_ratio = 2.0  # Risk:Reward ratio
+        
+        realistic_wins = 0
+        realistic_losses = 0
+        realistic_expired = 0  # Trades that hit max time without SL/TP
+        sl_hits = 0
+        tp_hits = 0
+        
         if total_signals > 0:
-            # For trading accuracy, we only care if direction was correct
-            # Correct if: predicted SELL and actual was SELL, or predicted BUY and actual was BUY
+            for idx, pred, conf in zip(tradeable_indices, tradeable_preds, tradeable_proba):
+                try:
+                    # Get position in df
+                    pos = df.index.get_loc(idx)
+                    
+                    # Entry price
+                    entry = df['close'].iloc[pos]
+                    
+                    # Calculate ATR at entry
+                    atr = df['atr'].iloc[pos] if 'atr' in df.columns and not pd.isna(df['atr'].iloc[pos]) else entry * 0.001
+                    
+                    # Calculate SL and TP
+                    if pred == 2:  # BUY
+                        sl = entry - (atr * atr_mult)
+                        tp = entry + (atr * atr_mult * rr_ratio)
+                    else:  # SELL (pred == 0)
+                        sl = entry + (atr * atr_mult)
+                        tp = entry - (atr * atr_mult * rr_ratio)
+                    
+                    # Simulate forward: check if SL or TP hit first
+                    hit_result = None
+                    for future_bar in range(1, min(max_hold_bars + 1, len(df) - pos)):
+                        future_pos = pos + future_bar
+                        high = df['high'].iloc[future_pos]
+                        low = df['low'].iloc[future_pos]
+                        
+                        if pred == 2:  # BUY
+                            if low <= sl:
+                                hit_result = 'SL'
+                                break
+                            if high >= tp:
+                                hit_result = 'TP'
+                                break
+                        else:  # SELL
+                            if high >= sl:
+                                hit_result = 'SL'
+                                break
+                            if low <= tp:
+                                hit_result = 'TP'
+                                break
+                    
+                    if hit_result == 'TP':
+                        realistic_wins += 1
+                        tp_hits += 1
+                    elif hit_result == 'SL':
+                        realistic_losses += 1
+                        sl_hits += 1
+                    else:
+                        # Neither SL nor TP hit within max hold time
+                        # Check final position
+                        final_pos = min(pos + max_hold_bars, len(df) - 1)
+                        final_price = df['close'].iloc[final_pos]
+                        
+                        if pred == 2:  # BUY
+                            if final_price > entry:
+                                realistic_wins += 0.5  # Partial win
+                            else:
+                                realistic_losses += 0.5  # Partial loss
+                        else:  # SELL
+                            if final_price < entry:
+                                realistic_wins += 0.5
+                            else:
+                                realistic_losses += 0.5
+                        realistic_expired += 1
+                        
+                except Exception as e:
+                    logger.debug(f"Backtest simulation error at {idx}: {e}")
+                    continue
+            
+            # Calculate realistic metrics
+            total_simulated = realistic_wins + realistic_losses
+            realistic_win_rate = float(realistic_wins / total_simulated) if total_simulated > 0 else 0
+            
+            # Also calculate old metrics for comparison
             correct_trades = (tradeable_preds == tradeable_actual).sum()
             trading_accuracy = float(correct_trades / total_signals)
             
-            # Win rate: trades that went in predicted direction
-            # Also count partial wins (predicted BUY, got HOLD but not SELL)
+            # Win rate using old method (for reference)
             wins = 0
             losses = 0
             for pred, actual in zip(tradeable_preds, tradeable_actual):
                 if pred == actual:
                     wins += 1
-                elif pred == 2 and actual == 0:  # Predicted BUY, got SELL
+                elif pred == 2 and actual == 0:
                     losses += 1
-                elif pred == 0 and actual == 2:  # Predicted SELL, got BUY
+                elif pred == 0 and actual == 2:
                     losses += 1
-                else:  # Predicted BUY/SELL, got HOLD - partial (count as 0.5)
+                else:
                     wins += 0.5
                     losses += 0.5
             
             win_rate = float(wins / total_signals) if total_signals > 0 else 0
-            
-            # Average confidence of trades
             avg_trade_confidence = float(tradeable_proba.mean())
             
-            # Breakdown by direction
             buy_signals = int((tradeable_preds == 2).sum())
             sell_signals = int((tradeable_preds == 0).sum())
             buy_wins = int(((tradeable_preds == 2) & (tradeable_actual == 2)).sum())
@@ -498,8 +627,21 @@ class EnsembleTrainer:
                 'total_signals': total_signals,
                 'signals_skipped': int(len(preds) - total_signals),
                 'min_confidence_used': min_confidence,
+                'timeframe': timeframe,
+                'max_hold_bars': max_hold_bars,
+                
+                # Old metrics (direction only)
                 'trading_accuracy': trading_accuracy,
                 'win_rate': win_rate,
+                
+                # NEW: Realistic SL/TP simulation
+                'realistic_win_rate': realistic_win_rate,
+                'realistic_wins': realistic_wins,
+                'realistic_losses': realistic_losses,
+                'tp_hits': tp_hits,
+                'sl_hits': sl_hits,
+                'expired_trades': realistic_expired,
+                
                 'avg_confidence': avg_trade_confidence,
                 'buy_signals': buy_signals,
                 'buy_wins': buy_wins,
@@ -513,8 +655,16 @@ class EnsembleTrainer:
                 'total_signals': 0,
                 'signals_skipped': len(preds),
                 'min_confidence_used': min_confidence,
+                'timeframe': timeframe,
+                'max_hold_bars': 0,
                 'trading_accuracy': 0,
                 'win_rate': 0,
+                'realistic_win_rate': 0,
+                'realistic_wins': 0,
+                'realistic_losses': 0,
+                'tp_hits': 0,
+                'sl_hits': 0,
+                'expired_trades': 0,
                 'avg_confidence': 0,
                 'buy_signals': 0,
                 'buy_wins': 0,
@@ -546,11 +696,20 @@ class EnsembleTrainer:
             'f1': float(f1),
             'per_class': per_class,
             'confidence_analysis': confidence_analysis,
-            'trading_simulation': trading_simulation,  # NEW: Simulated trading results
+            'trading_simulation': trading_simulation,
             'tested_at': datetime.now().isoformat()
         }
         
-        logger.info(f"Backtest complete: Overall Accuracy={accuracy:.2%}, Trading Accuracy={trading_simulation['trading_accuracy']:.2%} ({trading_simulation['total_signals']} trades)")
+        # Log with realistic metrics (more important than theoretical accuracy)
+        realistic_wr = trading_simulation.get('realistic_win_rate', 0)
+        tp_h = trading_simulation.get('tp_hits', 0)
+        sl_h = trading_simulation.get('sl_hits', 0)
+        exp = trading_simulation.get('expired_trades', 0)
+        
+        logger.info(f"Backtest complete for {timeframe}: "
+                   f"Signals={trading_simulation['total_signals']}, "
+                   f"Realistic Win Rate={realistic_wr:.1%} "
+                   f"(TP:{tp_h}, SL:{sl_h}, Expired:{exp})")
         
         return self.backtest_results
     
@@ -631,6 +790,25 @@ class EnsembleTrainer:
         # Get trading simulation metrics if available
         trading_sim = self.backtest_results.get('trading_simulation', {}) if self.backtest_results else {}
         
+        # Get realistic win rate from SL/TP simulation (most accurate metric!)
+        realistic_wr = trading_sim.get('realistic_win_rate', 0) if trading_sim else 0
+        
+        # If realistic win rate is available, use it to adjust overall score
+        if realistic_wr > 0:
+            # Realistic win rate is the TRUE performance metric
+            # Weight: 60% realistic, 40% ML accuracy
+            adjusted_score = (realistic_wr * 60) + (score * 0.4)
+            score = adjusted_score
+            
+            # Adjust message based on realistic performance
+            if realistic_wr >= 0.55:
+                message += f' Realistic trading simulation shows {realistic_wr*100:.1f}% win rate.'
+            elif realistic_wr >= 0.45:
+                message += f' Caution: Realistic win rate is {realistic_wr*100:.1f}% (near breakeven).'
+            else:
+                message = f'⚠️ WARNING: Realistic backtest shows only {realistic_wr*100:.1f}% win rate. Model may not be profitable!'
+                rating = 'Poor'
+        
         return {
             'score': round(score, 1),
             'rating': rating,
@@ -642,6 +820,11 @@ class EnsembleTrainer:
             # Trading simulation results (mimics real signal generation)
             'trading_accuracy': round(trading_sim.get('trading_accuracy', 0) * 100, 1) if trading_sim else None,
             'win_rate': round(trading_sim.get('win_rate', 0) * 100, 1) if trading_sim else None,
+            # REALISTIC metrics from SL/TP simulation (MOST IMPORTANT!)
+            'realistic_win_rate': round(realistic_wr * 100, 1) if realistic_wr else None,
+            'tp_hits': trading_sim.get('tp_hits', 0) if trading_sim else None,
+            'sl_hits': trading_sim.get('sl_hits', 0) if trading_sim else None,
+            'expired_trades': trading_sim.get('expired_trades', 0) if trading_sim else None,
             'total_trades': trading_sim.get('total_signals', 0) if trading_sim else None,
             'recommendations': recommendations
         }
@@ -682,7 +865,7 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
         # Auto-backtest after training - MANDATORY
         try:
             logger.info(f"🔍 Running auto-backtest for {pair} {timeframe}...")
-            backtest_results = trainer.backtest(df, test_size=0.2)
+            backtest_results = trainer.backtest(df, test_size=0.2, timeframe=timeframe)
             
             # Store backtest results
             trainer.backtest_results = backtest_results

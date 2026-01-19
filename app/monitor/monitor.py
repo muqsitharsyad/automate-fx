@@ -285,8 +285,116 @@ class MarketMonitor:
             logger.error(f"Error checking correlation conflict: {e}")
             return False
     
+    def _is_trading_session(self) -> bool:
+        """Check if current time is within optimal trading session
+        
+        Returns True if:
+        - Session filter is disabled, OR
+        - Current UTC hour is between TRADING_SESSION_START and TRADING_SESSION_END
+        
+        Pro traders only trade during London and NY overlap (7-20 UTC)
+        to ensure maximum liquidity and avoid thin market conditions.
+        """
+        if not self.settings.ENABLE_SESSION_FILTER:
+            return True
+        
+        from datetime import timezone
+        now = datetime.now(timezone.utc)
+        current_hour = now.hour
+        
+        start = self.settings.TRADING_SESSION_START
+        end = self.settings.TRADING_SESSION_END
+        
+        in_session = start <= current_hour < end
+        
+        if not in_session:
+            logger.debug(f"⏰ Outside trading session: {current_hour} UTC (allowed: {start}-{end})")
+        
+        return in_session
+    
+    def _is_market_open(self) -> bool:
+        """Check if forex market is open
+        
+        Forex market hours:
+        - Opens: Sunday 10 PM UTC (5 PM EST)
+        - Closes: Friday 10 PM UTC (5 PM EST)
+        
+        Returns False during weekend closure.
+        """
+        from datetime import timezone
+        now = datetime.now(timezone.utc)
+        weekday = now.weekday()  # 0=Monday, 6=Sunday
+        hour = now.hour
+        
+        # Market is CLOSED:
+        # - All day Saturday (weekday=5)
+        # - Sunday before 10 PM UTC (weekday=6, hour < 22)
+        # - Friday after 10 PM UTC (weekday=4, hour >= 22)
+        
+        if weekday == 5:  # Saturday - fully closed
+            return False
+        
+        if weekday == 6 and hour < 22:  # Sunday before 10 PM UTC
+            return False
+        
+        if weekday == 4 and hour >= 22:  # Friday after 10 PM UTC
+            return False
+        
+        return True
+    
+    def _check_daily_loss_limit(self) -> bool:
+        """Check if daily loss limit has been reached
+        
+        Returns True if daily loss exceeds MAX_DAILY_LOSS_PERCENT.
+        This prevents revenge trading and protects capital during losing streaks.
+        """
+        try:
+            if not mt5_trader.connected:
+                return False
+            
+            # Get today's closed trades P/L
+            today_pnl = mt5_trader.get_today_pnl()
+            account_size = self.settings.ACCOUNT_SIZE
+            
+            if today_pnl >= 0:
+                return False  # No loss today
+            
+            loss_percent = abs(today_pnl) / account_size * 100
+            max_loss = self.settings.MAX_DAILY_LOSS_PERCENT
+            
+            if loss_percent >= max_loss:
+                logger.warning(f"🛑 Daily loss limit reached: -{loss_percent:.2f}% (max: -{max_loss}%)")
+                return True
+            
+            logger.debug(f"📉 Today's P/L: ${today_pnl:.2f} ({-loss_percent:.2f}%)")
+            return False
+            
+        except Exception as e:
+            logger.error(f"Error checking daily loss limit: {e}")
+            return False
+    
     def _should_send_signal(self, signal: Signal) -> bool:
-        """Determine if signal should be sent to Telegram"""
+        """Determine if signal should be sent to Telegram
+        
+        Note: Cooldown check is handled separately in _process_signal
+        """
+        # === MARKET AND SESSION CHECKS (check first to avoid unnecessary processing) ===
+        
+        # Check if market is open (not weekend)
+        if not self._is_market_open():
+            logger.debug(f"🌙 Market closed (weekend) - skipping signal for {signal.pair}")
+            return False
+        
+        # Check if within trading session
+        if not self._is_trading_session():
+            logger.debug(f"⏰ Outside trading session - skipping signal for {signal.pair}")
+            return False
+        
+        # Check daily loss limit
+        if self._check_daily_loss_limit():
+            logger.warning(f"🛑 Daily loss limit reached - no more signals today")
+            return False
+        
         # Check daily limit
         self._reset_daily_counter()
         if self.signals_sent_today >= self.settings.MAX_SIGNALS_PER_DAY:
@@ -306,12 +414,7 @@ class MarketMonitor:
             logger.debug(f"Market health score {signal.market_health.score} below 50 for {signal.pair}")
             return False
         
-        # Check cooldown (only applies if same signal direction)
-        if self._is_signal_cooldown(signal.pair, signal.timeframe, signal.side):
-            logger.debug(f"Signal in cooldown: {signal.pair} {signal.timeframe}")
-            return False
-        
-        # === NEW RISK MANAGEMENT CHECKS ===
+        # === RISK MANAGEMENT CHECKS ===
         
         # Check max open positions
         open_positions = self._get_open_positions_count()
@@ -408,6 +511,13 @@ class MarketMonitor:
         self.last_check = datetime.now()
         logger.info("Running monitoring cycle...")
         
+        # Check if market is open (skip analysis during weekend)
+        if not self._is_market_open():
+            from datetime import timezone
+            now = datetime.now(timezone.utc)
+            logger.info(f"🌙 Market closed (weekend) - {now.strftime('%A %H:%M UTC')} - skipping analysis")
+            return
+        
         # Sync account size from MT5 (if connected)
         from app.config import sync_account_size_from_mt5
         sync_account_size_from_mt5()
@@ -419,15 +529,103 @@ class MarketMonitor:
             outdated_count = len(outdated)
             logger.warning(f"⚠️ Using {outdated_count} outdated models for signals (retrain scheduled)")
         
-        # Analyze all pairs across all signal timeframes
+        # Collect all signals first (in parallel)
+        all_signals = []
         tasks = []
         for pair in TRADING_PAIRS:
             for timeframe in SIGNAL_TIMEFRAMES:
-                tasks.append(self._analyze_pair(pair, timeframe))
+                tasks.append(self._collect_signal(pair, timeframe))
         
-        await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        
+        # Filter out exceptions and None values
+        for result in results:
+            if result is not None and not isinstance(result, Exception):
+                all_signals.append(result)
+        
+        # Sort by confidence (highest first) for priority trading
+        actionable_signals = [
+            s for s in all_signals 
+            if s.side not in [SignalSide.NONE, SignalSide.WAIT]
+            and s.confidence >= self.settings.MIN_CONFIDENCE
+        ]
+        actionable_signals.sort(key=lambda x: x.confidence, reverse=True)
+        
+        if actionable_signals:
+            logger.info(f"📊 Found {len(actionable_signals)} actionable signals, processing by confidence...")
+            for s in actionable_signals:
+                logger.info(f"   {s.pair} {s.timeframe} {s.side.value}: {s.confidence:.2%}")
+        
+        # Process signals by confidence priority
+        for signal in actionable_signals:
+            await self._process_signal(signal)
+        
+        # Also update last_signals for non-actionable signals (for display)
+        for signal in all_signals:
+            if signal not in actionable_signals:
+                key = f"{signal.pair}_{signal.timeframe}"
+                existing = self.last_signals.get(key)
+                # Don't overwrite valid actionable signals with non-actionable ones
+                if not (existing and existing.notified and existing.side not in [SignalSide.NONE, SignalSide.WAIT]
+                        and existing.valid_until and datetime.now() < existing.valid_until):
+                    self.last_signals[key] = signal
         
         logger.info(f"Monitoring cycle complete. Signals today: {self.signals_sent_today}")
+    
+    async def _collect_signal(self, pair: str, timeframe: str) -> Optional[Signal]:
+        """Collect signal for a pair/timeframe without processing"""
+        try:
+            signal = signal_generator.generate_signal(pair, timeframe)
+            return signal
+        except Exception as e:
+            logger.error(f"Error collecting signal for {pair} {timeframe}: {e}")
+            return None
+    
+    async def _process_signal(self, signal: Signal):
+        """Process a single signal - send notification and execute trade"""
+        key = f"{signal.pair}_{signal.timeframe}"
+        
+        # Check if there's an existing valid signal that was notified
+        existing_signal = self.last_signals.get(key)
+        existing_still_valid = (
+            existing_signal is not None 
+            and existing_signal.notified 
+            and existing_signal.side not in [SignalSide.NONE, SignalSide.WAIT]
+            and existing_signal.valid_until is not None 
+            and datetime.now() < existing_signal.valid_until
+        )
+        
+        # Check cooldown (same direction as existing valid signal)
+        if existing_still_valid and existing_signal.side == signal.side:
+            logger.debug(f"Signal in cooldown: {signal.pair} {signal.timeframe}")
+            return
+        
+        # Update last_signals
+        self.last_signals[key] = signal
+        
+        # Check if we should send notification
+        if self._should_send_signal(signal):
+            sent = await send_signal_notification(signal)
+            
+            if sent:
+                signal.notified = True
+                self.last_signals[key] = signal  # Update with notified status
+                self.signals_sent_today += 1
+                logger.info(f"Signal sent: {signal.pair} {signal.side.value} ({signal.confidence:.2%})")
+                
+                # Persist active signals to disk
+                self._save_active_signals()
+                
+                # Execute MT5 auto trade if enabled
+                if self.settings.MT5_AUTO_TRADE:
+                    try:
+                        trade_result = await mt5_trader.execute_signal(signal)
+                        if trade_result.get('success'):
+                            logger.info(f"🤖 MT5 Auto trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
+                        else:
+                            logger.warning(f"MT5 trade failed: {trade_result.get('error')}")
+                    except Exception as e:
+                        logger.error(f"MT5 auto trade error: {e}")
     
     async def _retrain_models(self):
         """Periodic model retraining"""

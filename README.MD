@@ -8,10 +8,15 @@ This is an enhanced, optimized version of the analisis-fx project with higher fo
 
 - 📊 **Real-Time Market Monitoring** - Continuous monitoring of forex pairs every minute
 - 🤖 **Advanced ML Ensemble** - XGBoost + LightGBM + CatBoost ensemble for better predictions
-- 📈 **Multi-Timeframe Analysis** - Analyzes M15, M30, H1, H4, D1 for confluence
+- 📈 **Multi-Timeframe Analysis** - Analyzes H1, H4, D1 with timeframe-specific parameters
 - 📱 **Telegram Notifications** - Automatic alerts when high-confidence signals detected
 - 🎯 **High Accuracy Signals** - Only sends signals with confidence > 75%
 - ⚡ **Optimized Performance** - Async processing for faster analysis
+- 🛡️ **Realistic Backtesting** - Simulates actual SL/TP hits for accurate win rates
+- 🕐 **Smart Session Filter** - Only trades during optimal market hours (7-20 UTC)
+- 📉 **Daily Loss Protection** - Stops trading after 3% daily loss
+- 🔗 **Correlation Blocking** - Prevents trading highly correlated pairs simultaneously
+- ⏰ **Weekend Detection** - Automatically pauses during market closure
 
 ## Supported Pairs
 
@@ -42,9 +47,14 @@ TELEGRAM_CHAT_ID=your_chat_id_here
 MIN_CONFIDENCE=0.75
 MONITOR_INTERVAL_SECONDS=60
 ACCOUNT_SIZE=10000
-RISK_PER_TRADE=0.01
+RISK_PER_TRADE=0.015
+RR_RATIO=2.0
 MAX_OPEN_POSITIONS=4
 MAX_DAILY_RISK_PERCENT=5.0
+MAX_DAILY_LOSS_PERCENT=3.0
+ENABLE_SESSION_FILTER=true
+TRADING_SESSION_START=7
+TRADING_SESSION_END=20
 ```
 
 3. **Install and run:**
@@ -56,19 +66,21 @@ MAX_DAILY_RISK_PERCENT=5.0
 
 ## API Endpoints
 
-| Method | Endpoint             | Description                       |
-| ------ | -------------------- | --------------------------------- |
-| GET    | `/api/status`        | System status and monitoring info |
-| GET    | `/api/pairs`         | List available trading pairs      |
-| GET    | `/api/signals`       | Get current signals for all pairs |
-| GET    | `/api/signal/{pair}` | Get signal for specific pair      |
-| POST   | `/api/train`         | Train/retrain models              |
-| POST   | `/api/train/{pair}`  | Train model for specific pair     |
-| GET    | `/api/health/{pair}` | Get market health for pair        |
-| GET    | `/api/history`       | Signal history                    |
-| POST   | `/api/telegram/test` | Test Telegram connection          |
-| POST   | `/api/monitor/start` | Start real-time monitoring        |
-| POST   | `/api/monitor/stop`  | Stop monitoring                   |
+| Method | Endpoint                        | Description                            |
+| ------ | ------------------------------- | -------------------------------------- |
+| GET    | `/api/status`                   | System status and monitoring info      |
+| GET    | `/api/pairs`                    | List available trading pairs           |
+| GET    | `/api/signals`                  | Get current signals for all pairs      |
+| GET    | `/api/signal/{pair}`            | Get signal for specific pair           |
+| POST   | `/api/train`                    | Train/retrain models                   |
+| POST   | `/api/train/{pair}`             | Train model for specific pair          |
+| GET    | `/api/health/{pair}`            | Get market health for pair             |
+| GET    | `/api/history`                  | Signal history                         |
+| POST   | `/api/telegram/test`            | Test Telegram connection               |
+| POST   | `/api/monitor/start`            | Start real-time monitoring             |
+| POST   | `/api/monitor/stop`             | Stop monitoring                        |
+| GET    | `/api/models/reliability-summary` | Model reliability with realistic WR  |
+| GET    | `/api/mt5/status`               | MT5 connection and positions           |
 
 ## Architecture
 
@@ -86,11 +98,12 @@ MAX_DAILY_RISK_PERCENT=5.0
 │  │ TF Data │──▶│ Analysis     │──▶│ Generator   │               │
 │  └─────────┘   └──────────────┘   └─────────────┘               │
 │                                          │                       │
-│                                          ▼                       │
-│                                   ┌─────────────┐               │
-│                                   │ Telegram    │               │
-│                                   │ Notifier    │               │
-│                                   └─────────────┘               │
+│                   ┌──────────────────────┼──────────────────┐   │
+│                   ▼                      ▼                  ▼   │
+│            ┌─────────────┐        ┌─────────────┐    ┌─────────┐│
+│            │ Telegram    │        │ MT5 Auto    │    │Dashboard││
+│            │ Notifier    │        │ Trader      │    │   UI    ││
+│            └─────────────┘        └─────────────┘    └─────────┘│
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -108,24 +121,54 @@ The system implements comprehensive risk management to protect your trading acco
 
 ### 1. Position Sizing
 - **Automatic calculation** based on account size and risk percentage
-- Each trade risks only **1% of account** by default
+- Each trade risks only **1.5% of account** by default
+- Risk/Reward ratio: **1:2** (TP = 2× SL distance)
 - Position size adjusted for Stop Loss distance
 - Formula: `position_size = risk_amount / (pips × pip_value_per_lot)`
 
-### 2. Max Concurrent Positions
+### 2. Max Trade Age (Pro Trader Style)
+Trades are auto-closed based on timeframe to prevent holding too long:
+
+| Timeframe | Max Age | Strategy |
+|-----------|---------|----------|
+| H1        | 24 hours | Intraday |
+| H4        | 72 hours | Short Swing |
+| D1        | 120 hours | Swing |
+
+> **Close Only If Profit**: Trades only close early if in profit. Let SL handle losses.
+
+### 3. Max Concurrent Positions
 - **Maximum 4 open positions** at any time (configurable)
 - Prevents over-exposure to the market
 - Helps maintain focus on quality trades
 - Setting: `MAX_OPEN_POSITIONS=4`
 
-### 3. Daily Risk Limit
+### 4. Daily Risk Limit
 - **Maximum 5% total risk per day** (configurable)
 - Calculated from all open positions' stop losses
 - Stops new trades when daily limit reached
 - Prevents catastrophic drawdowns
 - Setting: `MAX_DAILY_RISK_PERCENT=5.0`
 
-### 4. Correlation Filter
+### 5. Daily Loss Limit (NEW!)
+- **Stop trading after 3% realized loss** in a day
+- Prevents revenge trading
+- Protects capital during losing streaks
+- Setting: `MAX_DAILY_LOSS_PERCENT=3.0`
+
+### 6. Session Filter (NEW!)
+- **Only trades during optimal hours**: 7 AM - 8 PM UTC
+- Covers London + New York sessions (highest liquidity)
+- Avoids thin Asian session for major pairs
+- Settings: `ENABLE_SESSION_FILTER=true`, `TRADING_SESSION_START=7`, `TRADING_SESSION_END=20`
+
+### 7. Weekend Market Detection (NEW!)
+- **Auto-pauses during market closure**
+- Forex closes: Friday 10 PM UTC
+- Forex opens: Sunday 10 PM UTC
+- No analysis or signals during weekend
+
+### 8. Correlation Filter
 - **Prevents trading highly correlated pairs** simultaneously
 - Correlation threshold: > 0.75
 - Examples:
@@ -133,22 +176,57 @@ The system implements comprehensive risk management to protect your trading acco
   - Won't open EURUSD + GBPUSD together
 - Reduces portfolio risk concentration
 
-### 5. Signal Quality Filters
+### 9. Signal Quality Filters
 - Minimum confidence: 75%
 - Market health score: > 50
 - Maximum signals per day: 10
 - Signal cooldown based on timeframe validity
+- **Model reliability validation**: Blocks if realistic win rate < 40%
 
-### Risk Management Example (Account: $100)
+### Risk Management Example (Account: $286)
 
 | Scenario | Action | Reason |
 |----------|--------|--------|
 | 3 open positions, new signal | ✅ Allow | Under max (4) positions |
 | 4 open positions, new signal | ❌ Block | Max positions reached |
-| Daily risk 4.5%, new $1 trade | ✅ Allow | Under 5% daily limit |
-| Daily risk 4.8%, new $0.5 trade | ❌ Block | Would exceed 5% limit |
+| Daily risk 4.5%, new $4 trade | ✅ Allow | Under 5% daily limit |
+| Today's loss -2.8%, new signal | ✅ Allow | Under 3% loss limit |
+| Today's loss -3.2%, new signal | ❌ Block | Daily loss limit reached |
+| Saturday 12:00 UTC, new signal | ❌ Block | Market closed (weekend) |
+| Monday 05:00 UTC, new signal | ❌ Block | Outside session (7-20 UTC) |
+| Monday 09:00 UTC, new signal | ✅ Allow | Within session |
 | AUDUSD open, NZDUSD signal | ❌ Block | High correlation (0.87) |
-| AUDUSD open, EURUSD signal | ✅ Allow | Low correlation |
+
+## Realistic Backtesting (NEW!)
+
+Previous backtest showed 100% win rate but real trading lost money. Now fixed:
+
+### How It Works
+- **Simulates actual trading**: Tracks each trade from entry to exit
+- **TP/SL Hit Detection**: Checks if price hit TP or SL during hold period
+- **Max Hold Period**: Per timeframe (H1: 4 bars, H4: 3 bars, D1: 2 bars)
+- **Expired Trades**: Closed at market price after max hold
+
+### Metrics Shown
+| Metric | Description |
+|--------|-------------|
+| Realistic WR | Win rate based on TP/SL hits |
+| TP Hits | Number of trades hitting Take Profit |
+| SL Hits | Number of trades hitting Stop Loss |
+| Expired | Trades closed after max hold period |
+
+### Dashboard Display
+```
+Model Reliability (Realistic Backtest)
+┌────────┬────────┬────────────┬──────────────┐
+│ Pair   │ TF     │ Realistic  │ TP/SL/Exp    │
+│        │        │ WR         │              │
+├────────┼────────┼────────────┼──────────────┤
+│ EURUSD │ H1     │ 67%        │ 42/21/37     │
+│ EURUSD │ H4     │ 72%        │ 36/14/50     │
+│ GBPUSD │ D1     │ 85%        │ 28/5/67      │
+└────────┴────────┴────────────┴──────────────┘
+```
 
 ## Technical Indicators Used (TA-Lib)
 
@@ -163,14 +241,16 @@ The system implements comprehensive risk management to protect your trading acco
 > ⚠️ **Note**: This project uses TA-Lib for accurate technical analysis calculations.
 > The wheel file `ta_lib-0.6.3-cp311-cp311-win_amd64.whl` is included in the project.
 
-## MT5 Auto Trading (New!)
+## MT5 Auto Trading
 
-The system now supports automatic trading via MetaTrader 5:
+The system supports automatic trading via MetaTrader 5:
 
 - **Auto Entry** - Automatically open trades when high-confidence signals detected
 - **Partial Close** - Close 33% at TP1, 33% at TP2, 34% at TP3
 - **Auto Breakeven** - Move SL to breakeven after TP1 hit
-- **Trailing Stop** - Dynamic trailing stop after breakeven
+- **Trailing Stop** - Dynamic trailing stop after breakeven (20 pips distance)
+- **Max Trade Age** - Auto-close trades based on timeframe (H1: 24h, H4: 72h, D1: 120h)
+- **Close Only If Profit** - Expired trades only close if in profit; let SL handle losses
 
 ### MT5 Configuration
 
@@ -187,11 +267,23 @@ MT5_PARTIAL_CLOSE=true
 MT5_TRAILING_STOP=true
 MT5_TRAILING_STOP_PIPS=20
 
+# Max Trade Age (hours)
+MT5_MAX_TRADE_AGE_H1=24
+MT5_MAX_TRADE_AGE_H4=72
+MT5_MAX_TRADE_AGE_D1=120
+
 # Risk Management
-ACCOUNT_SIZE=100
-RISK_PER_TRADE=0.01
+ACCOUNT_SIZE=286
+RISK_PER_TRADE=0.015
+RR_RATIO=2.0
 MAX_OPEN_POSITIONS=4
 MAX_DAILY_RISK_PERCENT=5.0
+MAX_DAILY_LOSS_PERCENT=3.0
+
+# Session Filter
+ENABLE_SESSION_FILTER=true
+TRADING_SESSION_START=7
+TRADING_SESSION_END=20
 ```
 
 > ⚠️ **Note**: Requires MetaTrader 5 terminal installed and running on the same PC.
@@ -204,6 +296,14 @@ The system uses an ensemble of:
 - **LightGBM** - Fast gradient boosting
 - **CatBoost** - Handles categorical features well
 - **Random Forest** - Baseline ensemble
+
+### Timeframe-Specific Training Parameters
+
+| Timeframe | n_bars | Threshold | Max Hold |
+|-----------|--------|-----------|----------|
+| H1        | 4      | 0.15%     | 4 bars   |
+| H4        | 3      | 0.20%     | 3 bars   |
+| D1        | 2      | 0.40%     | 2 bars   |
 
 Models are retrained automatically every 6 hours.
 
@@ -223,7 +323,7 @@ Models are retrained automatically every 6 hours.
 - **Trading Statistics** - Win rate, realized/floating P/L, TP hits
 - **Signal History** - Historical signal records
 - **Model Training** - Train/retrain models per pair
-- **Model Reliability** - Backtest results and accuracy metrics
+- **Model Reliability** - Realistic backtest results (TP/SL/Expired)
 
 ## Requirements
 
@@ -234,6 +334,27 @@ Models are retrained automatically every 6 hours.
 - Telegram Bot (for notifications)
 
 > 💡 The TA-Lib wheel `ta_lib-0.6.3-cp311-cp311-win_amd64.whl` is included and will be installed automatically by `install_windows.bat`
+
+## Changelog
+
+### v2.0.0 (January 2026)
+- ✅ **Realistic Backtesting** - Simulates actual TP/SL hits instead of just predicting direction
+- ✅ **Max Trade Age** - Auto-close trades per timeframe (H1: 24h, H4: 72h, D1: 120h)
+- ✅ **Close Only If Profit** - Expired trades only close in profit; SL handles losses
+- ✅ **Session Filter** - Only trade during London + NY hours (7-20 UTC)
+- ✅ **Weekend Detection** - Auto-pause during market closure (Fri 10PM - Sun 10PM UTC)
+- ✅ **Daily Loss Limit** - Stop trading after 3% daily loss
+- ✅ **Model Reliability Validation** - Block signals if realistic WR < 40%
+- ✅ **Timeframe-Specific Parameters** - Optimized training for each timeframe
+- ✅ **Extended Signal Validity** - H1: 4h, H4: 12h, D1: 2 days after candle close
+- ✅ **Dashboard Updates** - Shows realistic WR, TP/SL/Expired metrics
+
+### v1.0.0 (Initial Release)
+- Real-time market monitoring
+- ML ensemble predictions
+- Telegram notifications
+- MT5 auto trading
+- Partial close & trailing stop
 
 ## License
 

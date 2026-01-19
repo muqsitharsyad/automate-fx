@@ -414,8 +414,8 @@ async def run_backtest(pair: str, timeframe: str = "H1", test_size: float = 0.2)
     if df is None or df.empty:
         raise HTTPException(status_code=500, detail="Failed to fetch data for backtesting")
     
-    # Run backtest
-    results = trainer.backtest(df, test_size=test_size)
+    # Run backtest with correct timeframe parameters
+    results = trainer.backtest(df, test_size=test_size, timeframe=timeframe)
     
     if 'error' in results:
         raise HTTPException(status_code=400, detail=results['error'])
@@ -454,35 +454,54 @@ async def get_all_models_reliability():
                     # Trading simulation (real trading accuracy)
                     "trading_accuracy": reliability.get('trading_accuracy'),
                     "win_rate": reliability.get('win_rate'),
+                    # REALISTIC backtest metrics (SL/TP simulation)
+                    "realistic_win_rate": reliability.get('realistic_win_rate'),
+                    "tp_hits": reliability.get('tp_hits'),
+                    "sl_hits": reliability.get('sl_hits'),
+                    "expired_trades": reliability.get('expired_trades'),
                     "total_trades": reliability.get('total_trades'),
                     "needs_backtest": not bool(trainer.backtest_results)
                 })
     
-    # Sort by score descending
-    results.sort(key=lambda x: x['score'], reverse=True)
+    # Sort by realistic_win_rate first, then score
+    results.sort(key=lambda x: (x.get('realistic_win_rate') or 0, x['score']), reverse=True)
     
     # Calculate overall stats
     if results:
         # Only include models with valid scores in average
         valid_scores = [r['score'] for r in results if r['score'] > 0]
         avg_score = sum(valid_scores) / len(valid_scores) if valid_scores else 0
+        
+        # Calculate average realistic win rate
+        valid_wr = [r['realistic_win_rate'] for r in results if r.get('realistic_win_rate') and r['realistic_win_rate'] > 0]
+        avg_realistic_wr = sum(valid_wr) / len(valid_wr) if valid_wr else 0
+        
         excellent = sum(1 for r in results if r['rating'] == 'Excellent')
         good = sum(1 for r in results if r['rating'] == 'Good')
         fair = sum(1 for r in results if r['rating'] == 'Fair')
         poor = sum(1 for r in results if r['rating'] == 'Poor')
         unknown = sum(1 for r in results if r['rating'] == 'Unknown')
+        
+        # Total TP/SL hits
+        total_tp = sum(r.get('tp_hits') or 0 for r in results)
+        total_sl = sum(r.get('sl_hits') or 0 for r in results)
     else:
         avg_score = 0
+        avg_realistic_wr = 0
         excellent = good = fair = poor = unknown = 0
+        total_tp = total_sl = 0
     
     return {
         "summary": {
             "average_score": round(avg_score, 1),
-            "excellent_count": excellent,
-            "good_count": good,
-            "fair_count": fair,
-            "poor_count": poor,
-            "unknown_count": unknown,
+            "average_realistic_wr": round(avg_realistic_wr, 1),
+            "total_tp_hits": total_tp,
+            "total_sl_hits": total_sl,
+            "excellent": excellent,
+            "good": good,
+            "fair": fair,
+            "poor": poor,
+            "unknown": unknown,
             "total": len(results)
         },
         "models": results

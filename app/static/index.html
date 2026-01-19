@@ -563,12 +563,28 @@
         </div>
 
         <!-- Reliability Summary -->
-        <div id="reliability-summary" class="grid grid-cols-5 gap-4 mb-4">
+        <div id="reliability-summary" class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3 md:gap-4 mb-4">
           <div class="text-center p-3 bg-blue-50 rounded">
             <div class="text-xl font-bold text-blue-600" id="rel-avg-score">
               --
             </div>
             <div class="text-xs text-gray-600">Avg Score</div>
+          </div>
+          <div class="text-center p-3 bg-purple-50 rounded">
+            <div class="text-xl font-bold text-purple-600" id="rel-avg-wr">
+              --
+            </div>
+            <div class="text-xs text-gray-600">Avg Win Rate</div>
+          </div>
+          <div class="text-center p-3 bg-green-50 rounded">
+            <div class="text-xl font-bold text-green-600" id="rel-total-tp">
+              0
+            </div>
+            <div class="text-xs text-gray-600">Total TP Hits</div>
+          </div>
+          <div class="text-center p-3 bg-red-50 rounded">
+            <div class="text-xl font-bold text-red-600" id="rel-total-sl">0</div>
+            <div class="text-xs text-gray-600">Total SL Hits</div>
           </div>
           <div class="text-center p-3 bg-green-50 rounded">
             <div class="text-xl font-bold text-green-600" id="rel-excellent">
@@ -582,11 +598,7 @@
           </div>
           <div class="text-center p-3 bg-yellow-50 rounded">
             <div class="text-xl font-bold text-yellow-600" id="rel-fair">0</div>
-            <div class="text-xs text-gray-600">Fair</div>
-          </div>
-          <div class="text-center p-3 bg-red-50 rounded">
-            <div class="text-xl font-bold text-red-600" id="rel-poor">0</div>
-            <div class="text-xs text-gray-600">Poor</div>
+            <div class="text-xs text-gray-600">Fair/Poor</div>
           </div>
         </div>
 
@@ -598,8 +610,8 @@
                 <th class="px-3 py-2 text-left">Model</th>
                 <th class="px-3 py-2 text-center">Score</th>
                 <th class="px-3 py-2 text-center">Rating</th>
-                <th class="px-3 py-2 text-center">Trading Acc</th>
-                <th class="px-3 py-2 text-center">Win Rate</th>
+                <th class="px-3 py-2 text-center">Realistic WR</th>
+                <th class="px-3 py-2 text-center">TP/SL/Exp</th>
                 <th class="px-3 py-2 text-center">Trades</th>
                 <th class="px-3 py-2 text-center">Action</th>
               </tr>
@@ -615,8 +627,8 @@
         </div>
 
         <p class="mt-2 text-xs text-gray-500">
-          💡 <strong>Trading Acc</strong> = accuracy on signals with ≥75%
-          confidence (mimics real trades sent to Telegram)
+          💡 <strong>Realistic WR</strong> = Win rate dari simulasi SL/TP (seberapa sering TP terkena sebelum SL dalam periode holding).
+          <strong>TP/SL/Exp</strong> = Take Profit hits / Stop Loss hits / Expired trades.
         </p>
 
         <div id="backtest-status" class="mt-4 text-sm text-gray-600"></div>
@@ -1353,11 +1365,17 @@
         const summary = data.summary || {};
         document.getElementById("rel-avg-score").textContent =
           summary.average_score ? summary.average_score.toFixed(1) : "--";
+        document.getElementById("rel-avg-wr").textContent =
+          summary.average_realistic_wr ? summary.average_realistic_wr.toFixed(1) + "%" : "--";
+        document.getElementById("rel-total-tp").textContent =
+          summary.total_tp_hits || 0;
+        document.getElementById("rel-total-sl").textContent =
+          summary.total_sl_hits || 0;
         document.getElementById("rel-excellent").textContent =
           summary.excellent || 0;
         document.getElementById("rel-good").textContent = summary.good || 0;
-        document.getElementById("rel-fair").textContent = summary.fair || 0;
-        document.getElementById("rel-poor").textContent = summary.poor || 0;
+        document.getElementById("rel-fair").textContent = 
+          (summary.fair || 0) + (summary.poor || 0);
 
         // Build table
         const tbody = document.getElementById("reliability-table");
@@ -1369,9 +1387,9 @@
           return;
         }
 
-        // Sort by score descending
+        // Sort by realistic_win_rate descending (or score if not available)
         const sortedModels = [...data.models].sort(
-          (a, b) => (b.score || 0) - (a.score || 0)
+          (a, b) => (b.realistic_win_rate || b.score || 0) - (a.realistic_win_rate || a.score || 0)
         );
 
         for (const model of sortedModels) {
@@ -1380,16 +1398,31 @@
 
           const ratingClass = getRatingClass(model.rating);
 
-          // Trading simulation metrics (mimics real trading)
-          const tradingAccuracy = model.trading_accuracy;
-          const winRate = model.win_rate;
-          const totalTrades = model.total_trades;
+          // Realistic backtest metrics (actual SL/TP simulation)
+          const realisticWR = model.realistic_win_rate;
+          const tpHits = model.tp_hits || 0;
+          const slHits = model.sl_hits || 0;
+          const expiredTrades = model.expired_trades || 0;
+          const totalTrades = model.total_trades || 0;
           const needsBacktest = model.needs_backtest;
 
+          // Determine WR color based on profitability (50%+ with RR 2.0 is profitable)
+          let wrClass = "text-gray-500";
+          if (realisticWR != null) {
+            if (realisticWR >= 60) wrClass = "text-green-600 font-bold";
+            else if (realisticWR >= 50) wrClass = "text-yellow-600 font-semibold";
+            else if (realisticWR >= 40) wrClass = "text-orange-500";
+            else wrClass = "text-red-600";
+          }
+
+          // TP/SL/Exp display with colors
+          let tpSlDisplay = "--";
+          if (totalTrades > 0 || tpHits > 0 || slHits > 0) {
+            tpSlDisplay = `<span class="text-green-600">${tpHits}</span>/<span class="text-red-600">${slHits}</span>/<span class="text-gray-500">${expiredTrades}</span>`;
+          }
+
           row.innerHTML = `
-            <td class="px-3 py-2 font-medium">${model.pair} ${
-            model.timeframe
-          }</td>
+            <td class="px-3 py-2 font-medium">${model.pair} ${model.timeframe}</td>
             <td class="px-3 py-2 text-center font-bold ${ratingClass}">${
             model.score ? model.score.toFixed(1) : "--"
           }</td>
@@ -1398,24 +1431,16 @@
             model.rating || "Unknown"
           }</span>
             </td>
-            <td class="px-3 py-2 text-center font-semibold ${
-              tradingAccuracy != null && tradingAccuracy >= 60
-                ? "text-green-600"
-                : tradingAccuracy != null && tradingAccuracy >= 50
-                ? "text-yellow-600"
-                : "text-red-500"
-            }">${
-            tradingAccuracy != null
-              ? tradingAccuracy.toFixed(1) + "%"
+            <td class="px-3 py-2 text-center ${wrClass}">${
+            realisticWR != null
+              ? realisticWR.toFixed(1) + "%"
               : needsBacktest
-              ? "Run backtest"
+              ? '<span class="text-blue-500 text-xs">Run backtest</span>'
               : "--"
           }</td>
-            <td class="px-3 py-2 text-center">${
-              winRate != null ? winRate.toFixed(1) + "%" : "--"
-            }</td>
+            <td class="px-3 py-2 text-center text-xs">${tpSlDisplay}</td>
             <td class="px-3 py-2 text-center text-gray-600">${
-              totalTrades != null ? totalTrades : "--"
+              totalTrades > 0 ? totalTrades : "--"
             }</td>
             <td class="px-3 py-2 text-center">
               <button onclick="runBacktest('${model.pair}', '${

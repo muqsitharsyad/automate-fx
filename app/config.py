@@ -29,6 +29,14 @@ class Settings(BaseSettings):
     # Risk Management
     MAX_OPEN_POSITIONS: int = 4  # Max concurrent positions
     MAX_DAILY_RISK_PERCENT: float = 5.0  # Max daily risk as % of account
+    MAX_DAILY_LOSS_PERCENT: float = 3.0  # Stop trading after this % loss in a day
+    BLOCK_CORRELATED_PAIRS: bool = True  # Don't open if correlated pair already open
+    
+    # Trading Session Filter (UTC hours)
+    # Best trading hours for major pairs
+    TRADING_SESSION_START: int = 7   # 7 AM UTC (London open)
+    TRADING_SESSION_END: int = 20    # 8 PM UTC (NY close)
+    ENABLE_SESSION_FILTER: bool = True  # Enable/disable session filter
     
     # Model Settings
     RETRAIN_INTERVAL_HOURS: int = 6
@@ -45,7 +53,16 @@ class Settings(BaseSettings):
     MT5_PARTIAL_CLOSE: bool = True  # Enable partial close at TP levels
     MT5_TRAILING_STOP: bool = True  # Enable trailing stop
     MT5_TRAILING_STOP_PIPS: int = 20  # Trailing stop distance in pips
+    MT5_TRAILING_STEP_PIPS: int = 10  # Move trailing stop every X pips of profit
+    MT5_TRAILING_AFTER_TP1: bool = True  # Only start trailing after TP1 hit
     MT5_LOT_SIZE: float = 0.01  # Default lot size for trades
+    
+    # Max Trade Age per Timeframe (Pro Trader Style)
+    # Trade will be auto-closed if older than this (in hours)
+    MT5_MAX_TRADE_AGE_H1: int = 24   # H1: max 1 day (intraday)
+    MT5_MAX_TRADE_AGE_H4: int = 72   # H4: max 3 days (short swing)
+    MT5_MAX_TRADE_AGE_D1: int = 120  # D1: max 5 days (swing)
+    MT5_MAX_TRADE_AGE_DEFAULT: int = 48  # Default for other timeframes
     
     # Logging
     LOG_LEVEL: str = "INFO"

@@ -169,6 +169,62 @@ class MT5Trader:
         
         return round(volume, 2)
     
+    def _validate_stops(self, symbol: str, price: float, sl: float, tp: float, is_buy: bool) -> tuple:
+        """Validate and adjust SL/TP to meet broker's minimum stop distance
+        
+        Returns: (valid_sl, valid_tp, adjusted)
+        """
+        symbol_info = self._get_symbol_info(symbol)
+        if symbol_info is None:
+            return sl, tp, False
+        
+        # Get minimum stop level (in points)
+        # stops_level is minimum distance in points from current price
+        min_stop_level = symbol_info.trade_stops_level
+        point = symbol_info.point
+        
+        # Some brokers return 0, use a safe default (10 points)
+        if min_stop_level == 0:
+            min_stop_level = 10
+        
+        # Add buffer for spread and slippage (double the minimum)
+        min_distance = min_stop_level * point * 2
+        
+        adjusted = False
+        valid_sl = sl
+        valid_tp = tp
+        
+        if is_buy:
+            # For BUY: SL must be below price, TP must be above price
+            min_sl = price - min_distance
+            min_tp = price + min_distance
+            
+            if sl > min_sl:
+                valid_sl = min_sl
+                adjusted = True
+                logger.warning(f"SL adjusted from {sl:.5f} to {valid_sl:.5f} (min distance: {min_distance:.5f})")
+            
+            if tp < min_tp:
+                valid_tp = min_tp
+                adjusted = True
+                logger.warning(f"TP adjusted from {tp:.5f} to {valid_tp:.5f} (min distance: {min_distance:.5f})")
+        else:
+            # For SELL: SL must be above price, TP must be below price
+            min_sl = price + min_distance
+            min_tp = price - min_distance
+            
+            if sl < min_sl:
+                valid_sl = min_sl
+                adjusted = True
+                logger.warning(f"SL adjusted from {sl:.5f} to {valid_sl:.5f} (min distance: {min_distance:.5f})")
+            
+            if tp > min_tp:
+                valid_tp = min_tp
+                adjusted = True
+                logger.warning(f"TP adjusted from {tp:.5f} to {valid_tp:.5f} (min distance: {min_distance:.5f})")
+        
+        return valid_sl, valid_tp, adjusted
+    
     async def execute_signal(self, signal: Signal) -> Dict:
         """Execute a trade based on signal"""
         if not self.connected:
@@ -200,9 +256,19 @@ class MT5Trader:
         if signal.side == SignalSide.LONG:
             order_type = mt5.ORDER_TYPE_BUY
             price = mt5.symbol_info_tick(symbol).ask
+            is_buy = True
         else:
             order_type = mt5.ORDER_TYPE_SELL
             price = mt5.symbol_info_tick(symbol).bid
+            is_buy = False
+        
+        # Validate and adjust stops to meet broker's minimum distance
+        valid_sl, valid_tp, stops_adjusted = self._validate_stops(
+            symbol, price, signal.stop_loss, signal.take_profit_1, is_buy
+        )
+        
+        if stops_adjusted:
+            logger.info(f"⚠️ Stops adjusted for {symbol}: SL={valid_sl:.5f}, TP={valid_tp:.5f}")
         
         # Calculate volume
         volume = self._normalize_volume(symbol, signal.position_size)
@@ -216,8 +282,8 @@ class MT5Trader:
             "volume": volume,
             "type": order_type,
             "price": price,
-            "sl": signal.stop_loss,
-            "tp": signal.take_profit_1,  # First TP target
+            "sl": valid_sl,
+            "tp": valid_tp,
             "magic": self.magic_number,
             "comment": f"Signal {signal.id}",
             "type_time": mt5.ORDER_TIME_GTC,
@@ -285,6 +351,7 @@ class MT5Trader:
         self._trades[ticket] = {
             "signal_id": signal.id,
             "pair": signal.pair,
+            "timeframe": signal.timeframe,  # Store timeframe for age-based closing
             "side": signal.side.value,
             "entry_price": signal.entry_price,
             "stop_loss": signal.stop_loss,
@@ -363,6 +430,44 @@ class MT5Trader:
             "trailing_stop_pips": self.settings.MT5_TRAILING_STOP_PIPS
         }
     
+    def get_today_pnl(self) -> float:
+        """Get today's realized P/L from closed trades
+        
+        Returns total profit/loss from all trades closed today in USD.
+        This is used for daily loss limit checking.
+        """
+        if not self.connected:
+            return 0.0
+        
+        try:
+            from datetime import timezone
+            
+            # Get start of today in UTC
+            now = datetime.now(timezone.utc)
+            today_start = datetime(now.year, now.month, now.day, 0, 0, 0, tzinfo=timezone.utc)
+            
+            # Get history deals from today
+            deals = mt5.history_deals_get(today_start, now)
+            
+            if deals is None or len(deals) == 0:
+                return 0.0
+            
+            total_pnl = 0.0
+            
+            for deal in deals:
+                # Only count closed trades (not deposits/withdrawals)
+                # Deal type: 0=BUY, 1=SELL - entry
+                # Entry type: 0=IN, 1=OUT, 2=INOUT, 3=OUT_BY
+                if deal.entry in [1, 2, 3]:  # OUT trades (closures)
+                    total_pnl += deal.profit + deal.swap + deal.commission
+            
+            logger.debug(f"📈 Today's closed P/L: ${total_pnl:.2f}")
+            return total_pnl
+            
+        except Exception as e:
+            logger.error(f"Error getting today's P/L: {e}")
+            return 0.0
+    
     async def move_to_breakeven(self, ticket: int) -> Dict:
         """Manually move SL to breakeven for a position"""
         if not self.connected:
@@ -397,7 +502,7 @@ class MT5Trader:
             return {"success": False, "error": "Failed to modify SL"}
     
     async def check_and_manage_positions(self):
-        """Check positions and manage TP/Breakeven"""
+        """Check positions and manage TP/Breakeven/Age"""
         if not self.connected:
             return
         
@@ -429,6 +534,10 @@ class MT5Trader:
             current_price = pos.price_current
             is_buy = pos.type == 0
             
+            # Check trade age and auto-close if too old
+            if await self._check_trade_age(pos, trade_info):
+                continue  # Trade was closed, skip other checks
+            
             # Check TP levels
             await self._check_tp_levels(pos, trade_info, is_buy)
             
@@ -437,6 +546,94 @@ class MT5Trader:
             
             # Apply trailing stop (after breakeven is set)
             await self._apply_trailing_stop(pos, trade_info, is_buy)
+    
+    async def _check_trade_age(self, position, trade_info: Dict) -> bool:
+        """Check if trade is too old and should be closed based on timeframe
+        
+        Pro Trader Style:
+        - H1 signals: max 24 hours (intraday)
+        - H4 signals: max 72 hours (3 days)
+        - D1 signals: max 120 hours (5 days)
+        
+        Strategy: Close ONLY if in profit when max age reached.
+        If in loss, let SL do its job (it's there for a reason).
+        
+        Returns True if trade was closed, False otherwise
+        """
+        # Get timeframe from signal_id or trade info
+        signal_id = trade_info.get('signal_id', '')
+        timeframe = trade_info.get('timeframe', '')
+        
+        # Determine max age based on timeframe
+        if timeframe == 'H1' or '_H1' in str(signal_id):
+            max_age_hours = self.settings.MT5_MAX_TRADE_AGE_H1
+            tf_label = 'H1'
+        elif timeframe == 'H4' or '_H4' in str(signal_id):
+            max_age_hours = self.settings.MT5_MAX_TRADE_AGE_H4
+            tf_label = 'H4'
+        elif timeframe == 'D1' or '_D1' in str(signal_id):
+            max_age_hours = self.settings.MT5_MAX_TRADE_AGE_D1
+            tf_label = 'D1'
+        else:
+            max_age_hours = self.settings.MT5_MAX_TRADE_AGE_DEFAULT
+            tf_label = 'DEFAULT'
+        
+        # Skip if disabled (0 or negative)
+        if max_age_hours <= 0:
+            return False
+        
+        # Get trade open time
+        opened_at_str = trade_info.get('opened_at')
+        if not opened_at_str:
+            return False
+        
+        try:
+            opened_at = datetime.fromisoformat(opened_at_str)
+        except:
+            return False
+        
+        age_hours = (datetime.now() - opened_at).total_seconds() / 3600
+        
+        if age_hours > max_age_hours:
+            symbol = position.symbol
+            profit = position.profit
+            
+            # Pro Trader Strategy: Only close if in profit
+            # Let SL handle losses - it's there for a reason
+            if profit <= 0:
+                logger.info(f"⏰ Trade {symbol} ({tf_label}) aged {age_hours:.1f}h but in loss (${profit:.2f}). "
+                           f"Keeping open - let SL do its job.")
+                return False
+            
+            logger.info(f"⏰ Trade {symbol} ({tf_label}) aged {age_hours:.1f}h with profit ${profit:.2f}. "
+                       f"Taking profit on schedule!")
+            
+            # Close the position with profit
+            result = await self.close_position(position.ticket)
+            
+            if result.get('success'):
+                # Record to history
+                self._record_partial_close(
+                    position.ticket,
+                    symbol,
+                    f"TIME_EXIT_{tf_label} ({age_hours:.0f}h) +${profit:.2f}",
+                    position.volume,
+                    position.price_current,
+                    profit
+                )
+                
+                logger.info(f"💰 Closed {symbol} ({tf_label}) on time exit. Profit: ${profit:.2f}")
+                
+                # Remove from trades
+                if position.ticket in self._trades:
+                    del self._trades[position.ticket]
+                    self._save_trades()
+                
+                return True
+            else:
+                logger.error(f"Failed to close profitable aged trade: {result.get('error')}")
+        
+        return False
     
     def _recover_trade_info(self, position) -> Optional[Dict]:
         """Try to recover trade info from an existing position"""
@@ -481,9 +678,20 @@ class MT5Trader:
             else:
                 breakeven_set = sl <= entry_price if sl > 0 else False
             
+            # Try to determine timeframe from position comment or estimate from SL distance
+            # Larger SL distance usually means higher timeframe
+            sl_pips = abs(entry_price - sl) / pip_value if sl > 0 else 50
+            if sl_pips < 30:
+                estimated_tf = "H1"  # Tight SL = H1
+            elif sl_pips < 60:
+                estimated_tf = "H4"  # Medium SL = H4
+            else:
+                estimated_tf = "D1"  # Wide SL = D1
+            
             recovered = {
                 "signal_id": f"recovered_{position.ticket}",
                 "pair": symbol,
+                "timeframe": estimated_tf,  # Estimated timeframe for age-based closing
                 "side": "buy" if is_buy else "sell",
                 "entry_price": entry_price,
                 "stop_loss": sl,
@@ -499,7 +707,7 @@ class MT5Trader:
             }
             
             logger.info(f"📋 Recovered trade: {symbol} {'BUY' if is_buy else 'SELL'} @ {entry_price}, "
-                       f"TP1: {tp1:.5f}, TP2: {tp2:.5f}, TP3: {tp3:.5f}")
+                       f"TF: {estimated_tf}, TP1: {tp1:.5f}, TP2: {tp2:.5f}, TP3: {tp3:.5f}")
             
             return recovered
             

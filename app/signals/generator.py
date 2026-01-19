@@ -39,6 +39,33 @@ class SignalGenerator:
     def __init__(self):
         self.settings = get_settings()
     
+    def _get_timeframe_params(self, timeframe: str) -> Dict[str, Any]:
+        """Get timeframe-specific parameters for signal generation"""
+        params = {
+            'H1': {
+                'min_confidence': 0.70,  # Higher bar for H1 due to noise
+                'min_adx': 20,           # Lower ADX for faster timeframe
+                'min_market_health': 40,
+                'max_hold_candles': 24,  # 24 hours
+                'min_realistic_wr': 55,  # Minimum realistic win rate to trust
+            },
+            'H4': {
+                'min_confidence': 0.70,
+                'min_adx': 20,
+                'min_market_health': 45,
+                'max_hold_candles': 18,  # 72 hours (18 x 4h)
+                'min_realistic_wr': 50,
+            },
+            'D1': {
+                'min_confidence': 0.65,  # Lower bar for D1 - fewer signals
+                'min_adx': 15,           # Lower ADX - daily often ranges
+                'min_market_health': 40,
+                'max_hold_candles': 5,   # 5 days
+                'min_realistic_wr': 50,
+            }
+        }
+        return params.get(timeframe, params['H1'])
+    
     def _compute_market_health(self, df: pd.DataFrame) -> MarketHealth:
         """Compute market health score"""
         if df.empty or len(df) < 50:
@@ -134,18 +161,27 @@ class SignalGenerator:
         indicators = compute_all_indicators(df)
         atr = float(indicators['atr14'].iloc[-1]) if 'atr14' in indicators else close * 0.001
         
-        # ATR multiplier based on timeframe
+        # ATR multiplier based on timeframe (Pro Trader Style)
+        # Higher timeframe = wider SL to account for larger price swings
         atr_mult = {
             'M15': 1.2,
             'M30': 1.5,
             'H1': 1.8,
-            'H4': 2.0,
-            'D1': 2.5
+            'H4': 2.2,
+            'D1': 3.0   # Increased from 2.5 for D1 - daily candles need more room
         }.get(timeframe, 1.5)
         
-        # Support/Resistance levels
-        recent_low = float(df['low'].iloc[-20:].min())
-        recent_high = float(df['high'].iloc[-20:].max())
+        # Support/Resistance levels - look further back for higher timeframes
+        lookback = {
+            'M15': 15,
+            'M30': 15,
+            'H1': 20,
+            'H4': 25,
+            'D1': 30
+        }.get(timeframe, 20)
+        
+        recent_low = float(df['low'].iloc[-lookback:].min())
+        recent_high = float(df['high'].iloc[-lookback:].max())
         
         rr_ratio = self.settings.RR_RATIO
         
@@ -489,6 +525,9 @@ class SignalGenerator:
         """
         logger.info(f"Generating signal for {pair} {timeframe}")
         
+        # Get timeframe-specific parameters
+        tf_params = self._get_timeframe_params(timeframe)
+        
         # Fetch data with configurable lookback
         df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=self.settings.LOOKBACK_BARS)
         
@@ -510,21 +549,72 @@ class SignalGenerator:
             logger.info(f"Training model for {pair} {timeframe}")
             trainer.train(df, pair, timeframe)
         
+        # Check model reliability before generating signal
+        model_reliability = trainer.get_reliability_score()
+        realistic_wr = model_reliability.get('realistic_win_rate') or 0
+        min_wr = tf_params['min_realistic_wr']
+        
+        # Warn if model has low realistic win rate
+        if realistic_wr > 0 and realistic_wr < min_wr:
+            logger.warning(f"⚠️ {pair} {timeframe} model has low realistic WR: {realistic_wr:.1f}% < {min_wr}%")
+        
         try:
             prediction, confidence, probabilities = trainer.predict(df)
         except Exception as e:
             logger.error(f"Prediction error: {e}")
             return None
         
-        # Determine side
-        if prediction == 1 and confidence >= self.settings.MIN_CONFIDENCE:
-            side = SignalSide.LONG
-        elif prediction == -1 and confidence >= self.settings.MIN_CONFIDENCE:
-            side = SignalSide.SHORT
-        elif market_health.score < 50:
-            side = SignalSide.WAIT
-        else:
+        # Get ADX for trend strength validation
+        adx = float(indicators['adx'].iloc[-1]) if 'adx' in indicators else 25
+        min_adx = tf_params['min_adx']
+        min_confidence = tf_params['min_confidence']
+        min_market_health = tf_params['min_market_health']
+        
+        # Determine side with timeframe-specific rules
+        side = SignalSide.NONE
+        signal_reason = ""
+        
+        if prediction == 1 and confidence >= min_confidence:
+            # Additional validation for LONG
+            if adx < min_adx and timeframe != 'D1':
+                signal_reason = f"ADX too low ({adx:.1f} < {min_adx})"
+                side = SignalSide.NONE
+            elif market_health.score < min_market_health:
+                signal_reason = f"Market health low ({market_health.score} < {min_market_health})"
+                side = SignalSide.WAIT
+            elif realistic_wr > 0 and realistic_wr < 40:
+                signal_reason = f"Model unreliable (WR {realistic_wr:.1f}%)"
+                side = SignalSide.WAIT
+            else:
+                side = SignalSide.LONG
+                signal_reason = f"ML LONG conf={confidence:.1%}, ADX={adx:.1f}"
+                
+        elif prediction == -1 and confidence >= min_confidence:
+            # Additional validation for SHORT
+            if adx < min_adx and timeframe != 'D1':
+                signal_reason = f"ADX too low ({adx:.1f} < {min_adx})"
+                side = SignalSide.NONE
+            elif market_health.score < min_market_health:
+                signal_reason = f"Market health low ({market_health.score} < {min_market_health})"
+                side = SignalSide.WAIT
+            elif realistic_wr > 0 and realistic_wr < 40:
+                signal_reason = f"Model unreliable (WR {realistic_wr:.1f}%)"
+                side = SignalSide.WAIT
+            else:
+                side = SignalSide.SHORT
+                signal_reason = f"ML SHORT conf={confidence:.1%}, ADX={adx:.1f}"
+        
+        elif confidence < min_confidence:
+            signal_reason = f"Low confidence ({confidence:.1%} < {min_confidence:.0%})"
             side = SignalSide.NONE
+            
+        elif market_health.score < min_market_health:
+            signal_reason = f"Poor market conditions"
+            side = SignalSide.WAIT
+        
+        # Log signal decision reason
+        if side != SignalSide.NONE and side != SignalSide.WAIT:
+            logger.debug(f"Signal decision: {signal_reason}")
         
         # Calculate SL/TP
         sl_tp = self._calculate_sl_tp(df, side, timeframe)
@@ -592,9 +682,17 @@ class SignalGenerator:
             reward = abs(sl_tp['take_profit'] - entry_price)
             rr_ratio = reward / risk if risk > 0 else 0
         
-        # Calculate signal validity based on current candle close time
-        # The signal is valid until the current candle closes
-        valid_until = self._calculate_candle_close_time(timeframe)
+        # Calculate signal validity - extend based on timeframe
+        # Pro trader style: signal valid for multiple candles, not just current one
+        candle_close = self._calculate_candle_close_time(timeframe)
+        validity_extension = {
+            'M15': timedelta(hours=1),      # Valid for 4 more M15 candles
+            'M30': timedelta(hours=2),      # Valid for 4 more M30 candles
+            'H1': timedelta(hours=4),       # Valid for 4 more H1 candles
+            'H4': timedelta(hours=12),      # Valid for 3 more H4 candles
+            'D1': timedelta(days=2),        # Valid for 2 more D1 candles
+        }.get(timeframe, timedelta(hours=4))
+        valid_until = candle_close + validity_extension
         
         # Extract TP levels
         tp1 = sl_tp['tp_levels'][0]['price'] if len(sl_tp['tp_levels']) > 0 else None
