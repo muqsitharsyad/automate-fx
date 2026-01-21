@@ -36,6 +36,7 @@ class MarketMonitor:
         self.last_signals: Dict[str, Signal] = {}
         self._signal_cooldown: Dict[str, datetime] = {}
         self._daily_reset_date: Optional[datetime] = None
+        self._needs_background_retrain = False  # Flag for background retrain
         
         # Load persisted signals on init
         self._load_active_signals()
@@ -506,10 +507,25 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Error analyzing {pair}: {e}")
     
-    async def _monitoring_loop(self):
-        """Main monitoring loop - runs periodically"""
+    async def _position_monitoring_loop(self):
+        """Position monitoring loop - runs frequently for trailing stop, breakeven, partial close"""
+        try:
+            # Skip if MT5 not connected or auto trade disabled
+            if not self.settings.MT5_AUTO_TRADE or not mt5_trader.connected:
+                return
+            
+            # Manage open positions (trailing stop, breakeven, partial close, trade age)
+            await mt5_trader.check_and_manage_positions()
+            
+            logger.debug("Position monitoring cycle complete")
+            
+        except Exception as e:
+            logger.error(f"Position monitoring error: {e}")
+    
+    async def _signal_monitoring_loop(self):
+        """Signal generation loop - runs less frequently to generate new signals"""
         self.last_check = datetime.now()
-        logger.info("Running monitoring cycle...")
+        logger.info("Running signal generation cycle...")
         
         # Check if market is open (skip analysis during weekend)
         if not self._is_market_open():
@@ -523,11 +539,35 @@ class MarketMonitor:
         sync_account_size_from_mt5()
         
         # Check model status before generating signals
-        from ..ml.trainer import get_outdated_models
+        from ..ml.trainer import get_outdated_models, retrain_all_models
         outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
-        if outdated:
+        
+        # Check if we should block signals until retrained
+        block_signals = getattr(self.settings, 'BLOCK_SIGNALS_IF_OUTDATED', True)
+        
+        if outdated and block_signals:
             outdated_count = len(outdated)
-            logger.warning(f"⚠️ Using {outdated_count} outdated models for signals (retrain scheduled)")
+            logger.warning(f"🚫 {outdated_count} models outdated - BLOCKING signals until retrained")
+            logger.info(f"🔄 Starting model retraining before signal generation...")
+            
+            # Retrain outdated models synchronously before generating signals
+            try:
+                import time
+                start_time = time.time()
+                
+                # Run retrain in executor to not block event loop
+                loop = asyncio.get_event_loop()
+                await loop.run_in_executor(None, retrain_all_models, False)  # only retrain outdated
+                
+                elapsed = time.time() - start_time
+                logger.success(f"✅ All models retrained in {elapsed:.1f}s - now generating signals")
+                
+            except Exception as e:
+                logger.error(f"❌ Retrain failed: {e} - skipping signal generation this cycle")
+                return
+        elif outdated:
+            outdated_count = len(outdated)
+            logger.warning(f"⚠️ {outdated_count} outdated models (BLOCK_SIGNALS_IF_OUTDATED=false)")
         
         # Collect all signals first (in parallel)
         all_signals = []
@@ -570,7 +610,12 @@ class MarketMonitor:
                         and existing.valid_until and datetime.now() < existing.valid_until):
                     self.last_signals[key] = signal
         
-        logger.info(f"Monitoring cycle complete. Signals today: {self.signals_sent_today}")
+        logger.info(f"Signal generation cycle complete. Signals today: {self.signals_sent_today}")
+
+    async def _monitoring_loop(self):
+        """Legacy monitoring loop - calls both position and signal loops"""
+        await self._position_monitoring_loop()
+        await self._signal_monitoring_loop()
     
     async def _collect_signal(self, pair: str, timeframe: str) -> Optional[Signal]:
         """Collect signal for a pair/timeframe without processing"""
@@ -646,6 +691,18 @@ class MarketMonitor:
                     logger.error(f"Error retraining {pair} {timeframe}: {e}")
         
         logger.info(f"Model retraining complete. Retrained {retrained_count} models")
+    
+    async def _background_retrain(self):
+        """Run retrain in background, doesn't block monitoring"""
+        try:
+            logger.info("🔄 Background retrain started...")
+            await self._check_and_retrain_outdated_models()
+            self._needs_background_retrain = False
+            logger.info("✅ Background retrain completed")
+        except Exception as e:
+            logger.error(f"❌ Background retrain failed: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
     
     async def _check_and_retrain_outdated_models(self):
         """Check for outdated models and retrain them - runs periodically"""
@@ -755,6 +812,7 @@ class MarketMonitor:
             # Force retrain regardless of RETRAIN_ON_STARTUP setting
             await self._check_and_retrain_outdated_models()
             logger.info("✅ Mandatory retrain complete, trading unlocked")
+            self._needs_background_retrain = False
             
         elif outdated:
             logger.warning(f"⚠️ Found {len(outdated)} outdated models at startup (> {self.settings.RETRAIN_INTERVAL_HOURS}h)")
@@ -764,21 +822,35 @@ class MarketMonitor:
                 logger.info("🔄 RETRAIN_ON_STARTUP=True, retraining before first signal...")
                 await self._check_and_retrain_outdated_models()
                 logger.info("✅ Retrain complete, proceeding with monitoring")
+                self._needs_background_retrain = False
             else:
                 logger.info("💡 Using existing models for first cycle (RETRAIN_ON_STARTUP=False)")
-                logger.info("💡 Models will be retrained in background after 30 seconds")
+                logger.info("💡 Models will be retrained after first monitoring cycle")
+                self._needs_background_retrain = True
         else:
             logger.info("✅ All models are up-to-date")
+            self._needs_background_retrain = False
         
         # Create scheduler
         self.scheduler = AsyncIOScheduler()
         
-        # Add monitoring job
+        # Add position monitoring job (frequent - for trailing stop, breakeven, partial close)
+        position_interval = getattr(self.settings, 'POSITION_CHECK_INTERVAL', 30)
         self.scheduler.add_job(
-            self._monitoring_loop,
-            IntervalTrigger(seconds=self.settings.MONITOR_INTERVAL_SECONDS),
-            id='monitor_markets',
-            name='Market Monitoring',
+            self._position_monitoring_loop,
+            IntervalTrigger(seconds=position_interval),
+            id='monitor_positions',
+            name='Position Monitoring',
+            replace_existing=True
+        )
+        
+        # Add signal generation job (less frequent - for new signals)
+        signal_interval = getattr(self.settings, 'SIGNAL_CHECK_INTERVAL', 300)
+        self.scheduler.add_job(
+            self._signal_monitoring_loop,
+            IntervalTrigger(seconds=signal_interval),
+            id='monitor_signals',
+            name='Signal Generation',
             replace_existing=True
         )
         
@@ -792,24 +864,22 @@ class MarketMonitor:
             replace_existing=True
         )
         
-        # Schedule retraining check after initial monitoring (30 seconds delay)
-        self.scheduler.add_job(
-            self._check_and_retrain_outdated_models,
-            'date',  # One-time job
-            run_date=datetime.now() + timedelta(seconds=30),
-            id='retrain_models_startup',
-            name='Startup Model Retraining Check',
-            replace_existing=True
-        )
-        
         self.scheduler.start()
         self.is_running = True
         self.started_at = datetime.now()
         
-        # Run initial analysis
-        await self._monitoring_loop()
+        # Run initial analysis (positions first, then signals)
+        await self._position_monitoring_loop()
+        await self._signal_monitoring_loop()
         
-        logger.info(f"Market Monitor started. Interval: {self.settings.MONITOR_INTERVAL_SECONDS}s")
+        logger.info(f"Market Monitor started. Position check: {position_interval}s, Signal check: {signal_interval}s")
+        
+        # Run background retrain AFTER first monitoring cycle completes
+        if self._needs_background_retrain:
+            logger.info("🔄 Starting background model retrain...")
+            # Run retrain in background task
+            import asyncio
+            asyncio.create_task(self._background_retrain())
     
     async def stop(self):
         """Stop the market monitor"""

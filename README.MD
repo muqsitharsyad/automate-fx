@@ -20,20 +20,24 @@ This is an enhanced, optimized version of the analisis-fx project with higher fo
 
 ## Supported Pairs
 
-| Pair    | Description                   | Risk Level      |
-| ------- | ----------------------------- | --------------- |
-| EUR/USD | Euro / US Dollar              | ⭐ Moderate     |
-| GBP/USD | British Pound / US Dollar     | ⚠️ High         |
-| USD/JPY | US Dollar / Japanese Yen      | ⚠️ Moderate-High|
-| AUD/USD | Australian Dollar / US Dollar | ⭐ Low-Moderate |
-| USD/CAD | US Dollar / Canadian Dollar   | ⭐ Low          |
-| USD/CHF | US Dollar / Swiss Franc       | ⭐ Low          |
-| NZD/USD | New Zealand Dollar / US Dollar| ⭐ Low          |
-| EUR/GBP | Euro / British Pound          | ⭐ Very Low     |
-| AUD/NZD | Australian Dollar / NZ Dollar | ⭐ Very Low     |
-| EUR/AUD | Euro / Australian Dollar      | ⭐ Low-Moderate |
+| Pair     | Description                   | Risk Level      | SL Range (pips) |
+| -------- | ----------------------------- | --------------- | --------------- |
+| EUR/USD  | Euro / US Dollar              | ⭐ Moderate     | 150-200         |
+| GBP/USD  | British Pound / US Dollar     | ⚠️ High         | 180-250         |
+| USD/JPY  | US Dollar / Japanese Yen      | ⚠️ Moderate-High| 140-180         |
+| AUD/USD  | Australian Dollar / US Dollar | ⭐ Low-Moderate | 120-170         |
+| USD/CAD  | US Dollar / Canadian Dollar   | ⭐ Low          | 110-150         |
+| USD/CHF  | US Dollar / Swiss Franc       | ⭐ Low          | 130-160         |
+| NZD/USD  | New Zealand Dollar / US Dollar| ⭐ Low          | 90-130          |
+| EUR/GBP  | Euro / British Pound          | ⭐ Very Low     | 72-100          |
+| AUD/NZD  | Australian Dollar / NZ Dollar | ⭐ Very Low     | 63-95           |
+| EUR/AUD  | Euro / Australian Dollar      | ⭐ Low-Moderate | 117-160         |
+| **EUR/JPY** | **Euro / Japanese Yen** (NEW) | ⭐ Moderate  | 100-150         |
+| **GBP/JPY** | **British Pound / Yen** (NEW) | ⚠️ High      | 150-200         |
+| XAU/USD  | Gold / US Dollar              | 🔥 Very High   | 200-500         |
 
-> ⚠️ **Note**: XAU/USD (Gold) is disabled by default for small accounts due to high SL requirements.
+> ⚠️ **Note**: XAG/USD (Silver) is disabled by default for accounts < $500 due to extreme volatility ($5 per pip).
+> 💡 **Recommended for small accounts ($300)**: Focus on forex pairs. XAU/USD only with 0.01 lot size.
 
 ## Quick Start (Windows)
 
@@ -86,18 +90,18 @@ TRADING_SESSION_END=20
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                    Real-Time Monitoring Loop                     │
+│                    Real-Time Monitoring Loop                    │
 │  ┌─────────┐   ┌──────────────┐   ┌─────────────┐               │
-│  │ Data    │──▶│ Feature      │──▶│ ML Ensemble │               │
+│  │ Data    │──▶│ Feature      │──▶│ ML Ensemble│               │
 │  │ Fetcher │   │ Engineering  │   │ Prediction  │               │
 │  └─────────┘   └──────────────┘   └─────────────┘               │
-│       │                                  │                       │
-│       ▼                                  ▼                       │
+│       │                                  │                      │
+│       ▼                                  ▼                      │
 │  ┌─────────┐   ┌──────────────┐   ┌─────────────┐               │
 │  │ Multi   │   │ Confluence   │   │ Signal      │               │
-│  │ TF Data │──▶│ Analysis     │──▶│ Generator   │               │
+│  │ TF Data │──▶│ Analysis     │──▶│ Generator  │               │
 │  └─────────┘   └──────────────┘   └─────────────┘               │
-│                                          │                       │
+│                                          │                      │
 │                   ┌──────────────────────┼──────────────────┐   │
 │                   ▼                      ▼                  ▼   │
 │            ┌─────────────┐        ┌─────────────┐    ┌─────────┐│
@@ -138,17 +142,17 @@ Trades are auto-closed based on timeframe to prevent holding too long:
 > **Close Only If Profit**: Trades only close early if in profit. Let SL handle losses.
 
 ### 3. Max Concurrent Positions
-- **Maximum 4 open positions** at any time (configurable)
+- **Maximum 7 open positions** at any time (configurable)
 - Prevents over-exposure to the market
 - Helps maintain focus on quality trades
-- Setting: `MAX_OPEN_POSITIONS=4`
+- Setting: `MAX_OPEN_POSITIONS=7`
 
 ### 4. Daily Risk Limit
-- **Maximum 5% total risk per day** (configurable)
+- **Maximum 12% total risk per day** (configurable)
 - Calculated from all open positions' stop losses
 - Stops new trades when daily limit reached
 - Prevents catastrophic drawdowns
-- Setting: `MAX_DAILY_RISK_PERCENT=5.0`
+- Setting: `MAX_DAILY_RISK_PERCENT=12.0`
 
 ### 5. Daily Loss Limit (NEW!)
 - **Stop trading after 3% realized loss** in a day
@@ -156,11 +160,12 @@ Trades are auto-closed based on timeframe to prevent holding too long:
 - Protects capital during losing streaks
 - Setting: `MAX_DAILY_LOSS_PERCENT=3.0`
 
-### 6. Session Filter (NEW!)
-- **Only trades during optimal hours**: 7 AM - 8 PM UTC
-- Covers London + New York sessions (highest liquidity)
-- Avoids thin Asian session for major pairs
-- Settings: `ENABLE_SESSION_FILTER=true`, `TRADING_SESSION_START=7`, `TRADING_SESSION_END=20`
+### 6. Session Filter
+- **Disabled by default** - D1 (daily) signals don't need session filtering
+- Can be enabled for H1/M30 intraday trading
+- Optimal hours: 7 AM - 8 PM UTC (London + NY sessions)
+- Settings: `ENABLE_SESSION_FILTER=false`, `TRADING_SESSION_START=7`, `TRADING_SESSION_END=20`
+- 💡 **Note**: Session filter is designed for intraday timeframes (H1, M30), not swing trades (D1)
 
 ### 7. Weekend Market Detection (NEW!)
 - **Auto-pauses during market closure**
@@ -183,18 +188,19 @@ Trades are auto-closed based on timeframe to prevent holding too long:
 - Signal cooldown based on timeframe validity
 - **Model reliability validation**: Blocks if realistic win rate < 40%
 
-### Risk Management Example (Account: $286)
+### Risk Management Example (Account: $287)
 
 | Scenario | Action | Reason |
 |----------|--------|--------|
-| 3 open positions, new signal | ✅ Allow | Under max (4) positions |
-| 4 open positions, new signal | ❌ Block | Max positions reached |
-| Daily risk 4.5%, new $4 trade | ✅ Allow | Under 5% daily limit |
+| 5 open positions, new signal | ✅ Allow | Under max (7) positions |
+| 7 open positions, new signal | ❌ Block | Max positions reached |
+| Daily risk 10%, new $20 trade | ✅ Allow | Under 12% daily limit |
 | Today's loss -2.8%, new signal | ✅ Allow | Under 3% loss limit |
 | Today's loss -3.2%, new signal | ❌ Block | Daily loss limit reached |
 | Saturday 12:00 UTC, new signal | ❌ Block | Market closed (weekend) |
-| Monday 05:00 UTC, new signal | ❌ Block | Outside session (7-20 UTC) |
-| Monday 09:00 UTC, new signal | ✅ Allow | Within session |
+| D1 signal at 04:00 UTC | ✅ Allow | Session filter disabled for D1 |
+| H1 signal at 05:00 UTC | ❌ Block | H1 needs session filter (if enabled) |
+| Monday 09:00 UTC, H1 signal | ✅ Allow | Within session (if enabled) |
 | AUDUSD open, NZDUSD signal | ❌ Block | High correlation (0.87) |
 
 ## Realistic Backtesting (NEW!)
@@ -265,7 +271,8 @@ MT5_AUTO_TRADE=true
 MT5_AUTO_BREAKEVEN=true
 MT5_PARTIAL_CLOSE=true
 MT5_TRAILING_STOP=true
-MT5_TRAILING_STOP_PIPS=20
+MT5_TRAILING_STOP_PIPS=30
+MT5_LOT_SIZE=0.01
 
 # Max Trade Age (hours)
 MT5_MAX_TRADE_AGE_H1=24
@@ -273,17 +280,34 @@ MT5_MAX_TRADE_AGE_H4=72
 MT5_MAX_TRADE_AGE_D1=120
 
 # Risk Management
-ACCOUNT_SIZE=286
+ACCOUNT_SIZE=287
 RISK_PER_TRADE=0.015
 RR_RATIO=2.0
-MAX_OPEN_POSITIONS=4
-MAX_DAILY_RISK_PERCENT=5.0
+MAX_OPEN_POSITIONS=7
+MAX_DAILY_RISK_PERCENT=12.0
 MAX_DAILY_LOSS_PERCENT=3.0
 
-# Session Filter
-ENABLE_SESSION_FILTER=true
+# Session Filter (recommended: false for D1 swing trading)
+ENABLE_SESSION_FILTER=false
 TRADING_SESSION_START=7
 TRADING_SESSION_END=20
+
+# Monitoring Intervals
+POSITION_CHECK_INTERVAL=30    # Check positions every 30 seconds
+SIGNAL_CHECK_INTERVAL=300     # Generate signals every 5 minutes
+
+# Training Configuration
+TRAINING_HIGH_PERFORMANCE=true
+TRAINING_N_JOBS=-1
+TRAINING_N_ESTIMATORS=200
+TRAINING_MAX_DEPTH=8
+RETRAIN_INTERVAL_HOURS=6
+BLOCK_SIGNALS_IF_OUTDATED=true
+
+# Backtest Settings
+BACKTEST_DAYS_H1=14
+BACKTEST_DAYS_H4=30
+BACKTEST_DAYS_D1=60
 ```
 
 > ⚠️ **Note**: Requires MetaTrader 5 terminal installed and running on the same PC.
@@ -299,13 +323,21 @@ The system uses an ensemble of:
 
 ### Timeframe-Specific Training Parameters
 
-| Timeframe | n_bars | Threshold | Max Hold |
-|-----------|--------|-----------|----------|
-| H1        | 4      | 0.15%     | 4 bars   |
-| H4        | 3      | 0.20%     | 3 bars   |
-| D1        | 2      | 0.40%     | 2 bars   |
+| Timeframe | Backtest Days | n_bars | Threshold | Max Hold |
+|-----------|---------------|--------|-----------|----------|
+| H1        | 14 days       | 4      | 0.10%     | 4 bars   |
+| H4        | 30 days       | 3      | 0.15%     | 3 bars   |
+| D1        | 60 days       | 2      | 0.30%     | 2 bars   |
 
-Models are retrained automatically every 6 hours.
+**Training Configuration:**
+- `TRAINING_HIGH_PERFORMANCE=true` - Use all CPU cores for faster training
+- `TRAINING_N_JOBS=-1` - Parallel processing (-1 = all cores)
+- `TRAINING_N_ESTIMATORS=200` - Number of trees per model
+- `TRAINING_MAX_DEPTH=8` - Tree depth for balance between speed and accuracy
+- `RETRAIN_INTERVAL_HOURS=6` - Auto-retrain every 6 hours
+- `BLOCK_SIGNALS_IF_OUTDATED=true` - Force retrain before generating signals if models are outdated
+
+Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting.
 
 ## Storage
 
@@ -336,6 +368,19 @@ Models are retrained automatically every 6 hours.
 > 💡 The TA-Lib wheel `ta_lib-0.6.3-cp311-cp311-win_amd64.whl` is included and will be installed automatically by `install_windows.bat`
 
 ## Changelog
+
+### v2.1.0 (January 21, 2026)
+- ✅ **EURJPY & GBPJPY Added** - Two new liquid JPY pairs for better signal diversity
+- ✅ **XAUUSD (Gold) Support** - Added with proper pip value handling ($1 per pip per 0.01 lot)
+- ✅ **XAGUSD (Silver) Ready** - Disabled by default, uncomment for accounts $500+ 
+- ✅ **Critical MT5 Bug Fixed** - SL/TP validation logic was reversed, causing "Invalid stops" errors
+- ✅ **Session Filter Improvements** - Now properly disabled for D1 swing trading
+- ✅ **Dual Monitoring Intervals** - Position check: 30s, Signal generation: 5 minutes
+- ✅ **Training Optimization** - Lowered thresholds (H1: 0.10%, H4: 0.15%, D1: 0.30%)
+- ✅ **Backtest Period Settings** - Configurable per timeframe (H1: 14d, H4: 30d, D1: 60d)
+- ✅ **Signal Filter Optimization** - ADX threshold lowered to 15 (H1/H4) for more signals
+- ✅ **MIN_CONFIDENCE from .env** - User can now adjust confidence threshold (default 75%)
+- ✅ **Enhanced Comments** - All configuration files with clear Indonesian explanations
 
 ### v2.0.0 (January 2026)
 - ✅ **Realistic Backtesting** - Simulates actual TP/SL hits instead of just predicting direction

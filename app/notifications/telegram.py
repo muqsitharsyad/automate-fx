@@ -98,7 +98,7 @@ class TelegramNotifier:
         
         # Format prices
         decimals = 3 if 'JPY' in signal.pair else 5
-        if signal.pair == 'XAUUSD':
+        if signal.pair in ['XAUUSD', 'XAGUSD']:
             decimals = 2
         
         entry = f"{signal.entry_price:.{decimals}f}"

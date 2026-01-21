@@ -18,7 +18,9 @@ class Settings(BaseSettings):
     
     # Trading Configuration
     MIN_CONFIDENCE: float = 0.75
-    MONITOR_INTERVAL_SECONDS: int = 60
+    MONITOR_INTERVAL_SECONDS: int = 60  # Legacy - kept for compatibility
+    POSITION_CHECK_INTERVAL: int = 30   # How often to check positions (trailing, breakeven, partial close)
+    SIGNAL_CHECK_INTERVAL: int = 300    # How often to generate new signals (5 min default)
     ACCOUNT_SIZE: float = 10000.0
     RISK_PER_TRADE: float = 0.01
     
@@ -44,6 +46,11 @@ class Settings(BaseSettings):
     RETRAIN_ON_STARTUP: bool = False  # Retrain outdated models before first signal (delays startup)
     FORCE_RETRAIN_AFTER_HOURS: int = 48  # FORCE retrain if model older than this (no signal until retrained)
     
+    # Backtest Settings (days of recent data to test)
+    BACKTEST_DAYS_H1: int = 14   # H1: backtest last 2 weeks
+    BACKTEST_DAYS_H4: int = 30   # H4: backtest last 1 month
+    BACKTEST_DAYS_D1: int = 60   # D1: backtest last 2 months
+    
     # MT5 Auto Trading Configuration
     MT5_ACCOUNT: int = 0  # MT5 account number
     MT5_PASSWORD: str = ""  # MT5 password
@@ -63,6 +70,14 @@ class Settings(BaseSettings):
     MT5_MAX_TRADE_AGE_H4: int = 72   # H4: max 3 days (short swing)
     MT5_MAX_TRADE_AGE_D1: int = 120  # D1: max 5 days (swing)
     MT5_MAX_TRADE_AGE_DEFAULT: int = 48  # Default for other timeframes
+    
+    # Training Resource Configuration
+    # Set based on your PC specs - higher values = faster training but more CPU/RAM usage
+    TRAINING_N_JOBS: int = 1        # Number of parallel jobs (-1 = all cores, 1 = single core)
+    TRAINING_N_ESTIMATORS: int = 100    # Number of trees in ensemble (more = better but slower)
+    TRAINING_MAX_DEPTH: int = 6     # Max depth of trees (deeper = more complex but slower)
+    TRAINING_HIGH_PERFORMANCE: bool = False  # Enable high performance mode (uses all resources)
+    BLOCK_SIGNALS_IF_OUTDATED: bool = True  # Block signals if models are outdated, retrain first
     
     # Logging
     LOG_LEVEL: str = "INFO"
@@ -121,17 +136,20 @@ for d in [DATA_DIR, MODELS_DIR, LOGS_DIR, HISTORY_DIR]:
 
 # Supported Trading Pairs
 TRADING_PAIRS = [
-    "EURUSD",  # EUR/USD
-    "GBPUSD",  # GBP/USD
-    "USDJPY",  # USD/JPY
-    "AUDUSD",  # AUD/USD
-    "USDCAD",  # USD/CAD
-    "USDCHF",  # USD/CHF
+    "EURUSD",  # EUR/USD - Spread rendah, paling liquid
+    "GBPUSD",  # GBP/USD - Spread rendah
+    "USDJPY",  # USD/JPY - Spread rendah
+    "AUDUSD",  # AUD/USD - Spread rendah
+    "USDCAD",  # USD/CAD - Spread rendah
+    "USDCHF",  # USD/CHF - Spread rendah
     "NZDUSD",  # NZD/USD - Low SL (~90 pips)
     "EURGBP",  # EUR/GBP - Very Low SL (~72 pips)
     "AUDNZD",  # AUD/NZD - Very Low SL (~63 pips)
     "EURAUD",  # EUR/AUD - Low SL (~117 pips)
-    # "XAUUSD",  # XAU/USD (Gold) - Disabled: SL too large for small accounts
+    "EURJPY",  # EUR/JPY - Liquid, bagus untuk account kecil
+    "GBPJPY",  # GBP/JPY - Volatile tapi liquid, good RR
+    "XAUUSD",  # XAU/USD (Gold) - Lot 0.01 saja untuk account kecil
+    # "XAGUSD",  # XAG/USD (Silver) - Uncomment jika modal $500+
 ]
 
 # Pair display names
@@ -146,7 +164,10 @@ PAIR_NAMES = {
     "EURGBP": "EUR/GBP",
     "AUDNZD": "AUD/NZD",
     "EURAUD": "EUR/AUD",
-    # "XAUUSD": "XAU/USD",
+    "EURJPY": "EUR/JPY",
+    "GBPJPY": "GBP/JPY",
+    "XAUUSD": "XAU/USD",
+    "XAGUSD": "XAG/USD",
 }
 
 # yfinance ticker mapping
@@ -161,7 +182,10 @@ YFINANCE_TICKERS = {
     "EURGBP": "EURGBP=X",
     "AUDNZD": "AUDNZD=X",
     "EURAUD": "EURAUD=X",
-    # "XAUUSD": "GC=F",  # Gold futures - Disabled
+    "EURJPY": "EURJPY=X",
+    "GBPJPY": "GBPJPY=X",
+    "XAUUSD": "GC=F",  # Gold futures (CME)
+    "XAGUSD": "SI=F",  # Silver futures (CME)
 }
 
 # Timeframes for analysis

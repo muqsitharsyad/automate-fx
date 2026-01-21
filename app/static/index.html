@@ -192,6 +192,14 @@
               🔄 Sync MT5 Deals
             </button>
             <button
+              onclick="recalculateProfits()"
+              id="recalc-btn"
+              class="px-2 md:px-3 py-1 bg-orange-500 text-white rounded hover:bg-orange-600 text-xs md:text-sm"
+              title="Fix duplicate entries and recalculate profits"
+            >
+              🔧 Fix Duplicates
+            </button>
+            <button
               onclick="fetchStatistics()"
               class="px-2 md:px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-xs md:text-sm"
             >
@@ -529,6 +537,8 @@
             <option value="AUDUSD">AUD/USD</option>
             <option value="USDCAD">USD/CAD</option>
             <option value="USDCHF">USD/CHF</option>
+            <option value="EURJPY">EUR/JPY</option>
+            <option value="GBPJPY">GBP/JPY</option>
             <option value="XAUUSD">XAU/USD</option>
           </select>
           <button
@@ -1708,7 +1718,8 @@
 
           if (data.success) {
             alert(
-              `✅ Synced ${data.partial_closes_synced} partial closes from MT5`
+              `✅ Synced ${data.new_closes_synced || 0} new closes from MT5\n` +
+              `Skipped ${data.skipped_duplicates || 0} duplicates`
             );
             fetchStatistics(); // Refresh stats
             fetchPositions(); // Refresh positions
@@ -1720,6 +1731,47 @@
         } finally {
           btn.disabled = false;
           btn.textContent = "🔄 Sync MT5 Deals";
+        }
+      }
+
+      async function recalculateProfits() {
+        const btn = document.getElementById("recalc-btn");
+        
+        if (!confirm("This will fix duplicate entries and recalculate all realized profits. Continue?")) {
+          return;
+        }
+        
+        btn.disabled = true;
+        btn.textContent = "⏳ Fixing...";
+
+        try {
+          const res = await fetch(`${API_BASE}/api/mt5/recalculate-profits`, {
+            method: "POST",
+          });
+          const data = await res.json();
+
+          if (data.success) {
+            let msg = `✅ Fixed duplicates!\n\n`;
+            msg += `Duplicates removed: ${data.duplicates_removed}\n`;
+            msg += `Remaining entries: ${data.remaining_closes}\n\n`;
+            
+            if (Object.keys(data.recalculated_trades || {}).length > 0) {
+              msg += `Recalculated trades:\n`;
+              for (const [ticket, change] of Object.entries(data.recalculated_trades)) {
+                msg += `• ${ticket}: $${change.old} → $${change.new}\n`;
+              }
+            }
+            
+            alert(msg);
+            fetchStatistics(); // Refresh stats
+          } else {
+            alert("❌ Recalculation failed: " + (data.error || "Unknown error"));
+          }
+        } catch (e) {
+          alert("Error recalculating: " + e.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "🔧 Fix Duplicates";
         }
       }
 

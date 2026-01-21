@@ -40,28 +40,37 @@ class SignalGenerator:
         self.settings = get_settings()
     
     def _get_timeframe_params(self, timeframe: str) -> Dict[str, Any]:
-        """Get timeframe-specific parameters for signal generation"""
+        """Get timeframe-specific parameters for signal generation
+        
+        Optimized for balance between signal frequency and accuracy:
+        - ADX threshold lowered to catch more trends (main cause of low signals)
+        - Market health as soft filter
+        - Confidence uses .env MIN_CONFIDENCE as base (high = fewer but better signals)
+        """
+        # Use MIN_CONFIDENCE from .env as the base (user controlled)
+        base_confidence = self.settings.MIN_CONFIDENCE  # From .env (default 0.70)
+        
         params = {
             'H1': {
-                'min_confidence': 0.70,  # Higher bar for H1 due to noise
-                'min_adx': 20,           # Lower ADX for faster timeframe
-                'min_market_health': 40,
+                'min_confidence': base_confidence,  # From .env
+                'min_adx': 15,           # Lowered from 20 - catch early trends
+                'min_market_health': 35, # Lowered - use as soft filter
                 'max_hold_candles': 24,  # 24 hours
-                'min_realistic_wr': 55,  # Minimum realistic win rate to trust
+                'min_realistic_wr': 45,  # Trust model if > 45% WR
             },
             'H4': {
-                'min_confidence': 0.70,
-                'min_adx': 20,
-                'min_market_health': 45,
+                'min_confidence': base_confidence,  # From .env
+                'min_adx': 15,           # Lowered from 20
+                'min_market_health': 35, # Lowered from 45
                 'max_hold_candles': 18,  # 72 hours (18 x 4h)
-                'min_realistic_wr': 50,
+                'min_realistic_wr': 45,
             },
             'D1': {
-                'min_confidence': 0.65,  # Lower bar for D1 - fewer signals
-                'min_adx': 15,           # Lower ADX - daily often ranges
-                'min_market_health': 40,
+                'min_confidence': max(base_confidence - 0.05, 0.60),  # Slightly lower for D1
+                'min_adx': 12,           # Lowered from 15 - daily often ranges
+                'min_market_health': 30, # Lowered - D1 more reliable
                 'max_hold_candles': 5,   # 5 days
-                'min_realistic_wr': 50,
+                'min_realistic_wr': 45,
             }
         }
         return params.get(timeframe, params['H1'])
@@ -237,6 +246,9 @@ class SignalGenerator:
         if pair == 'XAUUSD':
             pip_value = 0.01  # 1 pip = $0.01 movement
             pip_usd_per_lot = 1  # $1 per pip per lot for gold
+        elif pair == 'XAGUSD':
+            pip_value = 0.01  # 1 pip = $0.01 movement
+            pip_usd_per_lot = 5  # $5 per pip per lot for silver
         elif 'JPY' in pair:
             pip_value = 0.01
             pip_usd_per_lot = 10  # ~$10 per pip per lot
@@ -576,13 +588,24 @@ class SignalGenerator:
         
         if prediction == 1 and confidence >= min_confidence:
             # Additional validation for LONG
+            # ADX check - use WAIT instead of blocking for low ADX
             if adx < min_adx and timeframe != 'D1':
-                signal_reason = f"ADX too low ({adx:.1f} < {min_adx})"
-                side = SignalSide.NONE
+                # Still allow signal but with WAIT if ADX is not too low
+                if adx >= min_adx - 5:  # Give 5 point buffer
+                    signal_reason = f"Low ADX ({adx:.1f}), proceed with caution"
+                    side = SignalSide.LONG  # Still signal, but noted
+                else:
+                    signal_reason = f"ADX too low ({adx:.1f} < {min_adx})"
+                    side = SignalSide.WAIT  # Changed from NONE to WAIT
             elif market_health.score < min_market_health:
-                signal_reason = f"Market health low ({market_health.score} < {min_market_health})"
-                side = SignalSide.WAIT
-            elif realistic_wr > 0 and realistic_wr < 40:
+                # Market health as soft filter - still signal but WAIT
+                if market_health.score >= min_market_health - 10:
+                    signal_reason = f"ML LONG conf={confidence:.1%}, ADX={adx:.1f} (health: {market_health.score})"
+                    side = SignalSide.LONG
+                else:
+                    signal_reason = f"Market health low ({market_health.score} < {min_market_health})"
+                    side = SignalSide.WAIT
+            elif realistic_wr > 0 and realistic_wr < tf_params['min_realistic_wr']:
                 signal_reason = f"Model unreliable (WR {realistic_wr:.1f}%)"
                 side = SignalSide.WAIT
             else:
@@ -592,12 +615,20 @@ class SignalGenerator:
         elif prediction == -1 and confidence >= min_confidence:
             # Additional validation for SHORT
             if adx < min_adx and timeframe != 'D1':
-                signal_reason = f"ADX too low ({adx:.1f} < {min_adx})"
-                side = SignalSide.NONE
+                if adx >= min_adx - 5:
+                    signal_reason = f"Low ADX ({adx:.1f}), proceed with caution"
+                    side = SignalSide.SHORT
+                else:
+                    signal_reason = f"ADX too low ({adx:.1f} < {min_adx})"
+                    side = SignalSide.WAIT
             elif market_health.score < min_market_health:
-                signal_reason = f"Market health low ({market_health.score} < {min_market_health})"
-                side = SignalSide.WAIT
-            elif realistic_wr > 0 and realistic_wr < 40:
+                if market_health.score >= min_market_health - 10:
+                    signal_reason = f"ML SHORT conf={confidence:.1%}, ADX={adx:.1f} (health: {market_health.score})"
+                    side = SignalSide.SHORT
+                else:
+                    signal_reason = f"Market health low ({market_health.score} < {min_market_health})"
+                    side = SignalSide.WAIT
+            elif realistic_wr > 0 and realistic_wr < tf_params['min_realistic_wr']:
                 signal_reason = f"Model unreliable (WR {realistic_wr:.1f}%)"
                 side = SignalSide.WAIT
             else:
@@ -623,8 +654,8 @@ class SignalGenerator:
         
         # Pip value calculation
         pip_value = 0.01 if 'JPY' in pair else 0.0001
-        if pair == 'XAUUSD':
-            pip_value = 0.01  # Gold uses 0.01
+        if pair in ['XAUUSD', 'XAGUSD']:
+            pip_value = 0.01  # Gold/Silver uses 0.01
         
         # Calculate entry zone based on ATR and timeframe
         atr = df['atr'].iloc[-1] if 'atr' in df.columns and not pd.isna(df['atr'].iloc[-1]) else 0
@@ -663,6 +694,8 @@ class SignalGenerator:
         # Calculate potential profit/loss
         if pair == 'XAUUSD':
             pip_value_usd = 1  # $1 per pip per lot for gold
+        elif pair == 'XAGUSD':
+            pip_value_usd = 5  # $5 per pip per lot for silver (5000 oz contract)
         elif 'JPY' in pair:
             pip_value_usd = 10  # ~$10 per pip per lot
         else:

@@ -196,32 +196,36 @@ class MT5Trader:
         
         if is_buy:
             # For BUY: SL must be below price, TP must be above price
-            min_sl = price - min_distance
-            min_tp = price + min_distance
+            max_sl = price - min_distance  # SL cannot be closer than this
+            min_tp = price + min_distance  # TP cannot be closer than this
             
-            if sl > min_sl:
-                valid_sl = min_sl
+            # Check if SL is too close or above entry (invalid)
+            if sl is None or sl > max_sl:
+                valid_sl = max_sl
                 adjusted = True
-                logger.warning(f"SL adjusted from {sl:.5f} to {valid_sl:.5f} (min distance: {min_distance:.5f})")
+                logger.warning(f"BUY SL adjusted from {sl} to {valid_sl:.5f} (min distance: {min_distance:.5f})")
             
-            if tp < min_tp:
+            # Check if TP is too close or below entry (invalid)
+            if tp is None or tp < min_tp:
                 valid_tp = min_tp
                 adjusted = True
-                logger.warning(f"TP adjusted from {tp:.5f} to {valid_tp:.5f} (min distance: {min_distance:.5f})")
+                logger.warning(f"BUY TP adjusted from {tp} to {valid_tp:.5f} (min distance: {min_distance:.5f})")
         else:
             # For SELL: SL must be above price, TP must be below price
-            min_sl = price + min_distance
-            min_tp = price - min_distance
+            min_sl = price + min_distance  # SL cannot be closer than this
+            max_tp = price - min_distance  # TP cannot be closer than this
             
-            if sl < min_sl:
+            # Check if SL is too close or below entry (invalid)
+            if sl is None or sl < min_sl:
                 valid_sl = min_sl
                 adjusted = True
-                logger.warning(f"SL adjusted from {sl:.5f} to {valid_sl:.5f} (min distance: {min_distance:.5f})")
+                logger.warning(f"SELL SL adjusted from {sl} to {valid_sl:.5f} (min distance: {min_distance:.5f})")
             
-            if tp > min_tp:
-                valid_tp = min_tp
+            # Check if TP is too close or above entry (invalid)
+            if tp is None or tp > max_tp:
+                valid_tp = max_tp
                 adjusted = True
-                logger.warning(f"TP adjusted from {tp:.5f} to {valid_tp:.5f} (min distance: {min_distance:.5f})")
+                logger.warning(f"SELL TP adjusted from {tp} to {valid_tp:.5f} (min distance: {min_distance:.5f})")
         
         return valid_sl, valid_tp, adjusted
     
@@ -812,12 +816,12 @@ class MT5Trader:
         trailing_pips = self.settings.MT5_TRAILING_STOP_PIPS
         
         # Calculate trailing distance in price
-        # For JPY pairs and XAUUSD, pip calculation is different
+        # For JPY pairs and XAUUSD/XAGUSD, pip calculation is different
         symbol_name = position.symbol.upper()
         if "JPY" in symbol_name:
             pip_value = point * 100  # JPY pairs: 1 pip = 0.01
-        elif "XAU" in symbol_name:
-            pip_value = point * 10  # Gold: 1 pip = 0.1
+        elif "XAU" in symbol_name or "XAG" in symbol_name:
+            pip_value = point * 10  # Gold/Silver: 1 pip = 0.1
         else:
             pip_value = point * 10  # Standard pairs: 1 pip = 0.0001
         

@@ -44,48 +44,88 @@ class EnsembleTrainer:
         self.metrics = {}  # Store training metrics
         self.backtest_results = {}  # Store backtest results
     
+    def _get_training_config(self) -> dict:
+        """Get training configuration from settings"""
+        from ..config import get_settings
+        settings = get_settings()
+        
+        # Base configuration
+        n_jobs = getattr(settings, 'TRAINING_N_JOBS', 1)
+        n_estimators = getattr(settings, 'TRAINING_N_ESTIMATORS', 100)
+        max_depth = getattr(settings, 'TRAINING_MAX_DEPTH', 6)
+        high_perf = getattr(settings, 'TRAINING_HIGH_PERFORMANCE', False)
+        
+        # If high performance mode, override with aggressive settings
+        if high_perf:
+            import os
+            cpu_count = os.cpu_count() or 4
+            n_jobs = -1  # Use all cores
+            # Scale estimators based on CPU count (more cores = can handle more)
+            if n_estimators < 150:
+                n_estimators = min(200, n_estimators * 2)
+            logger.info(f"🚀 High Performance Mode: {cpu_count} cores, {n_estimators} estimators, depth={max_depth}")
+        else:
+            logger.debug(f"Training config: n_jobs={n_jobs}, n_estimators={n_estimators}, max_depth={max_depth}")
+        
+        return {
+            'n_jobs': n_jobs,
+            'n_estimators': n_estimators,
+            'max_depth': max_depth,
+            'high_performance': high_perf
+        }
+    
     def _create_base_models(self) -> Dict[str, Any]:
         """Create base models for ensemble"""
+        config = self._get_training_config()
+        n_jobs = config['n_jobs']
+        n_estimators = config['n_estimators']
+        max_depth = config['max_depth']
+        
+        # XGBoost uses nthread, others use n_jobs
+        xgb_threads = n_jobs if n_jobs > 0 else None  # None = auto for XGB
+        
         models = {
             'xgb': XGBClassifier(
-                n_estimators=100,
-                max_depth=6,
+                n_estimators=n_estimators,
+                max_depth=max_depth,
                 learning_rate=0.1,
                 objective='multi:softprob',
                 eval_metric='mlogloss',
                 use_label_encoder=False,
                 random_state=42,
-                n_jobs=1  # Single job to prevent memory leak
+                n_jobs=xgb_threads
             ),
             'rf': RandomForestClassifier(
-                n_estimators=100,
-                max_depth=10,
+                n_estimators=n_estimators,
+                max_depth=max_depth + 4,  # RF can benefit from deeper trees
                 class_weight='balanced',
                 random_state=42,
-                n_jobs=1  # Single job to prevent memory leak
+                n_jobs=n_jobs
             )
         }
         
         if HAS_LGBM:
             models['lgbm'] = LGBMClassifier(
-                n_estimators=100,
-                max_depth=6,
+                n_estimators=n_estimators,
+                max_depth=max_depth,
                 learning_rate=0.1,
                 class_weight='balanced',
                 random_state=42,
-                n_jobs=1,  # Single job to prevent memory leak
+                n_jobs=n_jobs,
                 verbose=-1
             )
         
         if HAS_CATBOOST:
+            # CatBoost uses thread_count, -1 means auto
+            cat_threads = None if n_jobs == -1 else max(1, n_jobs)
             models['catboost'] = CatBoostClassifier(
-                iterations=100,
-                depth=6,
+                iterations=n_estimators,
+                depth=min(max_depth, 10),  # CatBoost max depth is 16, but 10 is usually enough
                 learning_rate=0.1,
                 loss_function='MultiClass',
                 random_state=42,
                 verbose=False,
-                thread_count=1  # Single thread to prevent memory leak
+                thread_count=cat_threads
             )
         
         return models
@@ -97,14 +137,18 @@ class EnsembleTrainer:
         - Shorter timeframes: faster signals, smaller moves
         - Longer timeframes: slower signals, larger moves needed
         
+        Threshold lowered slightly to detect more valid signals:
+        - Too high = miss good signals (low frequency)
+        - Too low = false signals (low accuracy)
+        
         Returns: (n_bars, threshold)
         """
         params = {
-            'M15': (4, 0.0008),   # 4 candles = 1 hour, 0.08% threshold
-            'M30': (4, 0.001),    # 4 candles = 2 hours, 0.1% threshold
-            'H1':  (4, 0.0015),   # 4 candles = 4 hours, 0.15% threshold
-            'H4':  (3, 0.002),    # 3 candles = 12 hours, 0.2% threshold
-            'D1':  (2, 0.004),    # 2 candles = 2 days, 0.4% threshold
+            'M15': (4, 0.0006),   # 4 candles = 1 hour, 0.06% threshold
+            'M30': (4, 0.0008),   # 4 candles = 2 hours, 0.08% threshold
+            'H1':  (4, 0.001),    # 4 candles = 4 hours, 0.1% threshold (was 0.15%)
+            'H4':  (3, 0.0015),   # 3 candles = 12 hours, 0.15% threshold (was 0.2%)
+            'D1':  (2, 0.003),    # 2 candles = 2 days, 0.3% threshold (was 0.4%)
         }
         return params.get(timeframe, (4, 0.001))
     
@@ -396,6 +440,27 @@ class EnsembleTrainer:
         """Get stored training metrics"""
         return self.metrics
     
+    def _get_backtest_bars(self, timeframe: str) -> int:
+        """Get number of bars to use for backtesting based on timeframe settings"""
+        from ..config import get_settings
+        settings = get_settings()
+        
+        # Get days from settings
+        if timeframe == 'H1':
+            days = getattr(settings, 'BACKTEST_DAYS_H1', 14)
+            bars_per_day = 24
+        elif timeframe == 'H4':
+            days = getattr(settings, 'BACKTEST_DAYS_H4', 30)
+            bars_per_day = 6
+        elif timeframe == 'D1':
+            days = getattr(settings, 'BACKTEST_DAYS_D1', 60)
+            bars_per_day = 1
+        else:
+            days = 14
+            bars_per_day = 24
+        
+        return days * bars_per_day
+
     def backtest(self, df: pd.DataFrame, test_size: float = 0.2, timeframe: str = 'H1', min_confidence: float = 0.70) -> Dict[str, Any]:
         """
         Perform REALISTIC backtesting on held-out test data
@@ -404,10 +469,11 @@ class EnsembleTrainer:
         1. Uses correct threshold per timeframe (matching training)
         2. Simulates actual SL/TP hit rates based on price movement
         3. Accounts for slippage and realistic exit conditions
+        4. Uses timeframe-appropriate backtest period (not too long)
         
         Args:
             df: DataFrame with OHLCV data
-            test_size: Fraction of data to use for testing (most recent)
+            test_size: Fraction of data to use for testing (ignored, uses BACKTEST_DAYS_* instead)
             timeframe: Timeframe for correct parameter selection
             min_confidence: Minimum confidence to execute a trade
             
@@ -422,8 +488,11 @@ class EnsembleTrainer:
         # Get timeframe-specific parameters (MUST match training!)
         n_bars, threshold = self._get_timeframe_params(timeframe)
         
+        # Get backtest bars based on timeframe settings
+        backtest_bars = self._get_backtest_bars(timeframe)
+        
         logger.info(f"Running REALISTIC backtest: TF={timeframe}, n_bars={n_bars}, "
-                   f"threshold={threshold}, min_confidence={min_confidence:.0%}")
+                   f"threshold={threshold}, backtest_bars={backtest_bars}, min_confidence={min_confidence:.0%}")
         
         # Prepare data with SAME parameters as training
         X, y = prepare_training_data(df, n_bars=n_bars, threshold=threshold)
@@ -431,10 +500,15 @@ class EnsembleTrainer:
         if len(X) < 100:
             return {'error': 'Insufficient data for backtesting'}
         
-        # Split into train and test (time-based)
-        split_idx = int(len(X) * (1 - test_size))
+        # Use fixed number of bars for test (based on timeframe settings)
+        # instead of percentage which can be too long for D1
+        test_bars = min(backtest_bars, int(len(X) * 0.3))  # Cap at 30% of data
+        split_idx = len(X) - test_bars
+        
         X_test = X.iloc[split_idx:]
         y_test = y.iloc[split_idx:]
+        
+        logger.info(f"Backtest using {len(X_test)} bars ({len(X_test)} candles of {timeframe})")
         
         # Scale features
         X_test_scaled = self.scaler.transform(X_test)
@@ -957,3 +1031,93 @@ def get_all_models_info() -> list:
             models_info.append(info)
     
     return models_info
+
+
+def retrain_all_models(force_all: bool = False, max_age_hours: int = 6) -> Dict[str, Any]:
+    """
+    Retrain all models that need retraining.
+    
+    Args:
+        force_all: If True, retrain all models regardless of age
+        max_age_hours: Maximum age in hours before a model is considered outdated
+        
+    Returns:
+        Dictionary with results
+    """
+    from ..config import TRADING_PAIRS, SIGNAL_TIMEFRAMES
+    from ..data.fetcher import DataFetcher
+    
+    logger.info(f"🔄 Starting model retraining (force_all={force_all})")
+    
+    results = {
+        'total_models': 0,
+        'retrained': 0,
+        'failed': 0,
+        'skipped': 0,
+        'details': []
+    }
+    
+    fetcher = DataFetcher()
+    
+    for pair in TRADING_PAIRS:
+        for timeframe in SIGNAL_TIMEFRAMES:
+            results['total_models'] += 1
+            
+            try:
+                trainer = get_trainer(pair, timeframe)
+                
+                # Check if retraining is needed
+                if not force_all and not trainer.needs_retraining(max_age_hours):
+                    results['skipped'] += 1
+                    continue
+                
+                logger.info(f"📊 Retraining {pair} {timeframe}...")
+                
+                # Fetch data
+                df = fetcher.fetch_ohlcv(pair, timeframe)
+                
+                if df is None or len(df) < 200:
+                    logger.warning(f"⚠️ Insufficient data for {pair} {timeframe}")
+                    results['failed'] += 1
+                    results['details'].append({
+                        'pair': pair,
+                        'timeframe': timeframe,
+                        'status': 'failed',
+                        'error': 'Insufficient data'
+                    })
+                    continue
+                
+                # Train model
+                train_result = train_model(df, pair, timeframe)
+                
+                if train_result.get('status') == 'success':
+                    results['retrained'] += 1
+                    results['details'].append({
+                        'pair': pair,
+                        'timeframe': timeframe,
+                        'status': 'success',
+                        'accuracy': train_result.get('accuracy', 0)
+                    })
+                    logger.info(f"✅ {pair} {timeframe} retrained successfully")
+                else:
+                    results['failed'] += 1
+                    results['details'].append({
+                        'pair': pair,
+                        'timeframe': timeframe,
+                        'status': 'failed',
+                        'error': train_result.get('error', 'Unknown error')
+                    })
+                    
+            except Exception as e:
+                logger.error(f"❌ Failed to retrain {pair} {timeframe}: {e}")
+                results['failed'] += 1
+                results['details'].append({
+                    'pair': pair,
+                    'timeframe': timeframe,
+                    'status': 'failed',
+                    'error': str(e)
+                })
+    
+    logger.info(f"✅ Retraining complete: {results['retrained']} retrained, {results['failed']} failed, {results['skipped']} skipped")
+    
+    return results

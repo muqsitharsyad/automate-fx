@@ -932,6 +932,28 @@ async def sync_mt5_deals():
         except:
             pass
     
+    # Load existing partial closes to check for duplicates
+    partial_closes_file = HISTORY_DIR / "partial_closes.json"
+    existing_closes = []
+    if partial_closes_file.exists():
+        try:
+            with open(partial_closes_file, 'r') as f:
+                existing_closes = json.load(f)
+        except:
+            pass
+    
+    # Build set of already processed deal tickets (ensure they are integers for comparison)
+    existing_deal_tickets = set()
+    for pc in existing_closes:
+        dt = pc.get("deal_ticket")
+        if dt is not None:
+            existing_deal_tickets.add(int(dt))
+    
+    # Also check processed_deals in trades_info
+    for ticket, trade_info in trades_info.items():
+        for dt in trade_info.get("processed_deals", []):
+            existing_deal_tickets.add(int(dt))
+    
     # Get deals from MT5 (last 30 days)
     from datetime import datetime, timedelta
     from_date = datetime.now() - timedelta(days=30)
@@ -943,13 +965,19 @@ async def sync_mt5_deals():
         return {"success": False, "error": "Failed to get deals from MT5"}
     
     updated_tickets = []
-    partial_closes = []
+    new_partial_closes = []
+    skipped_duplicates = 0
     
     for deal in deals:
         # Only look at partial close deals (our magic number, DEAL_ENTRY_OUT)
         if deal.magic != mt5_trader.magic_number:
             continue
         if deal.entry != 1:  # DEAL_ENTRY_OUT = 1
+            continue
+        
+        # Skip if this deal was already processed (compare as int)
+        if int(deal.ticket) in existing_deal_tickets:
+            skipped_duplicates += 1
             continue
         
         position_id = str(deal.position_id)
@@ -961,7 +989,7 @@ async def sync_mt5_deals():
             # Record this as a partial close
             partial_close_entry = {
                 "ticket": position_id,
-                "deal_ticket": deal.ticket,
+                "deal_ticket": int(deal.ticket),  # Store as int
                 "symbol": deal.symbol,
                 "pair": trade_info.get("pair", deal.symbol.replace("m", "")),
                 "side": trade_info.get("side", "unknown"),
@@ -972,12 +1000,17 @@ async def sync_mt5_deals():
                 "closed_at": datetime.fromtimestamp(deal.time).isoformat(),
                 "type": "partial"
             }
-            partial_closes.append(partial_close_entry)
+            new_partial_closes.append(partial_close_entry)
             
-            # Update trade info with realized profit
+            # Update trade info with realized profit (only for NEW deals)
             if "realized_profit" not in trade_info:
                 trade_info["realized_profit"] = 0
             trade_info["realized_profit"] += deal.profit
+            
+            # Track processed deals in trade_info to prevent future duplicates
+            if "processed_deals" not in trade_info:
+                trade_info["processed_deals"] = []
+            trade_info["processed_deals"].append(int(deal.ticket))
             
             # Determine which TP this was
             if "TP1" in (deal.comment or "") and "tp1_profit" not in trade_info:
@@ -985,38 +1018,139 @@ async def sync_mt5_deals():
             elif "TP2" in (deal.comment or "") and "tp2_profit" not in trade_info:
                 trade_info["tp2_profit"] = deal.profit
             
-            updated_tickets.append(position_id)
+            if position_id not in updated_tickets:
+                updated_tickets.append(position_id)
     
     # Save updated trades info
     if updated_tickets:
         with open(trades_file, 'w') as f:
             json.dump(trades_info, f, indent=2)
     
-    # Save partial closes to history
-    if partial_closes:
-        partial_closes_file = HISTORY_DIR / "partial_closes.json"
-        existing_closes = []
-        if partial_closes_file.exists():
-            try:
-                with open(partial_closes_file, 'r') as f:
-                    existing_closes = json.load(f)
-            except:
-                pass
-        
-        # Avoid duplicates
-        existing_deal_tickets = {pc.get("deal_ticket") for pc in existing_closes}
-        new_closes = [pc for pc in partial_closes if pc.get("deal_ticket") not in existing_deal_tickets]
-        
-        if new_closes:
-            existing_closes.extend(new_closes)
-            with open(partial_closes_file, 'w') as f:
-                json.dump(existing_closes, f, indent=2)
+    # Save new partial closes to history
+    if new_partial_closes:
+        existing_closes.extend(new_partial_closes)
+        with open(partial_closes_file, 'w') as f:
+            json.dump(existing_closes, f, indent=2)
     
     return {
         "success": True,
-        "deals_found": len(deals),
-        "partial_closes_synced": len(partial_closes),
+        "deals_found": len([d for d in deals if d.magic == mt5_trader.magic_number and d.entry == 1]),
+        "new_closes_synced": len(new_partial_closes),
+        "skipped_duplicates": skipped_duplicates,
         "updated_tickets": updated_tickets
+    }
+
+
+@app.post("/api/mt5/recalculate-profits")
+async def recalculate_profits():
+    """Recalculate realized profits from partial_closes.json to fix duplicate counting"""
+    from .config import DATA_DIR, HISTORY_DIR
+    import json
+    
+    trades_file = DATA_DIR / "mt5_trades.json"
+    partial_closes_file = HISTORY_DIR / "partial_closes.json"
+    
+    # Load current trades
+    trades_info = {}
+    if trades_file.exists():
+        try:
+            with open(trades_file, 'r') as f:
+                trades_info = json.load(f)
+        except:
+            pass
+    
+    # Load partial closes
+    partial_closes = []
+    if partial_closes_file.exists():
+        try:
+            with open(partial_closes_file, 'r') as f:
+                partial_closes = json.load(f)
+        except:
+            pass
+    
+    # STEP 1: Deduplicate partial_closes
+    # Priority: entries with deal_ticket > entries without
+    seen_deal_tickets = set()  # For entries with deal_ticket
+    unique_by_deal = []  # Entries with unique deal_ticket
+    entries_without_deal = []  # Entries without deal_ticket
+    duplicates_removed = 0
+    
+    for pc in partial_closes:
+        deal_ticket = pc.get("deal_ticket")
+        
+        if deal_ticket is not None:
+            deal_ticket_int = int(deal_ticket)
+            if deal_ticket_int not in seen_deal_tickets:
+                seen_deal_tickets.add(deal_ticket_int)
+                # Normalize deal_ticket to int
+                pc["deal_ticket"] = deal_ticket_int
+                unique_by_deal.append(pc)
+            else:
+                duplicates_removed += 1
+        else:
+            entries_without_deal.append(pc)
+    
+    # STEP 2: For entries without deal_ticket, check if there's a matching synced version
+    cleaned_closes = unique_by_deal.copy()
+    
+    for pc in entries_without_deal:
+        ticket = str(pc.get("ticket", ""))
+        profit = pc.get("profit", 0)
+        
+        # Check if a synced version exists with similar profit
+        has_synced_version = False
+        for synced in unique_by_deal:
+            if str(synced.get("ticket", "")) == ticket:
+                # Same ticket, check if profit is similar (within 0.5)
+                if abs(synced.get("profit", 0) - profit) < 0.5:
+                    has_synced_version = True
+                    break
+        
+        if has_synced_version:
+            duplicates_removed += 1
+        else:
+            cleaned_closes.append(pc)
+    
+    # STEP 3: Reset and recalculate realized_profit for each trade
+    recalculated = {}
+    for ticket, trade_info in trades_info.items():
+        old_profit = trade_info.get("realized_profit", 0)
+        
+        # Reset
+        trade_info["realized_profit"] = 0
+        trade_info["processed_deals"] = []
+        
+        # Sum up profits from cleaned partial closes for this ticket
+        for pc in cleaned_closes:
+            pc_ticket = str(pc.get("ticket", ""))
+            if pc_ticket == ticket:
+                trade_info["realized_profit"] += pc.get("profit", 0)
+                deal_ticket = pc.get("deal_ticket")
+                if deal_ticket is not None:
+                    trade_info["processed_deals"].append(int(deal_ticket))
+        
+        # Round for comparison
+        trade_info["realized_profit"] = round(trade_info["realized_profit"], 2)
+        
+        if round(old_profit, 2) != trade_info["realized_profit"]:
+            recalculated[ticket] = {
+                "old": round(old_profit, 2),
+                "new": trade_info["realized_profit"]
+            }
+    
+    # Save cleaned partial closes
+    with open(partial_closes_file, 'w') as f:
+        json.dump(cleaned_closes, f, indent=2)
+    
+    # Save updated trades info
+    with open(trades_file, 'w') as f:
+        json.dump(trades_info, f, indent=2)
+    
+    return {
+        "success": True,
+        "duplicates_removed": duplicates_removed,
+        "remaining_closes": len(cleaned_closes),
+        "recalculated_trades": recalculated
     }
 
 
