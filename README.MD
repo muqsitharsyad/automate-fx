@@ -369,6 +369,19 @@ Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting.
 
 ## Changelog
 
+### v2.2.0 (January 23, 2026)
+- ✅ **Anti-Hedging Protection** - Mencegah BUY dan SELL pada pair yang sama secara bersamaan
+- ✅ **Best Signal Per Pair** - Jika H1 BUY dan H4 SELL, hanya ambil yang confidence tertinggi
+- ✅ **Timeframe Display** - Dashboard menampilkan timeframe (H1/H4/D1) pada Active Positions
+- ✅ **Position Age Display** - Menampilkan durasi posisi (5h, 2d 3h) dengan warna sesuai status
+- ✅ **CatBoost I/O Fix** - Perbaiki error "I/O operation on closed file" dengan `logging_level='Silent'`
+- ✅ **Training Lock System** - Mencegah training duplikat dengan threading locks
+- ✅ **Shutdown Protection** - Training berhenti graceful saat aplikasi di-shutdown (`atexit.register`)
+- ✅ **Separate Error Log** - File `logs/errors_*.log` khusus WARNING/ERROR (retention 7 hari)
+- ✅ **LOG_LEVEL from .env** - Terminal dan file log menggunakan setting dari `.env`
+- ✅ **Training Non-Blocking** - Position monitoring tetap berjalan selama training (scheduler terpisah)
+- ✅ **Retrain Progress Flag** - Skip signal cycle jika training sudah berjalan, hindari duplikasi
+
 ### v2.1.0 (January 21, 2026)
 - ✅ **EURJPY & GBPJPY Added** - Two new liquid JPY pairs for better signal diversity
 - ✅ **XAUUSD (Gold) Support** - Added with proper pip value handling ($1 per pip per 0.01 lot)

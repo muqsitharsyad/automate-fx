@@ -251,6 +251,24 @@ class MT5Trader:
         
         symbol = symbol_info.name
         
+        # ==================== ANTI-HEDGING PROTECTION ====================
+        # Check if there's already an open position for this symbol
+        existing_position = self.get_existing_position_for_symbol(symbol)
+        if existing_position:
+            existing_side = existing_position['type']  # 'buy' or 'sell'
+            new_side = 'buy' if signal.side == SignalSide.LONG else 'sell'
+            
+            if existing_side == new_side:
+                # Same direction - don't add to position (avoid overexposure)
+                logger.warning(f"⚠️ Position already exists for {symbol} ({existing_side.upper()}) - skipping duplicate signal")
+                return {"success": False, "error": f"Position already open for {symbol}", "reason": "duplicate"}
+            else:
+                # Opposite direction - this would create a hedge (BAD!)
+                logger.warning(f"🚫 HEDGING BLOCKED: {symbol} has {existing_side.upper()} position, "
+                             f"refusing to open {new_side.upper()} - close existing position first")
+                return {"success": False, "error": f"Cannot hedge {symbol}", "reason": "anti_hedge"}
+        # ==================================================================
+        
         # Ensure symbol is enabled for trading
         if not mt5.symbol_select(symbol, True):
             logger.error(f"Failed to select symbol {symbol}")
@@ -381,9 +399,16 @@ class MT5Trader:
         if positions is None:
             return []
         
+        # Load stored trade info
+        if not hasattr(self, '_trades'):
+            self._load_trades()
+        
         our_positions = []
         for pos in positions:
             if pos.magic == self.magic_number:
+                # Get stored trade info for timeframe and TP levels
+                trade_info = self._trades.get(pos.ticket, {})
+                
                 our_positions.append({
                     "ticket": pos.ticket,
                     "symbol": pos.symbol,
@@ -394,10 +419,35 @@ class MT5Trader:
                     "sl": pos.sl,
                     "tp": pos.tp,
                     "profit": pos.profit,
-                    "comment": pos.comment
+                    "comment": pos.comment,
+                    # Add timeframe and TP levels from stored trade info
+                    "timeframe": trade_info.get("timeframe", "?"),
+                    "tp1": trade_info.get("tp1"),
+                    "tp2": trade_info.get("tp2"),
+                    "tp3": trade_info.get("tp3"),
+                    "tp1_hit": trade_info.get("tp1_hit", False),
+                    "tp2_hit": trade_info.get("tp2_hit", False),
+                    "breakeven_set": trade_info.get("breakeven_set", False),
+                    "opened_at": trade_info.get("opened_at")
                 })
         
         return our_positions
+    
+    def get_existing_position_for_symbol(self, symbol: str) -> Optional[Dict]:
+        """Check if there's already an open position for this symbol
+        
+        Returns:
+            Position dict if exists, None if no position
+        """
+        positions = self.get_open_positions()
+        # Normalize symbol (remove suffixes like 'm')
+        symbol_base = symbol.replace('m', '').replace('M', '').upper()
+        
+        for pos in positions:
+            pos_symbol_base = pos['symbol'].replace('m', '').replace('M', '').upper()
+            if pos_symbol_base == symbol_base or pos['symbol'].upper() == symbol.upper():
+                return pos
+        return None
     
     def get_positions(self) -> List[Dict]:
         """Alias for get_open_positions"""

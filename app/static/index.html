@@ -693,6 +693,9 @@
         "EURGBP",
         "AUDNZD",
         "EURAUD",
+        "EURJPY",
+        "GBPJPY",
+        "XAUUSD",
       ];
       const PAIR_NAMES = {
         EURUSD: "EUR/USD",
@@ -705,6 +708,9 @@
         EURGBP: "EUR/GBP",
         AUDNZD: "AUD/NZD",
         EURAUD: "EUR/AUD",
+        EURJPY: "EUR/JPY",
+        GBPJPY: "GBP/JPY",
+        XAUUSD: "XAU/USD",
       };
 
       async function fetchStatus() {
@@ -1593,6 +1599,8 @@
                 <tr>
                   <th class="px-2 py-2 text-left">Symbol</th>
                   <th class="px-2 py-2 text-center">Side</th>
+                  <th class="px-2 py-2 text-center">TF</th>
+                  <th class="px-2 py-2 text-center">Age</th>
                   <th class="px-2 py-2 text-right">Entry</th>
                   <th class="px-2 py-2 text-right">Current</th>
                   <th class="px-2 py-2 text-right">SL</th>
@@ -1614,6 +1622,38 @@
               ? "bg-green-100 text-green-800"
               : "bg-red-100 text-red-800";
           const profitClass = isProfit ? "text-green-600" : "text-red-600";
+          
+          // Calculate position age
+          let ageText = '?';
+          let ageClass = 'text-gray-500';
+          if (pos.opened_at) {
+            const openedAt = new Date(pos.opened_at);
+            const now = new Date();
+            const diffMs = now - openedAt;
+            const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
+            const diffDays = Math.floor(diffHours / 24);
+            const remainingHours = diffHours % 24;
+            
+            if (diffDays > 0) {
+              ageText = `${diffDays}d ${remainingHours}h`;
+            } else if (diffHours > 0) {
+              ageText = `${diffHours}h`;
+            } else {
+              const diffMins = Math.floor(diffMs / (1000 * 60));
+              ageText = `${diffMins}m`;
+            }
+            
+            // Color based on timeframe limits (H1=24h, H4=72h, D1=120h)
+            const tf = pos.timeframe || 'H4';
+            const maxHours = tf === 'H1' ? 24 : tf === 'D1' ? 120 : 72;
+            if (diffHours >= maxHours) {
+              ageClass = 'text-red-600 font-bold';  // Expired
+            } else if (diffHours >= maxHours * 0.75) {
+              ageClass = 'text-yellow-600';  // Warning
+            } else {
+              ageClass = 'text-green-600';  // OK
+            }
+          }
 
           html += `
             <tr class="border-b hover:bg-gray-50">
@@ -1621,6 +1661,10 @@
               <td class="px-2 py-2 text-center">
                 <span class="px-2 py-1 rounded text-xs ${sideClass}">${pos.type?.toUpperCase()}</span>
               </td>
+              <td class="px-2 py-2 text-center">
+                <span class="px-2 py-1 rounded text-xs bg-blue-100 text-blue-800 font-medium">${pos.timeframe || '?'}</span>
+              </td>
+              <td class="px-2 py-2 text-center text-xs ${ageClass}">${ageText}</td>
               <td class="px-2 py-2 text-right font-mono text-xs">${pos.price_open?.toFixed(
                 5
               )}</td>

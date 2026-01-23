@@ -7,6 +7,8 @@ from typing import Dict, Any, Tuple, Optional
 from datetime import datetime
 from pathlib import Path
 import joblib
+import threading
+import atexit
 from loguru import logger
 
 from sklearn.model_selection import TimeSeriesSplit
@@ -31,6 +33,31 @@ except ImportError:
 
 from .features import create_features, create_labels, prepare_training_data
 from ..config import MODELS_DIR
+
+# Global training lock to prevent concurrent training
+_training_lock = threading.RLock()
+_model_locks: Dict[str, threading.Lock] = {}
+_is_shutting_down = False
+
+def _on_shutdown():
+    """Mark shutdown to prevent new training tasks"""
+    global _is_shutting_down
+    _is_shutting_down = True
+    logger.info("🛑 Trainer shutdown initiated - no new training will be started")
+
+atexit.register(_on_shutdown)
+
+def get_model_lock(pair: str, timeframe: str) -> threading.Lock:
+    """Get or create a lock for a specific model"""
+    key = f"{pair}_{timeframe}"
+    with _training_lock:
+        if key not in _model_locks:
+            _model_locks[key] = threading.Lock()
+        return _model_locks[key]
+
+def is_training_allowed() -> bool:
+    """Check if training is allowed (not shutting down)"""
+    return not _is_shutting_down
 
 
 class EnsembleTrainer:
@@ -124,7 +151,8 @@ class EnsembleTrainer:
                 learning_rate=0.1,
                 loss_function='MultiClass',
                 random_state=42,
-                verbose=False,
+                logging_level='Silent',  # Suppress all CatBoost logging to prevent I/O errors
+                allow_writing_files=False,  # Don't write training files
                 thread_count=cat_threads
             )
         
@@ -922,53 +950,78 @@ def get_trainer(pair: str, timeframe: str) -> EnsembleTrainer:
 
 def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
     """Train model for a pair/timeframe with auto-backtest"""
-    trainer = EnsembleTrainer()
-    result = trainer.train(df, pair, timeframe)
     
-    if 'error' not in result:
-        _trainers[f"{pair}_{timeframe}"] = trainer
+    # Check if shutdown is in progress
+    if not is_training_allowed():
+        logger.warning(f"🛑 Training blocked for {pair} {timeframe} - interpreter shutting down")
+        return {'error': 'Training blocked during shutdown', 'status': 'blocked'}
+    
+    # Acquire lock for this specific model to prevent concurrent training
+    model_lock = get_model_lock(pair, timeframe)
+    
+    # Try to acquire lock (non-blocking)
+    if not model_lock.acquire(blocking=False):
+        logger.warning(f"⏳ Training already in progress for {pair} {timeframe} - skipping")
+        return {'error': 'Training already in progress', 'status': 'skipped'}
+    
+    try:
+        logger.info(f"🔒 Acquired lock for training {pair} {timeframe}")
         
-        # Save model first
-        save_result = trainer.save(pair, timeframe)
-        if save_result and save_result.get('success'):
-            logger.info(f"✅ Model saved for {pair} {timeframe}: {save_result.get('path')}")
-        else:
-            logger.error(f"❌ Failed to save model for {pair} {timeframe}: {save_result.get('error') if save_result else 'Unknown error'}")
-            result['save_error'] = save_result.get('error') if save_result else 'Failed to save'
+        trainer = EnsembleTrainer()
+        result = trainer.train(df, pair, timeframe)
         
-        # Auto-backtest after training - MANDATORY
-        try:
-            logger.info(f"🔍 Running auto-backtest for {pair} {timeframe}...")
-            backtest_results = trainer.backtest(df, test_size=0.2, timeframe=timeframe)
+        if 'error' not in result:
+            _trainers[f"{pair}_{timeframe}"] = trainer
             
-            # Store backtest results
-            trainer.backtest_results = backtest_results
-            result['backtest_results'] = backtest_results
-            
-            # Get trading simulation summary
-            trading_sim = backtest_results.get('trading_simulation', {})
-            result['trading_accuracy'] = trading_sim.get('trading_accuracy', 0)
-            result['trading_win_rate'] = trading_sim.get('win_rate', 0)
-            result['total_trades'] = trading_sim.get('total_signals', 0)
-            
-            # Save again with backtest results included
+            # Save model first
             save_result = trainer.save(pair, timeframe)
             if save_result and save_result.get('success'):
-                logger.info(f"✅ Model saved with backtest results for {pair} {timeframe}")
+                logger.info(f"✅ Model saved for {pair} {timeframe}: {save_result.get('path')}")
+            else:
+                logger.error(f"❌ Failed to save model for {pair} {timeframe}: {save_result.get('error') if save_result else 'Unknown error'}")
+                result['save_error'] = save_result.get('error') if save_result else 'Failed to save'
             
-            logger.info(f"✅ Auto-backtest complete for {pair} {timeframe}: "
-                       f"Trading Acc={result['trading_accuracy']:.1%}, "
-                       f"Win Rate={result['trading_win_rate']:.1%}, "
-                       f"Trades={result['total_trades']}")
-        except Exception as e:
-            logger.error(f"❌ Auto-backtest FAILED for {pair} {timeframe}: {e}")
-            import traceback
-            logger.error(f"Traceback: {traceback.format_exc()}")
-            result['backtest_error'] = str(e)
-    else:
-        logger.error(f"❌ Training FAILED for {pair} {timeframe}: {result.get('error')}")
-    
-    return result
+            # Auto-backtest after training - MANDATORY
+            # Check again if shutdown is in progress
+            if not is_training_allowed():
+                logger.warning(f"🛑 Skipping backtest for {pair} {timeframe} - interpreter shutting down")
+                return result
+                
+            try:
+                logger.info(f"🔍 Running auto-backtest for {pair} {timeframe}...")
+                backtest_results = trainer.backtest(df, test_size=0.2, timeframe=timeframe)
+                
+                # Store backtest results
+                trainer.backtest_results = backtest_results
+                result['backtest_results'] = backtest_results
+                
+                # Get trading simulation summary
+                trading_sim = backtest_results.get('trading_simulation', {})
+                result['trading_accuracy'] = trading_sim.get('trading_accuracy', 0)
+                result['trading_win_rate'] = trading_sim.get('win_rate', 0)
+                result['total_trades'] = trading_sim.get('total_signals', 0)
+                
+                # Save again with backtest results included
+                save_result = trainer.save(pair, timeframe)
+                if save_result and save_result.get('success'):
+                    logger.info(f"✅ Model saved with backtest results for {pair} {timeframe}")
+                
+                logger.info(f"✅ Auto-backtest complete for {pair} {timeframe}: "
+                           f"Trading Acc={result['trading_accuracy']:.1%}, "
+                           f"Win Rate={result['trading_win_rate']:.1%}, "
+                           f"Trades={result['total_trades']}")
+            except Exception as e:
+                logger.error(f"❌ Auto-backtest FAILED for {pair} {timeframe}: {e}")
+                import traceback
+                logger.error(f"Traceback: {traceback.format_exc()}")
+                result['backtest_error'] = str(e)
+        else:
+            logger.error(f"❌ Training FAILED for {pair} {timeframe}: {result.get('error')}")
+        
+        return result
+    finally:
+        model_lock.release()
+        logger.info(f"🔓 Released lock for {pair} {timeframe}")
 
 
 def check_model_needs_retraining(pair: str, timeframe: str, max_age_hours: int = 6) -> bool:
@@ -1047,6 +1100,11 @@ def retrain_all_models(force_all: bool = False, max_age_hours: int = 6) -> Dict[
     from ..config import TRADING_PAIRS, SIGNAL_TIMEFRAMES
     from ..data.fetcher import DataFetcher
     
+    # Check if shutdown is in progress
+    if not is_training_allowed():
+        logger.warning("🛑 Retrain blocked - interpreter shutting down")
+        return {'error': 'Shutdown in progress', 'retrained': 0, 'failed': 0, 'skipped': 0}
+    
     logger.info(f"🔄 Starting model retraining (force_all={force_all})")
     
     results = {
@@ -1061,6 +1119,11 @@ def retrain_all_models(force_all: bool = False, max_age_hours: int = 6) -> Dict[
     
     for pair in TRADING_PAIRS:
         for timeframe in SIGNAL_TIMEFRAMES:
+            # Check shutdown on each iteration
+            if not is_training_allowed():
+                logger.warning("🛑 Stopping retrain loop - shutdown in progress")
+                break
+                
             results['total_models'] += 1
             
             try:
@@ -1090,7 +1153,12 @@ def retrain_all_models(force_all: bool = False, max_age_hours: int = 6) -> Dict[
                 # Train model
                 train_result = train_model(df, pair, timeframe)
                 
-                if train_result.get('status') == 'success':
+                # Handle blocked/skipped status
+                if train_result.get('status') in ['blocked', 'skipped']:
+                    results['skipped'] += 1
+                    continue
+                
+                if train_result.get('status') == 'success' or 'error' not in train_result:
                     results['retrained'] += 1
                     results['details'].append({
                         'pair': pair,

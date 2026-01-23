@@ -547,17 +547,25 @@ class MarketMonitor:
         
         if outdated and block_signals:
             outdated_count = len(outdated)
-            logger.warning(f"🚫 {outdated_count} models outdated - BLOCKING signals until retrained")
-            logger.info(f"🔄 Starting model retraining before signal generation...")
+            logger.warning(f"🚫 {outdated_count} models outdated - retraining before generating signals")
+            logger.info("ℹ️ Position monitoring (trailing stop, TP, breakeven) tetap berjalan selama training")
             
-            # Retrain outdated models synchronously before generating signals
+            # Check if retrain is already in progress
+            if hasattr(self, '_retrain_in_progress') and self._retrain_in_progress:
+                logger.info("⏳ Retrain already in progress - skipping this signal cycle")
+                return  # Skip signal generation, let position monitoring continue
+            
+            # Retrain in executor (non-blocking for other async tasks)
+            # Position monitoring runs on SEPARATE scheduler job, so it will continue
             try:
                 import time
                 start_time = time.time()
+                self._retrain_in_progress = True
                 
-                # Run retrain in executor to not block event loop
+                # Run retrain in executor - this doesn't block position monitoring
+                # because position monitoring is a SEPARATE scheduled job
                 loop = asyncio.get_event_loop()
-                await loop.run_in_executor(None, retrain_all_models, False)  # only retrain outdated
+                await loop.run_in_executor(None, retrain_all_models, False)
                 
                 elapsed = time.time() - start_time
                 logger.success(f"✅ All models retrained in {elapsed:.1f}s - now generating signals")
@@ -565,6 +573,8 @@ class MarketMonitor:
             except Exception as e:
                 logger.error(f"❌ Retrain failed: {e} - skipping signal generation this cycle")
                 return
+            finally:
+                self._retrain_in_progress = False
         elif outdated:
             outdated_count = len(outdated)
             logger.warning(f"⚠️ {outdated_count} outdated models (BLOCK_SIGNALS_IF_OUTDATED=false)")
@@ -591,8 +601,32 @@ class MarketMonitor:
         ]
         actionable_signals.sort(key=lambda x: x.confidence, reverse=True)
         
+        # ==================== PREVENT CONFLICTING SIGNALS ====================
+        # Take only the HIGHEST confidence signal per PAIR to avoid hedging
+        # If H1 says BUY and H4 says SELL, only take the one with higher confidence
+        best_per_pair = {}
+        for s in actionable_signals:
+            # Normalize pair name (remove suffix)
+            pair_base = s.pair.replace('m', '').replace('M', '').upper()
+            
+            if pair_base not in best_per_pair:
+                best_per_pair[pair_base] = s
+                logger.debug(f"📊 Best signal for {pair_base}: {s.timeframe} {s.side.value} ({s.confidence:.2%})")
+            else:
+                existing = best_per_pair[pair_base]
+                # Log skipped conflicting signal
+                if existing.side != s.side:
+                    logger.warning(f"⚠️ Conflicting signal skipped: {s.pair} {s.timeframe} {s.side.value} ({s.confidence:.2%}) "
+                                  f"- keeping {existing.timeframe} {existing.side.value} ({existing.confidence:.2%})")
+                else:
+                    logger.debug(f"⏭️ Lower confidence signal skipped: {s.pair} {s.timeframe} ({s.confidence:.2%})")
+        
+        # Replace actionable_signals with best per pair only
+        actionable_signals = list(best_per_pair.values())
+        # ======================================================================
+        
         if actionable_signals:
-            logger.info(f"📊 Found {len(actionable_signals)} actionable signals, processing by confidence...")
+            logger.info(f"📊 Found {len(actionable_signals)} actionable signals (best per pair), processing...")
             for s in actionable_signals:
                 logger.info(f"   {s.pair} {s.timeframe} {s.side.value}: {s.confidence:.2%}")
         
@@ -706,7 +740,12 @@ class MarketMonitor:
     
     async def _check_and_retrain_outdated_models(self):
         """Check for outdated models and retrain them - runs periodically"""
-        from ..ml.trainer import get_outdated_models, train_model
+        from ..ml.trainer import get_outdated_models, train_model, is_training_allowed
+        
+        # Check if shutdown is in progress
+        if not is_training_allowed():
+            logger.warning("🛑 Skipping retrain check - shutdown in progress")
+            return
         
         logger.info(f"🔍 Checking for outdated models (max age: {self.settings.RETRAIN_INTERVAL_HOURS}h)...")
         outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
@@ -719,8 +758,14 @@ class MarketMonitor:
         
         success_count = 0
         fail_count = 0
+        skip_count = 0
         
         for model_info in outdated:
+            # Check shutdown on each iteration
+            if not is_training_allowed():
+                logger.warning("🛑 Stopping retrain - shutdown in progress")
+                break
+                
             pair = model_info['pair']
             timeframe = model_info['timeframe']
             age = model_info['age_hours']
@@ -739,6 +784,12 @@ class MarketMonitor:
                 
                 # Train with auto-backtest
                 result = train_model(df, pair, timeframe)
+                
+                # Handle blocked/skipped status (concurrent training or shutdown)
+                if result.get('status') in ['blocked', 'skipped']:
+                    logger.info(f"⏳ {pair} {timeframe}: {result.get('error', 'Skipped')}")
+                    skip_count += 1
+                    continue
                 
                 if 'error' in result:
                     logger.error(f"❌ Training failed for {pair} {timeframe}: {result['error']}")
@@ -759,7 +810,7 @@ class MarketMonitor:
                 logger.error(f"Traceback: {traceback.format_exc()}")
                 fail_count += 1
         
-        logger.info(f"📊 Retrain complete: ✅ {success_count} success, ❌ {fail_count} failed")
+        logger.info(f"📊 Retrain complete: ✅ {success_count} success, ❌ {fail_count} failed, ⏳ {skip_count} skipped")
         
         # Send notification if there were failures
         if fail_count > 0 and telegram_notifier._connected:

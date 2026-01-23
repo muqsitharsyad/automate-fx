@@ -26,13 +26,35 @@ from .notifications.telegram import telegram_notifier
 from .data.fetcher import data_fetcher
 from .ml.trainer import train_model, get_trainer, get_all_models_info
 
+# Get settings for log level
+_settings = get_settings()
 
-# Configure logging
+# Configure logging - use LOG_LEVEL from .env
+import sys
+logger.remove()  # Remove default handler
+
+# Terminal output
+logger.add(
+    sys.stderr,
+    level=_settings.LOG_LEVEL,
+    format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
+)
+
+# Main log file (all levels based on LOG_LEVEL)
 logger.add(
     LOGS_DIR / "app_{time}.log",
     rotation="1 day",
-    retention="3 days",  # Loguru auto-cleanup after 3 days
-    level="INFO"
+    retention="3 days",
+    level=_settings.LOG_LEVEL
+)
+
+# Separate ERROR/WARNING log file for easy troubleshooting
+logger.add(
+    LOGS_DIR / "errors_{time}.log",
+    rotation="1 day",
+    retention="7 days",  # Keep error logs longer
+    level="WARNING",  # WARNING and ERROR only
+    format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {name}:{function}:{line} - {message}"
 )
 
 # Track startup time

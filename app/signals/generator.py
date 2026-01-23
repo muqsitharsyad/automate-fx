@@ -566,9 +566,10 @@ class SignalGenerator:
         realistic_wr = model_reliability.get('realistic_win_rate') or 0
         min_wr = tf_params['min_realistic_wr']
         
-        # Warn if model has low realistic win rate
+        # BLOCK model with low realistic win rate (< min_wr threshold)
         if realistic_wr > 0 and realistic_wr < min_wr:
-            logger.warning(f"⚠️ {pair} {timeframe} model has low realistic WR: {realistic_wr:.1f}% < {min_wr}%")
+            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - Low realistic WR: {realistic_wr:.1f}% < {min_wr}%")
+            return None  # Block signal generation for unreliable models
         
         try:
             prediction, confidence, probabilities = trainer.predict(df)
@@ -605,9 +606,6 @@ class SignalGenerator:
                 else:
                     signal_reason = f"Market health low ({market_health.score} < {min_market_health})"
                     side = SignalSide.WAIT
-            elif realistic_wr > 0 and realistic_wr < tf_params['min_realistic_wr']:
-                signal_reason = f"Model unreliable (WR {realistic_wr:.1f}%)"
-                side = SignalSide.WAIT
             else:
                 side = SignalSide.LONG
                 signal_reason = f"ML LONG conf={confidence:.1%}, ADX={adx:.1f}"
@@ -628,9 +626,7 @@ class SignalGenerator:
                 else:
                     signal_reason = f"Market health low ({market_health.score} < {min_market_health})"
                     side = SignalSide.WAIT
-            elif realistic_wr > 0 and realistic_wr < tf_params['min_realistic_wr']:
-                signal_reason = f"Model unreliable (WR {realistic_wr:.1f}%)"
-                side = SignalSide.WAIT
+
             else:
                 side = SignalSide.SHORT
                 signal_reason = f"ML SHORT conf={confidence:.1%}, ADX={adx:.1f}"
