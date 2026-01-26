@@ -178,10 +178,23 @@ class MT5Trader:
         if symbol_info is None:
             return sl, tp, False
         
+        # Validate price is valid
+        if price is None or price <= 0:
+            logger.error(f"Invalid price {price} for {symbol} - skipping stop validation")
+            return sl, tp, False
+        
+        # Skip validation if SL/TP are None
+        if sl is None or tp is None:
+            logger.warning(f"SL or TP is None for {symbol} - skipping validation")
+            return sl, tp, False
+        
         # Get minimum stop level (in points)
         # stops_level is minimum distance in points from current price
         min_stop_level = symbol_info.trade_stops_level
         point = symbol_info.point
+        
+        # Log broker parameters for debugging
+        logger.debug(f"[{symbol}] Broker params: min_stop_level={min_stop_level}, point={point}, price={price}")
         
         # Some brokers return 0, use a safe default (10 points)
         if min_stop_level == 0:
@@ -190,42 +203,69 @@ class MT5Trader:
         # Add buffer for spread and slippage (double the minimum)
         min_distance = min_stop_level * point * 2
         
+        # SANITY CHECK: min_distance should never be more than 5% of price
+        # This prevents absurd adjustments from bad broker data
+        max_reasonable_distance = price * 0.05
+        if min_distance > max_reasonable_distance:
+            logger.warning(f"[{symbol}] min_distance ({min_distance:.5f}) > 5% of price, capping to {max_reasonable_distance:.5f}")
+            min_distance = max_reasonable_distance
+        
+        logger.debug(f"[{symbol}] min_distance={min_distance:.5f}")
+        
         adjusted = False
         valid_sl = sl
         valid_tp = tp
         
         if is_buy:
             # For BUY: SL must be below price, TP must be above price
-            max_sl = price - min_distance  # SL cannot be closer than this
-            min_tp = price + min_distance  # TP cannot be closer than this
-            
-            # Check if SL is too close or above entry (invalid)
-            if sl is None or sl > max_sl:
-                valid_sl = max_sl
+            # Check if SL is too close to current price
+            if price - sl < min_distance:
+                valid_sl = price - min_distance
                 adjusted = True
-                logger.warning(f"BUY SL adjusted from {sl} to {valid_sl:.5f} (min distance: {min_distance:.5f})")
+                logger.warning(f"BUY SL too close: {sl:.5f} -> {valid_sl:.5f} (min gap: {min_distance:.5f})")
             
-            # Check if TP is too close or below entry (invalid)
-            if tp is None or tp < min_tp:
-                valid_tp = min_tp
+            # Check if TP is too close to current price  
+            if tp - price < min_distance:
+                valid_tp = price + min_distance
                 adjusted = True
-                logger.warning(f"BUY TP adjusted from {tp} to {valid_tp:.5f} (min distance: {min_distance:.5f})")
+                logger.warning(f"BUY TP too close: {tp:.5f} -> {valid_tp:.5f} (min gap: {min_distance:.5f})")
         else:
             # For SELL: SL must be above price, TP must be below price
-            min_sl = price + min_distance  # SL cannot be closer than this
-            max_tp = price - min_distance  # TP cannot be closer than this
+            # Pre-check: ensure SL and TP are on correct sides
+            if sl <= price:
+                logger.warning(f"[{symbol}] SELL SL ({sl:.5f}) is below price ({price:.5f}), this is invalid")
+            if tp >= price:
+                logger.warning(f"[{symbol}] SELL TP ({tp:.5f}) is above price ({price:.5f}), this is invalid")
             
-            # Check if SL is too close or below entry (invalid)
-            if sl is None or sl < min_sl:
-                valid_sl = min_sl
+            # Check if SL is too close to current price
+            if sl - price < min_distance:
+                valid_sl = price + min_distance
                 adjusted = True
-                logger.warning(f"SELL SL adjusted from {sl} to {valid_sl:.5f} (min distance: {min_distance:.5f})")
+                logger.warning(f"SELL SL too close: {sl:.5f} -> {valid_sl:.5f} (min gap: {min_distance:.5f})")
             
-            # Check if TP is too close or above entry (invalid)
-            if tp is None or tp > max_tp:
-                valid_tp = max_tp
+            # Check if TP is too close to current price
+            if price - tp < min_distance:
+                valid_tp = price - min_distance
                 adjusted = True
-                logger.warning(f"SELL TP adjusted from {tp} to {valid_tp:.5f} (min distance: {min_distance:.5f})")
+                logger.warning(f"SELL TP too close: {tp:.5f} -> {valid_tp:.5f} (min gap: {min_distance:.5f})")
+        
+        # CRITICAL: SL and TP must never be negative or zero
+        if valid_sl <= 0:
+            logger.error(f"[{symbol}] Adjusted SL is invalid ({valid_sl:.5f}), using original ({sl:.5f})")
+            valid_sl = sl
+        if valid_tp <= 0:
+            logger.error(f"[{symbol}] Adjusted TP is invalid ({valid_tp:.5f}), using original ({tp:.5f})")
+            valid_tp = tp
+        
+        # Final sanity check - SL/TP must make sense
+        if is_buy:
+            if valid_sl >= price or valid_tp <= price:
+                logger.error(f"Invalid stops for BUY: SL={valid_sl}, TP={valid_tp}, Price={price}")
+                return sl, tp, False  # Return original, don't use invalid adjusted values
+        else:
+            if valid_sl <= price or valid_tp >= price:
+                logger.error(f"Invalid stops for SELL: SL={valid_sl}, TP={valid_tp}, Price={price}")
+                return sl, tp, False  # Return original, don't use invalid adjusted values
         
         return valid_sl, valid_tp, adjusted
     
@@ -274,15 +314,25 @@ class MT5Trader:
             logger.error(f"Failed to select symbol {symbol}")
             return {"success": False, "error": f"Failed to select symbol {symbol}"}
         
-        # Determine order type
+        # Determine order type and get current price
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            logger.error(f"Failed to get tick data for {symbol}")
+            return {"success": False, "error": f"No tick data for {symbol}"}
+        
         if signal.side == SignalSide.LONG:
             order_type = mt5.ORDER_TYPE_BUY
-            price = mt5.symbol_info_tick(symbol).ask
+            price = tick.ask
             is_buy = True
         else:
             order_type = mt5.ORDER_TYPE_SELL
-            price = mt5.symbol_info_tick(symbol).bid
+            price = tick.bid
             is_buy = False
+        
+        # Validate price
+        if price is None or price <= 0:
+            logger.error(f"Invalid price {price} for {symbol}")
+            return {"success": False, "error": f"Invalid price for {symbol}"}
         
         # Validate and adjust stops to meet broker's minimum distance
         valid_sl, valid_tp, stops_adjusted = self._validate_stops(
@@ -323,12 +373,41 @@ class MT5Trader:
             logger.error(f"Order failed: {result.retcode} - {result.comment}")
             return {"success": False, "error": result.comment, "retcode": result.retcode}
         
-        logger.info(f"✅ Trade executed: {signal.pair} {signal.side.value} {volume} lots @ {result.price}")
-        logger.info(f"   SL: {signal.stop_loss}, TP1: {signal.take_profit_1}")
+        actual_entry = result.price
+        logger.info(f"✅ Trade executed: {signal.pair} {signal.side.value} {volume} lots @ {actual_entry}")
+        
+        # Recalculate TP levels based on actual entry price to maintain proper RR
+        recalculated_tps = self._recalculate_tp_levels(
+            actual_entry=actual_entry,
+            stop_loss=signal.stop_loss,
+            is_buy=is_buy,
+            original_tp1=signal.take_profit_1,
+            original_tp2=signal.take_profit_2,
+            original_tp3=signal.take_profit_3
+        )
+        
+        tp1_actual = recalculated_tps['tp1']
+        tp2_actual = recalculated_tps['tp2']
+        tp3_actual = recalculated_tps['tp3']
+        
+        logger.info(f"   SL: {signal.stop_loss:.5f}")
+        logger.info(f"   TP1: {tp1_actual:.5f} (1.0R), TP2: {tp2_actual:.5f} (2.0R), TP3: {tp3_actual:.5f} (3.0R)")
         logger.info(f"   Ticket: {result.order}")
         
-        # Store trade info for management
-        await self._store_trade_info(result.order, signal)
+        # Update MT5 position with recalculated TP1 (initial TP)
+        if abs(tp1_actual - valid_tp) > symbol_info.point * 5:
+            # TP changed significantly, update the position
+            await self._modify_position_sl_tp(result.order, signal.stop_loss, tp1_actual)
+        
+        # Store trade info with recalculated TPs for management
+        await self._store_trade_info_with_actual_tps(
+            ticket=result.order,
+            signal=signal,
+            actual_entry=actual_entry,
+            tp1=tp1_actual,
+            tp2=tp2_actual,
+            tp3=tp3_actual
+        )
         
         return {
             "success": True,
@@ -336,9 +415,12 @@ class MT5Trader:
             "symbol": symbol,
             "side": signal.side.value,
             "volume": volume,
-            "price": result.price,
+            "price": actual_entry,
             "sl": signal.stop_loss,
-            "tp": signal.take_profit_1
+            "tp": tp1_actual,
+            "tp1": tp1_actual,
+            "tp2": tp2_actual,
+            "tp3": tp3_actual
         }
     
     def _save_trades(self):
@@ -390,6 +472,129 @@ class MT5Trader:
         # Persist to file
         self._save_trades()
     
+    def _recalculate_tp_levels(self, actual_entry: float, stop_loss: float, is_buy: bool,
+                                original_tp1: float, original_tp2: float, original_tp3: float) -> dict:
+        """Recalculate TP levels based on actual entry price to maintain consistent RR ratios
+        
+        This ensures:
+        - TP1 = 1.0R from actual entry (not signal entry)
+        - TP2 = 2.0R from actual entry
+        - TP3 = 3.0R from actual entry
+        
+        Args:
+            actual_entry: The actual execution price
+            stop_loss: The stop loss level (unchanged)
+            is_buy: True for BUY, False for SELL
+            original_tp1/2/3: Original TP levels from signal (for fallback)
+            
+        Returns:
+            dict with recalculated tp1, tp2, tp3
+        """
+        # Calculate actual risk distance
+        actual_risk = abs(actual_entry - stop_loss)
+        
+        if actual_risk <= 0:
+            # Fallback to original if something is wrong
+            logger.warning(f"Cannot calculate risk (entry={actual_entry}, sl={stop_loss}), using original TPs")
+            return {
+                'tp1': original_tp1,
+                'tp2': original_tp2,
+                'tp3': original_tp3
+            }
+        
+        # Calculate TP levels based on RR ratios
+        if is_buy:
+            # BUY: TP is above entry
+            tp1 = actual_entry + (actual_risk * 1.0)
+            tp2 = actual_entry + (actual_risk * 2.0)
+            tp3 = actual_entry + (actual_risk * 3.0)
+        else:
+            # SELL: TP is below entry
+            tp1 = actual_entry - (actual_risk * 1.0)
+            tp2 = actual_entry - (actual_risk * 2.0)
+            tp3 = actual_entry - (actual_risk * 3.0)
+        
+        # Log the recalculation
+        logger.debug(f"TP recalculated: risk={actual_risk:.5f}")
+        logger.debug(f"  Original: TP1={original_tp1}, TP2={original_tp2}, TP3={original_tp3}")
+        logger.debug(f"  Actual: TP1={tp1:.5f}, TP2={tp2:.5f}, TP3={tp3:.5f}")
+        
+        return {
+            'tp1': round(tp1, 5),
+            'tp2': round(tp2, 5),
+            'tp3': round(tp3, 5)
+        }
+    
+    async def _modify_position_sl_tp(self, ticket: int, sl: float, tp: float) -> bool:
+        """Modify an existing position's SL and TP
+        
+        Args:
+            ticket: Position ticket number
+            sl: New stop loss level
+            tp: New take profit level
+            
+        Returns:
+            True if modification succeeded
+        """
+        if not self.connected:
+            return False
+        
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP,
+            "position": ticket,
+            "sl": sl,
+            "tp": tp,
+        }
+        
+        result = mt5.order_send(request)
+        
+        if result is None:
+            logger.error(f"Failed to modify position {ticket}: {mt5.last_error()}")
+            return False
+        
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            logger.warning(f"Position {ticket} modification failed: {result.retcode} - {result.comment}")
+            return False
+        
+        logger.debug(f"Position {ticket} modified: SL={sl:.5f}, TP={tp:.5f}")
+        return True
+    
+    async def _store_trade_info_with_actual_tps(self, ticket: int, signal: Signal, 
+                                                  actual_entry: float, tp1: float, tp2: float, tp3: float):
+        """Store trade info with recalculated TP levels based on actual entry
+        
+        This overwrites the signal's original TPs with ones calculated from actual execution price.
+        """
+        if not hasattr(self, '_trades'):
+            self._trades = {}
+        
+        self._trades[ticket] = {
+            "signal_id": signal.id,
+            "pair": signal.pair,
+            "timeframe": signal.timeframe,
+            "side": signal.side.value,
+            "entry_price": actual_entry,  # Use actual entry, not signal entry
+            "signal_entry": signal.entry_price,  # Keep original for reference
+            "stop_loss": signal.stop_loss,
+            "tp1": tp1,  # Recalculated TP1 (1.0R)
+            "tp2": tp2,  # Recalculated TP2 (2.0R)
+            "tp3": tp3,  # Recalculated TP3 (3.0R)
+            "original_tp1": signal.take_profit_1,  # Original for reference
+            "original_tp2": signal.take_profit_2,
+            "original_tp3": signal.take_profit_3,
+            "tp1_hit": False,
+            "tp2_hit": False,
+            "tp3_hit": False,
+            "breakeven_set": False,
+            "opened_at": datetime.now().isoformat()
+        }
+        
+        # Persist to file
+        self._save_trades()
+        
+        logger.info(f"📊 Trade {ticket} stored with actual entry={actual_entry:.5f}")
+        logger.info(f"   Recalculated TPs: TP1={tp1:.5f}, TP2={tp2:.5f}, TP3={tp3:.5f}")
+
     def get_open_positions(self) -> List[Dict]:
         """Get all open positions for our magic number"""
         if not self.connected:

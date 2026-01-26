@@ -31,6 +31,9 @@ except ImportError:
     HAS_CATBOOST = False
     logger.warning("CatBoost not available")
 
+# Import settings for adaptive strategy
+from app.config import get_settings
+
 from .features import create_features, create_labels, prepare_training_data
 from ..config import MODELS_DIR
 
@@ -608,16 +611,40 @@ class EnsembleTrainer:
             'D1': 5,     # 5 days
         }.get(timeframe, 10)
         
-        # ATR multiplier for SL/TP calculation (matching generator.py)
-        atr_mult = {
-            'M15': 1.2,
-            'M30': 1.5,
-            'H1': 1.8,
-            'H4': 2.2,
-            'D1': 3.0
-        }.get(timeframe, 1.5)
+        # Get strategy-aware ATR and RR settings (matching generator.py)
+        settings = get_settings()
+        tp_strategy = getattr(settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
+        account_size = settings.ACCOUNT_SIZE
         
-        rr_ratio = 2.0  # Risk:Reward ratio
+        # Determine strategy mode
+        if tp_strategy == 'AUTO':
+            aggressive_threshold = getattr(settings, 'AGGRESSIVE_THRESHOLD', 500)
+            pro_trader_threshold = getattr(settings, 'PRO_TRADER_THRESHOLD', 1000)
+            if account_size < aggressive_threshold:
+                strategy_mode = 'AGGRESSIVE'
+            elif account_size >= pro_trader_threshold:
+                strategy_mode = 'PRO_TRADER'
+            else:
+                strategy_mode = 'HYBRID'
+        elif tp_strategy == 'AGGRESSIVE':
+            strategy_mode = 'AGGRESSIVE'
+        elif tp_strategy == 'HYBRID':
+            strategy_mode = 'HYBRID'
+        else:
+            strategy_mode = 'PRO_TRADER'
+        
+        # ATR multiplier per strategy mode and timeframe (matching generator.py)
+        if strategy_mode == 'AGGRESSIVE':
+            atr_mult = {'M15': 1.0, 'M30': 1.2, 'H1': 1.4, 'H4': 1.8, 'D1': 2.2}.get(timeframe, 1.4)
+            rr_ratio = {'M15': 1.2, 'M30': 1.3, 'H1': 1.5, 'H4': 1.5, 'D1': 1.8}.get(timeframe, 1.5)
+        elif strategy_mode == 'HYBRID':
+            atr_mult = {'M15': 1.1, 'M30': 1.3, 'H1': 1.6, 'H4': 2.0, 'D1': 2.6}.get(timeframe, 1.6)
+            rr_ratio = {'M15': 1.5, 'M30': 1.6, 'H1': 1.8, 'H4': 1.8, 'D1': 2.0}.get(timeframe, 1.8)
+        else:  # PRO_TRADER
+            atr_mult = {'M15': 1.2, 'M30': 1.5, 'H1': 1.8, 'H4': 2.2, 'D1': 3.0}.get(timeframe, 1.5)
+            rr_ratio = {'M15': 1.8, 'M30': 1.8, 'H1': 2.0, 'H4': 2.5, 'D1': 3.0}.get(timeframe, 2.0)
+        
+        logger.info(f"Backtest using {strategy_mode} mode: ATR mult={atr_mult}, RR={rr_ratio}")
         
         realistic_wins = 0
         realistic_losses = 0

@@ -161,8 +161,8 @@ class SignalGenerator:
             recommendation=recommendation
         )
     
-    def _calculate_sl_tp(self, df: pd.DataFrame, side: SignalSide, timeframe: str) -> Dict[str, Any]:
-        """Calculate stop loss and take profit levels"""
+    def _calculate_sl_tp(self, df: pd.DataFrame, side: SignalSide, timeframe: str, pair: str = None) -> Dict[str, Any]:
+        """Calculate stop loss and take profit levels based on TP_STRATEGY setting"""
         if side == SignalSide.NONE or side == SignalSide.WAIT:
             return {'stop_loss': None, 'take_profit': None, 'tp_levels': []}
         
@@ -170,29 +170,143 @@ class SignalGenerator:
         indicators = compute_all_indicators(df)
         atr = float(indicators['atr14'].iloc[-1]) if 'atr14' in indicators else close * 0.001
         
-        # ATR multiplier based on timeframe (Pro Trader Style)
-        # Higher timeframe = wider SL to account for larger price swings
-        atr_mult = {
-            'M15': 1.2,
-            'M30': 1.5,
-            'H1': 1.8,
-            'H4': 2.2,
-            'D1': 3.0   # Increased from 2.5 for D1 - daily candles need more room
-        }.get(timeframe, 1.5)
+        # Get TP strategy - AUTO mode adapts based on balance
+        tp_strategy = getattr(self.settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
         
-        # Support/Resistance levels - look further back for higher timeframes
-        lookback = {
-            'M15': 15,
-            'M30': 15,
-            'H1': 20,
-            'H4': 25,
-            'D1': 30
-        }.get(timeframe, 20)
+        # Determine mode: AGGRESSIVE, HYBRID, or PRO_TRADER
+        strategy_mode = 'PRO_TRADER'  # Default
+        
+        if tp_strategy == 'AUTO':
+            # Auto-adaptive based on account balance
+            account_size = self.settings.ACCOUNT_SIZE
+            aggressive_threshold = getattr(self.settings, 'AGGRESSIVE_THRESHOLD', 500)
+            pro_trader_threshold = getattr(self.settings, 'PRO_TRADER_THRESHOLD', 1000)
+            
+            if account_size < aggressive_threshold:
+                # Small account: AGGRESSIVE mode - grow fast
+                strategy_mode = 'AGGRESSIVE'
+                logger.debug(f"AUTO mode: AGGRESSIVE (balance ${account_size:.0f} < ${aggressive_threshold})")
+            elif account_size >= pro_trader_threshold:
+                # Large account: PRO TRADER mode - protect capital
+                strategy_mode = 'PRO_TRADER'
+                logger.debug(f"AUTO mode: PRO TRADER (balance ${account_size:.0f} >= ${pro_trader_threshold})")
+            else:
+                # Mid-range ($500-$1000): HYBRID mode - balanced approach
+                strategy_mode = 'HYBRID'
+                logger.debug(f"AUTO mode: HYBRID (balance ${account_size:.0f}, between thresholds)")
+        elif tp_strategy == 'AGGRESSIVE':
+            strategy_mode = 'AGGRESSIVE'
+        elif tp_strategy == 'HYBRID':
+            strategy_mode = 'HYBRID'
+        else:
+            strategy_mode = 'PRO_TRADER'
+        
+        # ====== PAIR-SPECIFIC SETTINGS ======
+        # Gold/Silver always use tighter settings due to high ATR
+        if pair == 'XAUUSD':
+            atr_mult = {
+                'M15': 0.8,
+                'M30': 1.0,
+                'H1': 1.2,
+                'H4': 1.5,
+                'D1': 2.0
+            }.get(timeframe, 1.2)
+            rr_ratio = 1.5
+            lookback = {'M15': 10, 'M30': 12, 'H1': 15, 'H4': 20, 'D1': 25}.get(timeframe, 15)
+            
+        elif pair == 'XAGUSD':
+            atr_mult = {'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(timeframe, 1.2)
+            rr_ratio = 1.5
+            lookback = 15
+            
+        elif strategy_mode == 'AGGRESSIVE':
+            # ====== AGGRESSIVE MODE: Tight TP for all pairs ======
+            # Best for: < $500 accounts, quick compound, high win rate
+            atr_mult = {
+                'M15': 1.0,
+                'M30': 1.2,
+                'H1': 1.4,
+                'H4': 1.8,
+                'D1': 2.2
+            }.get(timeframe, 1.4)
+            
+            rr_ratio = {
+                'M15': 1.2,
+                'M30': 1.3,
+                'H1': 1.5,
+                'H4': 1.5,
+                'D1': 1.8
+            }.get(timeframe, 1.5)
+            
+            lookback = {
+                'M15': 10,
+                'M30': 12,
+                'H1': 15,
+                'H4': 20,
+                'D1': 25
+            }.get(timeframe, 15)
+            
+        elif strategy_mode == 'HYBRID':
+            # ====== HYBRID MODE: Balanced approach ======
+            # Best for: $500-$1000, balance between growth and protection
+            # Medium ATR = medium SL distance
+            # Medium RR = decent profit with reasonable win rate
+            atr_mult = {
+                'M15': 1.1,
+                'M30': 1.3,
+                'H1': 1.6,   # Between 1.4 (aggressive) and 1.8 (pro)
+                'H4': 2.0,   # Between 1.8 (aggressive) and 2.2 (pro)
+                'D1': 2.6    # Between 2.2 (aggressive) and 3.0 (pro)
+            }.get(timeframe, 1.6)
+            
+            rr_ratio = {
+                'M15': 1.5,
+                'M30': 1.6,
+                'H1': 1.8,   # Between 1.5 (aggressive) and 2.0 (pro)
+                'H4': 1.8,
+                'D1': 2.0
+            }.get(timeframe, 1.8)
+            
+            lookback = {
+                'M15': 12,
+                'M30': 14,
+                'H1': 18,    # Between 15 (aggressive) and 20 (pro)
+                'H4': 22,
+                'D1': 28
+            }.get(timeframe, 18)
+            
+        else:
+            # ====== PRO TRADER MODE: Wide TP ======
+            # Best for: > $1000 accounts, patient swing trading
+            atr_mult = {
+                'M15': 1.2,
+                'M30': 1.5,
+                'H1': 1.8,
+                'H4': 2.2,
+                'D1': 3.0
+            }.get(timeframe, 1.5)
+            
+            # Wide RR per timeframe - consistent with other modes
+            rr_ratio = {
+                'M15': 1.8,
+                'M30': 1.8,
+                'H1': 2.0,
+                'H4': 2.5,
+                'D1': 3.0
+            }.get(timeframe, 2.0)
+            
+            lookback = {
+                'M15': 15,
+                'M30': 15,
+                'H1': 20,
+                'H4': 25,
+                'D1': 30
+            }.get(timeframe, 20)
         
         recent_low = float(df['low'].iloc[-lookback:].min())
         recent_high = float(df['high'].iloc[-lookback:].max())
         
-        rr_ratio = self.settings.RR_RATIO
+        # rr_ratio already set per-pair above - don't override here
         
         if side == SignalSide.LONG:
             # SL below recent swing low or ATR-based
@@ -230,12 +344,50 @@ class SignalGenerator:
         }
     
     def _calculate_position_size(self, entry: float, stop_loss: float, pair: str) -> float:
-        """Calculate position size based on risk"""
+        """Calculate position size based on risk
+        
+        Risk per trade is adaptive based on strategy mode:
+        - AGGRESSIVE: Higher risk (1.5-2%) for faster compounding
+        - HYBRID: Medium risk (1.2-1.5%) balanced
+        - PRO_TRADER: Lower risk (1%) to protect capital
+        """
         if stop_loss is None:
             return 0.0
         
         account_size = self.settings.ACCOUNT_SIZE
-        risk_per_trade = self.settings.RISK_PER_TRADE
+        base_risk = self.settings.RISK_PER_TRADE
+        
+        # Get strategy mode for adaptive risk
+        tp_strategy = getattr(self.settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
+        
+        if tp_strategy == 'AUTO':
+            aggressive_threshold = getattr(self.settings, 'AGGRESSIVE_THRESHOLD', 500)
+            pro_trader_threshold = getattr(self.settings, 'PRO_TRADER_THRESHOLD', 1000)
+            
+            if account_size < aggressive_threshold:
+                strategy_mode = 'AGGRESSIVE'
+            elif account_size >= pro_trader_threshold:
+                strategy_mode = 'PRO_TRADER'
+            else:
+                strategy_mode = 'HYBRID'
+        elif tp_strategy == 'AGGRESSIVE':
+            strategy_mode = 'AGGRESSIVE'
+        elif tp_strategy == 'HYBRID':
+            strategy_mode = 'HYBRID'
+        else:
+            strategy_mode = 'PRO_TRADER'
+        
+        # Adaptive risk per trade based on strategy mode
+        if strategy_mode == 'AGGRESSIVE':
+            # Higher risk for small accounts to compound faster
+            risk_per_trade = max(base_risk, 0.02)  # At least 2%
+        elif strategy_mode == 'HYBRID':
+            # Medium risk for balanced growth
+            risk_per_trade = max(base_risk, 0.015)  # At least 1.5%
+        else:  # PRO_TRADER
+            # Conservative risk to protect capital
+            risk_per_trade = min(base_risk, 0.01)  # Max 1%
+        
         risk_amount = account_size * risk_per_trade
         
         distance = abs(entry - stop_loss)
@@ -643,8 +795,8 @@ class SignalGenerator:
         if side != SignalSide.NONE and side != SignalSide.WAIT:
             logger.debug(f"Signal decision: {signal_reason}")
         
-        # Calculate SL/TP
-        sl_tp = self._calculate_sl_tp(df, side, timeframe)
+        # Calculate SL/TP (pair-specific settings for XAU/XAG)
+        sl_tp = self._calculate_sl_tp(df, side, timeframe, pair)
         
         entry_price = float(df['close'].iloc[-1])
         

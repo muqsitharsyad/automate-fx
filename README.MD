@@ -123,10 +123,21 @@ TRADING_SESSION_END=20
 
 The system implements comprehensive risk management to protect your trading account:
 
+### 0. Adaptive Strategy Mode (NEW!)
+Automatically adjusts trading parameters based on account balance:
+
+| Mode | Balance | RR Ratio | Risk/Trade | Max Positions | Signals/Day |
+|------|---------|----------|------------|---------------|-------------|
+| 🔥 AGGRESSIVE | < $500 | 1.5 | 2% | 5 | 15 |
+| ⚖️ HYBRID | $500-$1000 | 1.8 | 1.5% | 4 | 12 |
+| 🛡️ PRO_TRADER | > $1000 | 2.0 | 1% | 4 | 10 |
+
+> 💡 Set `TP_STRATEGY=AUTO` to enable automatic switching based on balance.
+
 ### 1. Position Sizing
 - **Automatic calculation** based on account size and risk percentage
-- Each trade risks only **1.5% of account** by default
-- Risk/Reward ratio: **1:2** (TP = 2× SL distance)
+- Risk per trade **adaptive** based on strategy mode (1-2%)
+- Risk/Reward ratio **adaptive** (1.5-2.0 based on mode)
 - Position size adjusted for Stop Loss distance
 - Formula: `position_size = risk_amount / (pips × pip_value_per_lot)`
 
@@ -181,7 +192,20 @@ Trades are auto-closed based on timeframe to prevent holding too long:
   - Won't open EURUSD + GBPUSD together
 - Reduces portfolio risk concentration
 
-### 9. Signal Quality Filters
+### 9. No Pyramiding (NEW!)
+- **Only 1 position per pair** at any time
+- Signal skipped entirely if position already exists
+- No telegram notification sent for duplicate pairs
+- Prevents double exposure and simplifies management
+- Check happens BEFORE telegram → no false notifications
+
+### 10. Trade Retry on Startup (NEW!)
+- Signals with `notified=true` but `traded=false` are retried
+- Handles MT5 connection failures or temporary errors
+- Only retries within signal validity period
+- Logs success/failure of retry attempts
+
+### 11. Signal Quality Filters
 - Minimum confidence: 75%
 - Market health score: > 50
 - Maximum signals per day: 10
@@ -192,15 +216,15 @@ Trades are auto-closed based on timeframe to prevent holding too long:
 
 | Scenario | Action | Reason |
 |----------|--------|--------|
-| 5 open positions, new signal | ✅ Allow | Under max (7) positions |
-| 7 open positions, new signal | ❌ Block | Max positions reached |
-| Daily risk 10%, new $20 trade | ✅ Allow | Under 12% daily limit |
-| Today's loss -2.8%, new signal | ✅ Allow | Under 3% loss limit |
+| Account $250, new signal | 🔥 AGGRESSIVE | Auto-mode: RR 1.5, 2% risk |
+| Account $750, new signal | ⚖️ HYBRID | Auto-mode: RR 1.8, 1.5% risk |
+| Account $1500, new signal | 🛡️ PRO_TRADER | Auto-mode: RR 2.0, 1% risk |
+| 5 open positions, new signal | ✅ Allow | Under max positions |
+| NZDUSD open, NZDUSD signal | ❌ Block | Position already exists (no pyramiding) |
+| Signal sent, MT5 failed | ✅ Retry | Auto-retry on next startup |
+| Entry slipped 5 pips | ✅ Recalculate | TP adjusted to maintain RR |
 | Today's loss -3.2%, new signal | ❌ Block | Daily loss limit reached |
 | Saturday 12:00 UTC, new signal | ❌ Block | Market closed (weekend) |
-| D1 signal at 04:00 UTC | ✅ Allow | Session filter disabled for D1 |
-| H1 signal at 05:00 UTC | ❌ Block | H1 needs session filter (if enabled) |
-| Monday 09:00 UTC, H1 signal | ✅ Allow | Within session (if enabled) |
 | AUDUSD open, NZDUSD signal | ❌ Block | High correlation (0.87) |
 
 ## Realistic Backtesting (NEW!)
@@ -275,9 +299,9 @@ MT5_TRAILING_STOP_PIPS=30
 MT5_LOT_SIZE=0.01
 
 # Max Trade Age (hours)
-MT5_MAX_TRADE_AGE_H1=24
-MT5_MAX_TRADE_AGE_H4=72
-MT5_MAX_TRADE_AGE_D1=120
+MT5_MAX_TRADE_AGE_H1=12
+MT5_MAX_TRADE_AGE_H4=48
+MT5_MAX_TRADE_AGE_D1=96
 
 # Risk Management
 ACCOUNT_SIZE=287
@@ -341,10 +365,13 @@ Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting.
 
 ## Storage
 
-- `data/` - Active signals, MT5 trade data
+- `data/` - Active signals (`active_signals.json`), MT5 trade data (`mt5_trades.json`)
 - `models/` - Trained ML models (\*.joblib)
-- `logs/` - Application logs
-- `history/` - Trade history, partial closes, signal history
+- `logs/` - Application logs (`app_*.log`, `errors_*.log`)
+- `history/` - Trade records:
+  - `trade_history.json` - Fully closed trades (wins/losses)
+  - `partial_closes.json` - TP1/TP2/TP3 partial close history
+  - `signal_history.json` - All generated signals
 - `catboost_info/` - CatBoost training artifacts
 
 ## Dashboard Features
@@ -368,6 +395,19 @@ Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting.
 > 💡 The TA-Lib wheel `ta_lib-0.6.3-cp311-cp311-win_amd64.whl` is included and will be installed automatically by `install_windows.bat`
 
 ## Changelog
+
+### v2.3.0 (January 26, 2026)
+- ✅ **Adaptive TP Strategy** - Auto-switch between AGGRESSIVE/HYBRID/PRO_TRADER based on account balance
+  - AGGRESSIVE (<$500): RR 1.5, 2% risk, max 5 positions, 15 signals/day
+  - HYBRID ($500-$1000): RR 1.8, 1.5% risk, max 4 positions, 12 signals/day  
+  - PRO_TRADER (>$1000): RR 2.0, 1% risk, max 4 positions, 10 signals/day
+- ✅ **Trade Retry on Startup** - Signals with `notified=true` but `traded=false` are retried automatically
+- ✅ **TP Recalculation** - TP levels recalculated based on actual entry price (not signal entry) to maintain proper RR
+- ✅ **Trade History Tracking** - Fully closed trades recorded to `history/trade_history.json` for accurate statistics
+- ✅ **Statistics API Fix** - Fixed 500 error caused by buy/sell vs long/short side normalization
+- ✅ **No Pyramiding** - Signal skipped entirely (no telegram) if position already exists for that pair
+- ✅ **Validate Stops Fix** - Fixed negative TP bug by capping min_distance to 5% of price
+- ✅ **Sync Deals Enhancement** - Auto-detect fully closed trades and move from mt5_trades.json to trade_history.json
 
 ### v2.2.0 (January 23, 2026)
 - ✅ **Anti-Hedging Protection** - Mencegah BUY dan SELL pada pair yang sama secara bersamaan

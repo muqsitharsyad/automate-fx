@@ -335,7 +335,10 @@
       <!-- Risk Management Status -->
       <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-8">
         <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
-          <h2 class="text-lg md:text-xl font-semibold">🛡️ Risk Management</h2>
+          <div class="flex items-center gap-2">
+            <h2 class="text-lg md:text-xl font-semibold">🛡️ Risk Management</h2>
+            <span id="strategy-mode-badge" class="px-2 py-0.5 text-xs font-medium rounded-full bg-blue-100 text-blue-800">AUTO</span>
+          </div>
           <button
             onclick="syncAccountBalance()"
             class="px-2 md:px-3 py-1 bg-blue-500 text-white rounded hover:bg-blue-600 text-xs md:text-sm"
@@ -531,15 +534,7 @@
         <div class="mt-4 pt-4 border-t flex items-center space-x-4">
           <select id="train-pair" class="px-4 py-2 border rounded">
             <option value="">All Pairs</option>
-            <option value="EURUSD">EUR/USD</option>
-            <option value="GBPUSD">GBP/USD</option>
-            <option value="USDJPY">USD/JPY</option>
-            <option value="AUDUSD">AUD/USD</option>
-            <option value="USDCAD">USD/CAD</option>
-            <option value="USDCHF">USD/CHF</option>
-            <option value="EURJPY">EUR/JPY</option>
-            <option value="GBPJPY">GBP/JPY</option>
-            <option value="XAUUSD">XAU/USD</option>
+            <!-- Options loaded dynamically from API -->
           </select>
           <button
             onclick="trainModels()"
@@ -682,36 +677,53 @@
 
     <script>
       const API_BASE = "";
-      const PAIRS = [
-        "EURUSD",
-        "GBPUSD",
-        "USDJPY",
-        "AUDUSD",
-        "USDCAD",
-        "USDCHF",
-        "NZDUSD",
-        "EURGBP",
-        "AUDNZD",
-        "EURAUD",
-        "EURJPY",
-        "GBPJPY",
-        "XAUUSD",
-      ];
-      const PAIR_NAMES = {
-        EURUSD: "EUR/USD",
-        GBPUSD: "GBP/USD",
-        USDJPY: "USD/JPY",
-        AUDUSD: "AUD/USD",
-        USDCAD: "USD/CAD",
-        USDCHF: "USD/CHF",
-        NZDUSD: "NZD/USD",
-        EURGBP: "EUR/GBP",
-        AUDNZD: "AUD/NZD",
-        EURAUD: "EUR/AUD",
-        EURJPY: "EUR/JPY",
-        GBPJPY: "GBP/JPY",
-        XAUUSD: "XAU/USD",
-      };
+      
+      // Dynamic pairs - loaded from API
+      let PAIRS = [];
+      let PAIR_NAMES = {};
+      let TIMEFRAMES = ["H1", "H4", "D1"];
+      let TRAINED_PAIRS = [];
+
+      // Load pairs configuration from API
+      async function loadPairsConfig() {
+        try {
+          const res = await fetch(`${API_BASE}/api/config/pairs`);
+          const data = await res.json();
+          PAIRS = data.pairs || [];
+          PAIR_NAMES = data.pair_names || {};
+          TIMEFRAMES = data.timeframes || ["H1", "H4", "D1"];
+          TRAINED_PAIRS = data.trained_pairs || [];
+          
+          // Update train-pair dropdown
+          updateTrainPairDropdown();
+          
+          console.log(`Loaded ${PAIRS.length} pairs, ${TRAINED_PAIRS.length} trained`);
+        } catch (e) {
+          console.error("Error loading pairs config:", e);
+          // Fallback to empty - will show nothing until config loads
+        }
+      }
+      
+      // Update train-pair dropdown with configured pairs
+      function updateTrainPairDropdown() {
+        const select = document.getElementById("train-pair");
+        if (!select) return;
+        
+        // Clear existing options except "All Pairs"
+        select.innerHTML = '<option value="">All Pairs</option>';
+        
+        // Add configured pairs
+        for (const pair of PAIRS) {
+          const option = document.createElement("option");
+          option.value = pair;
+          option.textContent = PAIR_NAMES[pair] || pair;
+          // Mark trained pairs
+          if (TRAINED_PAIRS.includes(pair)) {
+            option.textContent += " ✓";
+          }
+          select.appendChild(option);
+        }
+      }
 
       async function fetchStatus() {
         try {
@@ -908,6 +920,27 @@
         } else {
           document.getElementById("risk-correlation-list").textContent = "None";
           document.getElementById("risk-warnings").classList.add("hidden");
+        }
+        
+        // Strategy mode badge
+        const strategyMode = risk.strategy_mode || 'AUTO';
+        const badgeEl = document.getElementById("strategy-mode-badge");
+        if (badgeEl) {
+          badgeEl.textContent = strategyMode;
+          // Color based on mode
+          if (strategyMode === 'AGGRESSIVE') {
+            badgeEl.className = "px-2 py-0.5 text-xs font-medium rounded-full bg-red-100 text-red-800";
+            badgeEl.title = "AGGRESSIVE: Tight TP, quick re-entry, max trades (for < $500)";
+          } else if (strategyMode === 'HYBRID') {
+            badgeEl.className = "px-2 py-0.5 text-xs font-medium rounded-full bg-yellow-100 text-yellow-800";
+            badgeEl.title = "HYBRID: Balanced approach (for $500-$1000)";
+          } else if (strategyMode === 'PRO_TRADER') {
+            badgeEl.className = "px-2 py-0.5 text-xs font-medium rounded-full bg-green-100 text-green-800";
+            badgeEl.title = "PRO TRADER: Wide TP, conservative (for > $1000)";
+          } else {
+            badgeEl.className = "px-2 py-0.5 text-xs font-medium rounded-full bg-blue-100 text-blue-800";
+            badgeEl.title = "AUTO: Adapts based on account balance";
+          }
         }
         
         // Show warning if limits are close or exceeded
@@ -2103,14 +2136,20 @@
         }
       }
 
-      // Initial load
-      fetchStatus();
-      fetchModelsInfo();
-      fetchReliability();
-      fetchPositions();
-      fetchStatistics();
-      fetchSignalHistory();
-      checkSchedulerStatus(); // Check if scheduler is running
+      // Initial load - load pairs config first, then other data
+      async function initializeDashboard() {
+        await loadPairsConfig();  // Load pairs first
+        fetchStatus();
+        fetchModelsInfo();
+        fetchReliability();
+        fetchPositions();
+        fetchStatistics();
+        fetchSignalHistory();
+        checkSchedulerStatus();
+      }
+      
+      // Start initialization
+      initializeDashboard();
 
       // Auto-refresh every 30 seconds
       setInterval(fetchStatus, 30000);

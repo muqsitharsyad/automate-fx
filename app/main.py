@@ -113,6 +113,29 @@ async def root():
     return RedirectResponse(url="/static/index.html")
 
 
+# ============== Config Endpoints ==============
+
+@app.get("/api/config/pairs")
+async def get_configured_pairs():
+    """Get configured trading pairs and trained models"""
+    # Get trained models from disk
+    trained_pairs = set()
+    models_dir = Path("models")
+    if models_dir.exists():
+        for model_file in models_dir.glob("*.joblib"):
+            # Parse pair from filename like EURUSD_H1.joblib
+            parts = model_file.stem.split("_")
+            if len(parts) >= 1:
+                trained_pairs.add(parts[0])
+    
+    return {
+        "pairs": TRADING_PAIRS,
+        "pair_names": PAIR_NAMES,
+        "timeframes": TIMEFRAMES,
+        "trained_pairs": list(trained_pairs)
+    }
+
+
 # ============== Status Endpoints ==============
 
 @app.get("/api/status", response_model=SystemStatus)
@@ -1054,10 +1077,81 @@ async def sync_mt5_deals():
         with open(partial_closes_file, 'w') as f:
             json.dump(existing_closes, f, indent=2)
     
+    # ================== DETECT FULLY CLOSED TRADES ==================
+    # Compare trades in mt5_trades.json with current MT5 positions
+    # If a trade is in our records but NOT in MT5 positions, it's fully closed
+    positions = mt5_trader.get_positions()
+    active_tickets = {str(pos['ticket']) for pos in positions}
+    
+    # Load trade history for recording closed trades
+    history_file = HISTORY_DIR / "trade_history.json"
+    trade_history = []
+    if history_file.exists():
+        try:
+            with open(history_file, 'r') as f:
+                trade_history = json.load(f)
+        except:
+            pass
+    
+    # Get already recorded history tickets
+    history_tickets = {str(h.get('ticket', '')) for h in trade_history}
+    
+    closed_trades = []
+    tickets_to_remove = []
+    
+    for ticket, trade_info in trades_info.items():
+        # Skip if still open in MT5
+        if ticket in active_tickets:
+            continue
+        
+        # Skip if already in trade history
+        if ticket in history_tickets:
+            tickets_to_remove.append(ticket)
+            continue
+        
+        # This trade is fully closed - record it
+        realized = trade_info.get('realized_profit', 0)
+        
+        history_entry = {
+            "ticket": int(ticket),
+            "pair": trade_info.get("pair", "UNKNOWN"),
+            "timeframe": trade_info.get("timeframe", "?"),
+            "side": trade_info.get("side", "unknown"),
+            "entry_price": trade_info.get("entry_price", 0),
+            "stop_loss": trade_info.get("stop_loss"),
+            "profit": realized,
+            "tp1_hit": trade_info.get("tp1_hit", False),
+            "tp2_hit": trade_info.get("tp2_hit", False),
+            "tp3_hit": trade_info.get("tp3_hit", False),
+            "breakeven_set": trade_info.get("breakeven_set", False),
+            "opened_at": trade_info.get("opened_at"),
+            "closed_at": datetime.now().isoformat()
+        }
+        
+        trade_history.append(history_entry)
+        closed_trades.append(ticket)
+        tickets_to_remove.append(ticket)
+        
+        logger.info(f"📊 Trade {ticket} ({trade_info.get('pair')}) fully closed, profit=${realized:.2f}")
+    
+    # Save updated trade history
+    if closed_trades:
+        with open(history_file, 'w') as f:
+            json.dump(trade_history, f, indent=2)
+    
+    # Remove closed trades from mt5_trades.json
+    if tickets_to_remove:
+        for ticket in tickets_to_remove:
+            if ticket in trades_info:
+                del trades_info[ticket]
+        with open(trades_file, 'w') as f:
+            json.dump(trades_info, f, indent=2)
+    
     return {
         "success": True,
         "deals_found": len([d for d in deals if d.magic == mt5_trader.magic_number and d.entry == 1]),
         "new_closes_synced": len(new_partial_closes),
+        "closed_trades_recorded": len(closed_trades),
         "skipped_duplicates": skipped_duplicates,
         "updated_tickets": updated_tickets
     }
@@ -1390,6 +1484,14 @@ async def get_signal_statistics():
         profit = trade.get("profit", 0)
         pair = trade.get("pair", "UNKNOWN")
         side = trade.get("side", "long")
+        
+        # Normalize side to long/short
+        if side in ("buy", "long"):
+            side = "long"
+        elif side in ("sell", "short"):
+            side = "short"
+        else:
+            side = "long"  # Default
         
         stats["closed_trades"] += 1
         

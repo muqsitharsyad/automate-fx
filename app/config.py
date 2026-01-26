@@ -25,8 +25,11 @@ class Settings(BaseSettings):
     RISK_PER_TRADE: float = 0.01
     
     # Signal Settings
-    RR_RATIO: float = 2.0
+    RR_RATIO: float = 2.0  # Legacy - each strategy mode now has own RR values
     MAX_SIGNALS_PER_DAY: int = 10
+    TP_STRATEGY: str = "AUTO"  # AUTO, AGGRESSIVE, HYBRID, or CONSERVATIVE
+    AGGRESSIVE_THRESHOLD: float = 500.0   # AUTO mode: Below this = AGGRESSIVE
+    PRO_TRADER_THRESHOLD: float = 1000.0  # AUTO mode: Above this = PRO_TRADER, between = HYBRID
     
     # Risk Management
     MAX_OPEN_POSITIONS: int = 4  # Max concurrent positions

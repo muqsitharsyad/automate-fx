@@ -120,6 +120,8 @@ class Signal(BaseModel):
     created_at: datetime = Field(default_factory=datetime.now)
     valid_until: Optional[datetime] = None  # Signal expiry time
     notified: bool = False
+    traded: bool = False  # True if trade was actually executed in MT5
+    trade_ticket: Optional[int] = None  # MT5 trade ticket number
 
 
 class MultiTimeframeSignal(BaseModel):
@@ -170,6 +172,7 @@ class RiskManagementStatus(BaseModel):
     positions_available: int = 4
     risk_available_percent: float = 5.0
     correlation_warnings: List[str] = []
+    strategy_mode: str = "AUTO"  # AGGRESSIVE, HYBRID, or PRO_TRADER
 
 
 class SystemStatus(BaseModel):

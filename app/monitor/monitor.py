@@ -84,9 +84,13 @@ class MarketMonitor:
                     signal = Signal(**signal_data)
                     self.last_signals[key] = signal
                     
-                    # Set cooldown for restored signals to prevent re-sending
+                    # Only set cooldown for signals that were actually traded
+                    # Signals that were notified but trade failed should be retried
                     pair, tf = key.split('_', 1)
-                    self._set_signal_cooldown(pair, tf)
+                    if signal.traded:
+                        self._set_signal_cooldown(pair, tf)
+                    else:
+                        logger.info(f"📋 Restored untraded signal: {key} - will retry trade")
                     
                     loaded_count += 1
             
@@ -111,6 +115,69 @@ class MarketMonitor:
                 
         except Exception as e:
             logger.error(f"Error loading active signals: {e}")
+    
+    async def _retry_untraded_signals(self):
+        """Retry trades for signals that were notified but trade failed
+        
+        This handles cases where:
+        - Signal was sent to Telegram
+        - MT5 trade failed (invalid stops, connection issues, etc.)
+        - App was restarted
+        
+        Only retries if:
+        - Signal is still valid (not expired)
+        - Signal was notified but not traded
+        - No existing position for the symbol
+        """
+        if not self.settings.MT5_AUTO_TRADE or not mt5_trader.connected:
+            return
+        
+        now = datetime.now()
+        retry_count = 0
+        success_count = 0
+        
+        for key, signal in self.last_signals.items():
+            # Skip if already traded or not notified
+            if signal.traded or not signal.notified:
+                continue
+            
+            # Skip if expired
+            if signal.valid_until and now >= signal.valid_until:
+                continue
+            
+            # Skip non-actionable signals
+            if signal.side in [SignalSide.NONE, SignalSide.WAIT]:
+                continue
+            
+            # Check if there's already an open position (anti-hedge)
+            existing = mt5_trader.get_existing_position_for_symbol(signal.pair)
+            if existing:
+                logger.info(f"⏭️ Skip retry {key}: position already exists")
+                continue
+            
+            retry_count += 1
+            logger.info(f"🔄 Retrying trade for {key} (notified but not traded)")
+            
+            try:
+                trade_result = await mt5_trader.execute_signal(signal)
+                if trade_result.get('success'):
+                    signal.traded = True
+                    signal.trade_ticket = trade_result.get('ticket')
+                    self.last_signals[key] = signal
+                    self._set_signal_cooldown(signal.pair, signal.timeframe)
+                    success_count += 1
+                    logger.info(f"✅ Retry successful: {key} - Ticket: {trade_result.get('ticket')}")
+                else:
+                    logger.warning(f"❌ Retry failed: {key} - {trade_result.get('error')}")
+            except Exception as e:
+                logger.error(f"Retry error for {key}: {e}")
+        
+        # Save updated signals with traded status
+        if success_count > 0:
+            self._save_active_signals()
+            logger.info(f"📊 Retry complete: {success_count}/{retry_count} trades executed")
+        elif retry_count > 0:
+            logger.warning(f"⚠️ No trades executed from {retry_count} retries")
     
     def _save_active_signals(self):
         """Save active (notified & valid) signals to disk"""
@@ -153,14 +220,88 @@ class MarketMonitor:
             self.signals_sent_today = 0
             self._daily_reset_date = today
     
+    def _get_strategy_mode(self) -> str:
+        """Get current strategy mode based on TP_STRATEGY and account balance
+        
+        Returns: 'AGGRESSIVE', 'HYBRID', or 'PRO_TRADER'
+        """
+        tp_strategy = getattr(self.settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
+        
+        if tp_strategy == 'AUTO':
+            account_size = self.settings.ACCOUNT_SIZE
+            aggressive_threshold = getattr(self.settings, 'AGGRESSIVE_THRESHOLD', 500)
+            pro_trader_threshold = getattr(self.settings, 'PRO_TRADER_THRESHOLD', 1000)
+            
+            if account_size < aggressive_threshold:
+                return 'AGGRESSIVE'
+            elif account_size >= pro_trader_threshold:
+                return 'PRO_TRADER'
+            else:
+                return 'HYBRID'
+        elif tp_strategy == 'HYBRID':
+            return 'HYBRID'
+        elif tp_strategy == 'AGGRESSIVE':
+            return 'AGGRESSIVE'
+        else:
+            return 'PRO_TRADER'
+    
+    def _get_effective_limits(self) -> dict:
+        """Get effective risk limits based on strategy mode
+        
+        AGGRESSIVE mode (< $500): More trades, faster compounding
+        HYBRID mode ($500-$1000): Balanced approach
+        PRO_TRADER mode (> $1000): Conservative, protect capital
+        
+        Returns dict with effective values for:
+        - max_signals_per_day
+        - max_open_positions
+        - max_daily_risk_percent
+        """
+        strategy_mode = self._get_strategy_mode()
+        
+        # Base values from settings
+        base_signals = self.settings.MAX_SIGNALS_PER_DAY
+        base_positions = self.settings.MAX_OPEN_POSITIONS
+        base_risk = self.settings.MAX_DAILY_RISK_PERCENT
+        
+        if strategy_mode == 'AGGRESSIVE':
+            # AGGRESSIVE: More trades to compound faster
+            # Trades close quickly with tight TP, so allow more
+            return {
+                'max_signals_per_day': max(base_signals, 15),      # At least 15 signals
+                'max_open_positions': max(base_positions, 5),       # At least 5 positions
+                'max_daily_risk_percent': max(base_risk, 10.0),     # At least 10% daily risk
+                'strategy_mode': 'AGGRESSIVE'
+            }
+        elif strategy_mode == 'HYBRID':
+            # HYBRID: Balanced limits
+            return {
+                'max_signals_per_day': max(base_signals, 12),       # At least 12 signals
+                'max_open_positions': max(base_positions, 4),        # At least 4 positions
+                'max_daily_risk_percent': max(base_risk, 7.5),      # At least 7.5% daily risk
+                'strategy_mode': 'HYBRID'
+            }
+        else:
+            # PRO_TRADER: Conservative limits (use settings as-is or lower)
+            return {
+                'max_signals_per_day': min(base_signals, 10),       # Max 10 signals
+                'max_open_positions': min(base_positions, 4),        # Max 4 positions
+                'max_daily_risk_percent': min(base_risk, 5.0),      # Max 5% daily risk
+                'strategy_mode': 'PRO_TRADER'
+            }
+
     def _is_signal_cooldown(self, pair: str, timeframe: str, new_side: SignalSide) -> bool:
-        """Check if signal is in cooldown period based on validity time
+        """Check if signal is in cooldown period based on validity time and strategy
+        
+        Cooldown behavior differs by TP_STRATEGY:
+        - AGGRESSIVE: Quick re-entry after trade closes
+        - PRO TRADER: Wait for signal to expire (new setup required)
+        - AUTO: Adapts based on balance
         
         Cooldown applies only if:
         - There's an existing notified signal that's still valid
         - AND the new signal is the SAME direction as the existing one
-        
-        If the signal direction changes (e.g., SHORT -> LONG), no cooldown applies.
+        - AND (for AGGRESSIVE) there's still an OPEN POSITION for this pair
         """
         key = f"{pair}_{timeframe}"
         
@@ -172,6 +313,37 @@ class MarketMonitor:
                 and existing.side not in [SignalSide.NONE, SignalSide.WAIT]
                 and existing.valid_until 
                 and datetime.now() < existing.valid_until):
+                
+                # Use helper method for strategy mode
+                strategy_mode = self._get_strategy_mode()
+                
+                if strategy_mode in ['AGGRESSIVE', 'HYBRID']:
+                    # AGGRESSIVE/HYBRID MODE: Quick re-entry after trade closes
+                    # Check if there's still an open position for this pair
+                    if mt5_trader.connected:
+                        existing_position = mt5_trader.get_existing_position_for_symbol(pair)
+                        if existing_position is None:
+                            # No open position - trade was closed, allow re-entry!
+                            logger.info(f"✅ {strategy_mode}: {pair} trade closed - allowing quick re-entry")
+                            del self.last_signals[key]
+                            self._save_active_signals()
+                            return False
+                else:
+                    # PRO TRADER MODE: Wait for signal to expire (new setup required)
+                    # Even if trade closed, must wait for new signal validity period
+                    # This prevents over-trading and ensures fresh market analysis
+                    logger.debug(f"PRO TRADER: {pair} must wait for signal to expire before re-entry")
+                    
+                    # Only allow re-entry if trade closed AND direction changed
+                    if mt5_trader.connected:
+                        existing_position = mt5_trader.get_existing_position_for_symbol(pair)
+                        if existing_position is None and existing.side != new_side:
+                            # Trade closed + direction changed = new setup
+                            logger.info(f"✅ PRO TRADER: {pair} trade closed + direction changed - new setup allowed")
+                            del self.last_signals[key]
+                            self._save_active_signals()
+                            return False
+                
                 # Only cooldown if SAME direction
                 if existing.side == new_side:
                     return True
@@ -378,7 +550,17 @@ class MarketMonitor:
         """Determine if signal should be sent to Telegram
         
         Note: Cooldown check is handled separately in _process_signal
+        Risk limits are adaptive based on strategy mode (AGGRESSIVE/HYBRID/PRO_TRADER)
         """
+        # Get adaptive limits based on strategy mode
+        limits = self._get_effective_limits()
+        
+        # === CHECK IF POSITION ALREADY EXISTS (skip entirely if yes) ===
+        from ..trading import mt5_trader
+        if mt5_trader.connected and mt5_trader.has_open_position(signal.pair, signal.side.value):
+            logger.debug(f"⏭️ Skipping {signal.pair} - position already exists")
+            return False
+        
         # === MARKET AND SESSION CHECKS (check first to avoid unnecessary processing) ===
         
         # Check if market is open (not weekend)
@@ -396,10 +578,11 @@ class MarketMonitor:
             logger.warning(f"🛑 Daily loss limit reached - no more signals today")
             return False
         
-        # Check daily limit
+        # Check daily limit (adaptive based on strategy mode)
         self._reset_daily_counter()
-        if self.signals_sent_today >= self.settings.MAX_SIGNALS_PER_DAY:
-            logger.debug("Daily signal limit reached")
+        max_signals = limits['max_signals_per_day']
+        if self.signals_sent_today >= max_signals:
+            logger.debug(f"Daily signal limit reached ({self.signals_sent_today}/{max_signals}) [{limits['strategy_mode']}]")
             return False
         
         # Check signal quality
@@ -415,18 +598,20 @@ class MarketMonitor:
             logger.debug(f"Market health score {signal.market_health.score} below 50 for {signal.pair}")
             return False
         
-        # === RISK MANAGEMENT CHECKS ===
+        # === RISK MANAGEMENT CHECKS (adaptive based on strategy mode) ===
         
         # Check max open positions
         open_positions = self._get_open_positions_count()
-        if open_positions >= self.settings.MAX_OPEN_POSITIONS:
-            logger.info(f"🛑 Max open positions reached ({open_positions}/{self.settings.MAX_OPEN_POSITIONS})")
+        max_positions = limits['max_open_positions']
+        if open_positions >= max_positions:
+            logger.info(f"🛑 Max open positions reached ({open_positions}/{max_positions}) [{limits['strategy_mode']}]")
             return False
         
         # Check daily risk limit
         daily_risk = self._get_daily_risk_exposure()
-        if daily_risk >= self.settings.MAX_DAILY_RISK_PERCENT:
-            logger.info(f"🛑 Max daily risk reached ({daily_risk:.2f}%/{self.settings.MAX_DAILY_RISK_PERCENT}%)")
+        max_risk = limits['max_daily_risk_percent']
+        if daily_risk >= max_risk:
+            logger.info(f"🛑 Max daily risk reached ({daily_risk:.2f}%/{max_risk}%) [{limits['strategy_mode']}]")
             return False
         
         # Check correlation conflicts
@@ -498,6 +683,10 @@ class MarketMonitor:
                         try:
                             trade_result = await mt5_trader.execute_signal(signal)
                             if trade_result.get('success'):
+                                signal.traded = True
+                                signal.trade_ticket = trade_result.get('ticket')
+                                self.last_signals[key] = signal  # Update with traded status
+                                self._save_active_signals()  # Persist traded status
                                 logger.info(f"🤖 MT5 Auto trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
                             else:
                                 logger.warning(f"MT5 trade failed: {trade_result.get('error')}")
@@ -844,6 +1033,8 @@ class MarketMonitor:
             mt5_connected = await mt5_trader.connect()
             if mt5_connected:
                 logger.info("🤖 MT5 Auto Trading enabled and connected")
+                # Retry untraded signals from previous session
+                await self._retry_untraded_signals()
             else:
                 logger.warning("⚠️ MT5 Auto Trading enabled but connection failed")
         
@@ -1003,14 +1194,20 @@ class MarketMonitor:
         # Remove duplicates
         warnings = list(set(warnings))
         
+        # Get adaptive limits based on strategy mode
+        limits = self._get_effective_limits()
+        max_positions = limits['max_open_positions']
+        max_risk = limits['max_daily_risk_percent']
+        
         return RiskManagementStatus(
             open_positions=open_positions,
-            max_positions=self.settings.MAX_OPEN_POSITIONS,
+            max_positions=max_positions,
             daily_risk_percent=round(daily_risk, 2),
-            max_daily_risk_percent=self.settings.MAX_DAILY_RISK_PERCENT,
-            positions_available=max(0, self.settings.MAX_OPEN_POSITIONS - open_positions),
-            risk_available_percent=round(max(0, self.settings.MAX_DAILY_RISK_PERCENT - daily_risk), 2),
-            correlation_warnings=warnings
+            max_daily_risk_percent=max_risk,
+            positions_available=max(0, max_positions - open_positions),
+            risk_available_percent=round(max(0, max_risk - daily_risk), 2),
+            correlation_warnings=warnings,
+            strategy_mode=limits['strategy_mode']  # Add strategy mode to response
         )
     
     async def analyze_now(self, pair: str = None) -> Dict[str, Signal]:
