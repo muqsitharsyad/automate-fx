@@ -44,8 +44,15 @@ class Settings(BaseSettings):
     ENABLE_SESSION_FILTER: bool = True  # Enable/disable session filter
     
     # Model Settings
-    RETRAIN_INTERVAL_HOURS: int = 6
-    LOOKBACK_BARS: int = 1000
+    RETRAIN_INTERVAL_HOURS: int = 6  # Retrain if model older than this
+    RETRAIN_CHECK_INTERVAL_HOURS: int = 4  # How often to check for outdated models (default 4h)
+    LOOKBACK_BARS: int = 1000  # Legacy fallback
+    
+    # Per-Timeframe LOOKBACK_BARS (optimal for each timeframe)
+    LOOKBACK_BARS_H1: int = 3000   # H1: ~4 months of data (3000 hours)
+    LOOKBACK_BARS_H4: int = 1500   # H4: ~8 months of data (6000 hours)
+    LOOKBACK_BARS_D1: int = 750    # D1: ~3 years of data (750 days)
+    
     RETRAIN_ON_STARTUP: bool = False  # Retrain outdated models before first signal (delays startup)
     FORCE_RETRAIN_AFTER_HOURS: int = 48  # FORCE retrain if model older than this (no signal until retrained)
     
@@ -123,6 +130,31 @@ def sync_account_size_from_mt5():
         from loguru import logger
         logger.error(f"Error syncing account size from MT5: {e}")
         return False
+
+
+def get_lookback_bars(timeframe: str) -> int:
+    """
+    Get optimal LOOKBACK_BARS for specific timeframe.
+    
+    Args:
+        timeframe: Trading timeframe (H1, H4, D1, etc.)
+    
+    Returns:
+        Number of bars to fetch for training/analysis
+    """
+    settings = get_settings()
+    
+    timeframe_upper = timeframe.upper()
+    
+    if timeframe_upper == "H1":
+        return getattr(settings, 'LOOKBACK_BARS_H1', 3000)
+    elif timeframe_upper == "H4":
+        return getattr(settings, 'LOOKBACK_BARS_H4', 1500)
+    elif timeframe_upper == "D1":
+        return getattr(settings, 'LOOKBACK_BARS_D1', 750)
+    else:
+        # Fallback to legacy LOOKBACK_BARS for other timeframes
+        return getattr(settings, 'LOOKBACK_BARS', 1000)
 
 
 # Directories

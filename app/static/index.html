@@ -461,6 +461,103 @@
         </div>
       </div>
 
+      <!-- Trade History -->
+      <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-6 md:mb-8">
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
+          <h2 class="text-lg md:text-xl font-semibold">📈 Trade History</h2>
+          <button
+            onclick="fetchTradeHistory()"
+            class="px-2 md:px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-xs md:text-sm"
+          >
+            🔄 Refresh
+          </button>
+        </div>
+
+        <!-- Trade Stats Summary -->
+        <div id="trade-stats" class="grid grid-cols-2 sm:grid-cols-4 gap-2 md:gap-4 mb-4">
+          <div class="text-center p-2 md:p-3 bg-blue-50 rounded">
+            <div class="text-base md:text-xl font-bold text-blue-600" id="trade-total">0</div>
+            <div class="text-xs text-gray-600">Total Trades</div>
+          </div>
+          <div class="text-center p-2 md:p-3 bg-green-50 rounded">
+            <div class="text-base md:text-xl font-bold text-green-600" id="trade-wins">0</div>
+            <div class="text-xs text-gray-600">Winning</div>
+          </div>
+          <div class="text-center p-2 md:p-3 bg-red-50 rounded">
+            <div class="text-base md:text-xl font-bold text-red-600" id="trade-losses">0</div>
+            <div class="text-xs text-gray-600">Losing</div>
+          </div>
+          <div class="text-center p-2 md:p-3 bg-purple-50 rounded">
+            <div class="text-base md:text-xl font-bold" id="trade-profit">$0.00</div>
+            <div class="text-xs text-gray-600">Total Profit</div>
+          </div>
+        </div>
+
+        <!-- TP/SL Stats -->
+        <div class="grid grid-cols-4 gap-2 md:gap-4 mb-4">
+          <div class="text-center p-2 bg-green-100 rounded">
+            <div class="font-bold text-green-700" id="tp1-hits">0</div>
+            <div class="text-xs text-gray-600">TP1 Hits</div>
+          </div>
+          <div class="text-center p-2 bg-green-200 rounded">
+            <div class="font-bold text-green-700" id="tp2-hits">0</div>
+            <div class="text-xs text-gray-600">TP2 Hits</div>
+          </div>
+          <div class="text-center p-2 bg-green-300 rounded">
+            <div class="font-bold text-green-800" id="tp3-hits">0</div>
+            <div class="text-xs text-gray-600">TP3 Hits</div>
+          </div>
+          <div class="text-center p-2 bg-red-100 rounded">
+            <div class="font-bold text-red-700" id="sl-hits">0</div>
+            <div class="text-xs text-gray-600">SL Hits</div>
+          </div>
+        </div>
+
+        <div class="overflow-x-auto -mx-4 md:mx-0">
+          <table class="w-full text-xs md:text-sm min-w-full">
+            <thead class="bg-gray-100">
+              <tr>
+                <th class="px-2 md:px-3 py-2 text-left sticky left-0 bg-gray-100">Closed</th>
+                <th class="px-2 md:px-3 py-2 text-left">Pair</th>
+                <th class="px-2 md:px-3 py-2 text-center">Side</th>
+                <th class="px-2 md:px-3 py-2 text-right">Entry</th>
+                <th class="px-2 md:px-3 py-2 text-center">TP1</th>
+                <th class="px-2 md:px-3 py-2 text-center">TP2</th>
+                <th class="px-2 md:px-3 py-2 text-center">TP3</th>
+                <th class="px-2 md:px-3 py-2 text-center">SL</th>
+                <th class="px-2 md:px-3 py-2 text-right">Profit</th>
+                <th class="px-2 md:px-3 py-2 text-center">Reason</th>
+              </tr>
+            </thead>
+            <tbody id="trade-history-table">
+              <tr>
+                <td colspan="10" class="text-center py-4 text-gray-500">
+                  Loading...
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        
+        <!-- Trade History Pagination -->
+        <div class="flex justify-between items-center mt-4">
+          <div class="text-sm text-gray-600">
+            Showing <span id="trade-page-info">0-0</span> of <span id="trade-total-count">0</span> trades
+          </div>
+          <div class="flex gap-2">
+            <button onclick="tradeHistoryPrevPage()" id="trade-prev-btn" 
+              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm disabled:opacity-50 disabled:cursor-not-allowed">
+              ◀ Prev
+            </button>
+            <span class="px-3 py-1 text-sm" id="trade-page-num">Page 1</span>
+            <button onclick="tradeHistoryNextPage()" id="trade-next-btn"
+              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm disabled:opacity-50 disabled:cursor-not-allowed">
+              Next ▶
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- Model Training Info -->
       <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-6 md:mb-8">
         <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
@@ -481,8 +578,18 @@
           </div>
         </div>
 
+        <!-- Training Banner -->
+        <div id="training-banner" class="hidden mb-4 p-3 bg-purple-100 border border-purple-300 rounded-lg">
+          <div class="flex items-center gap-2">
+            <div class="animate-spin h-4 w-4 border-2 border-purple-600 border-t-transparent rounded-full"></div>
+            <span class="text-purple-700 font-medium">Training in progress...</span>
+            <span id="training-models-list" class="text-purple-600 text-sm"></span>
+          </div>
+          <p class="text-xs text-purple-600 mt-1">Models being trained cannot generate signals until complete. Web interface remains responsive.</p>
+        </div>
+
         <!-- Summary -->
-        <div id="models-summary" class="grid grid-cols-2 sm:grid-cols-4 gap-2 md:gap-4 mb-4">
+        <div id="models-summary" class="grid grid-cols-2 sm:grid-cols-5 gap-2 md:gap-4 mb-4">
           <div class="text-center p-2 md:p-3 bg-blue-50 rounded">
             <div class="text-base md:text-xl font-bold text-blue-600" id="models-total">
               --
@@ -494,6 +601,12 @@
               --
             </div>
             <div class="text-xs text-gray-600">Up To Date</div>
+          </div>
+          <div class="text-center p-2 md:p-3 bg-purple-50 rounded">
+            <div class="text-base md:text-xl font-bold text-purple-600" id="models-training">
+              --
+            </div>
+            <div class="text-xs text-gray-600">Training</div>
           </div>
           <div class="text-center p-2 md:p-3 bg-yellow-50 rounded">
             <div class="text-base md:text-xl font-bold text-yellow-600" id="models-outdated">
@@ -630,6 +743,24 @@
             </tbody>
           </table>
         </div>
+        
+        <!-- Model Reliability Pagination -->
+        <div class="flex justify-between items-center mt-4">
+          <div class="text-sm text-gray-600">
+            Showing <span id="rel-page-info">0-0</span> of <span id="rel-total-count">0</span> models
+          </div>
+          <div class="flex gap-2">
+            <button onclick="reliabilityPrevPage()" id="rel-prev-btn" 
+              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm disabled:opacity-50 disabled:cursor-not-allowed">
+              ◀ Prev
+            </button>
+            <span class="px-3 py-1 text-sm" id="rel-page-num">Page 1</span>
+            <button onclick="reliabilityNextPage()" id="rel-next-btn"
+              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm disabled:opacity-50 disabled:cursor-not-allowed">
+              Next ▶
+            </button>
+          </div>
+        </div>
 
         <p class="mt-2 text-xs text-gray-500">
           💡 <strong>Realistic WR</strong> = Win rate dari simulasi SL/TP (seberapa sering TP terkena sebelum SL dalam periode holding).
@@ -683,6 +814,17 @@
       let PAIR_NAMES = {};
       let TIMEFRAMES = ["H1", "H4", "D1"];
       let TRAINED_PAIRS = [];
+      
+      // Pagination state
+      const ITEMS_PER_PAGE = 5;
+      
+      // Trade History pagination
+      let tradeHistoryData = { history: [], stats: {} };
+      let tradeHistoryPage = 1;
+      
+      // Model Reliability pagination
+      let reliabilityData = { models: [], summary: {} };
+      let reliabilityPage = 1;
 
       // Load pairs configuration from API
       async function loadPairsConfig() {
@@ -1351,10 +1493,23 @@
           data.summary.total;
         document.getElementById("models-trained").textContent =
           data.summary.trained;
+        document.getElementById("models-training").textContent =
+          data.summary.training || 0;
         document.getElementById("models-outdated").textContent =
           data.summary.outdated;
         document.getElementById("models-missing").textContent =
           data.summary.not_trained;
+
+        // Show/hide training banner
+        const trainingBanner = document.getElementById("training-banner");
+        const trainingModels = data.training_models || [];
+        if (trainingModels.length > 0) {
+          trainingBanner.classList.remove("hidden");
+          const modelsList = trainingModels.map(m => `${m.pair} ${m.timeframe} (${Math.round(m.elapsed_seconds)}s)`).join(", ");
+          document.getElementById("training-models-list").textContent = modelsList;
+        } else {
+          trainingBanner.classList.add("hidden");
+        }
 
         // Group models by pair
         const byPair = {};
@@ -1375,7 +1530,19 @@
 
           for (const tf of ["H1", "H4", "D1"]) {
             const model = byPair[pair]?.[tf];
-            if (model && model.exists) {
+            
+            // Check if model is currently training
+            if (model && model.is_training) {
+              const elapsed = model.training_elapsed ? Math.round(model.training_elapsed) : 0;
+              html += `
+                <td class="px-3 py-2 text-center">
+                  <div class="text-xs text-purple-600 flex items-center justify-center gap-1" title="Training in progress...">
+                    <div class="animate-spin h-3 w-3 border-2 border-purple-600 border-t-transparent rounded-full"></div>
+                    Training (${elapsed}s)
+                  </div>
+                </td>
+              `;
+            } else if (model && model.exists) {
               const ageClass =
                 model.age_hours > 6 ? "text-yellow-600" : "text-green-600";
               const trainedAt = model.trained_at
@@ -1403,13 +1570,17 @@
         try {
           const res = await fetch(`${API_BASE}/api/models/reliability-summary`);
           const data = await res.json();
-          updateReliabilityUI(data);
+          reliabilityData = data;
+          reliabilityPage = 1;
+          updateReliabilityUI();
         } catch (e) {
           console.error("Error fetching reliability:", e);
         }
       }
 
-      function updateReliabilityUI(data) {
+      function updateReliabilityUI() {
+        const data = reliabilityData;
+        
         // Update summary
         const summary = data.summary || {};
         document.getElementById("rel-avg-score").textContent =
@@ -1426,22 +1597,38 @@
         document.getElementById("rel-fair").textContent = 
           (summary.fair || 0) + (summary.poor || 0);
 
+        // Sort by realistic_win_rate descending (or score if not available)
+        const sortedModels = [...(data.models || [])].sort(
+          (a, b) => (b.realistic_win_rate || b.score || 0) - (a.realistic_win_rate || a.score || 0)
+        );
+        
+        // Get paginated data
+        const totalItems = sortedModels.length;
+        const totalPages = Math.ceil(totalItems / ITEMS_PER_PAGE);
+        const startIdx = (reliabilityPage - 1) * ITEMS_PER_PAGE;
+        const endIdx = Math.min(startIdx + ITEMS_PER_PAGE, totalItems);
+        const pageItems = sortedModels.slice(startIdx, endIdx);
+        
+        // Update pagination info
+        document.getElementById('rel-page-info').textContent = totalItems > 0 ? `${startIdx + 1}-${endIdx}` : '0-0';
+        document.getElementById('rel-total-count').textContent = totalItems;
+        document.getElementById('rel-page-num').textContent = `Page ${reliabilityPage}/${totalPages || 1}`;
+        
+        // Update button states
+        document.getElementById('rel-prev-btn').disabled = reliabilityPage <= 1;
+        document.getElementById('rel-next-btn').disabled = reliabilityPage >= totalPages;
+
         // Build table
         const tbody = document.getElementById("reliability-table");
         tbody.innerHTML = "";
 
-        if (!data.models || data.models.length === 0) {
+        if (pageItems.length === 0) {
           tbody.innerHTML =
             '<tr><td colspan="7" class="text-center py-4 text-gray-500">No models found</td></tr>';
           return;
         }
 
-        // Sort by realistic_win_rate descending (or score if not available)
-        const sortedModels = [...data.models].sort(
-          (a, b) => (b.realistic_win_rate || b.score || 0) - (a.realistic_win_rate || a.score || 0)
-        );
-
-        for (const model of sortedModels) {
+        for (const model of pageItems) {
           const row = document.createElement("tr");
           row.className = "border-b hover:bg-gray-50";
 
@@ -1501,6 +1688,22 @@
             </td>
           `;
           tbody.appendChild(row);
+        }
+      }
+      
+      function reliabilityPrevPage() {
+        if (reliabilityPage > 1) {
+          reliabilityPage--;
+          updateReliabilityUI();
+        }
+      }
+      
+      function reliabilityNextPage() {
+        const totalItems = (reliabilityData.models || []).length;
+        const totalPages = Math.ceil(totalItems / ITEMS_PER_PAGE);
+        if (reliabilityPage < totalPages) {
+          reliabilityPage++;
+          updateReliabilityUI();
         }
       }
 
@@ -1969,6 +2172,137 @@
         }
       }
 
+      // ============== Trade History ==============
+      async function fetchTradeHistory() {
+        try {
+          const res = await fetch(`${API_BASE}/api/trades/history?limit=100&include_active=false`);
+          const data = await res.json();
+          tradeHistoryData = data;
+          tradeHistoryPage = 1;
+          updateTradeHistoryUI();
+        } catch (e) {
+          console.error("Error fetching trade history:", e);
+        }
+      }
+
+      function updateTradeHistoryUI() {
+        const data = tradeHistoryData;
+        
+        // Update stats
+        const stats = data.stats || {};
+        document.getElementById('trade-total').textContent = stats.total_trades || 0;
+        document.getElementById('trade-wins').textContent = stats.winning_trades || 0;
+        document.getElementById('trade-losses').textContent = stats.losing_trades || 0;
+        
+        const profit = stats.total_profit || 0;
+        const profitEl = document.getElementById('trade-profit');
+        profitEl.textContent = `$${profit.toFixed(2)}`;
+        profitEl.className = profit >= 0 
+          ? 'text-base md:text-xl font-bold text-green-600'
+          : 'text-base md:text-xl font-bold text-red-600';
+        
+        // Update TP/SL hits
+        document.getElementById('tp1-hits').textContent = stats.tp1_hits || 0;
+        document.getElementById('tp2-hits').textContent = stats.tp2_hits || 0;
+        document.getElementById('tp3-hits').textContent = stats.tp3_hits || 0;
+        document.getElementById('sl-hits').textContent = stats.sl_hits || 0;
+        
+        // Get paginated data
+        const history = data.history || [];
+        const totalItems = history.length;
+        const totalPages = Math.ceil(totalItems / ITEMS_PER_PAGE);
+        const startIdx = (tradeHistoryPage - 1) * ITEMS_PER_PAGE;
+        const endIdx = Math.min(startIdx + ITEMS_PER_PAGE, totalItems);
+        const pageItems = history.slice(startIdx, endIdx);
+        
+        // Update pagination info
+        document.getElementById('trade-page-info').textContent = totalItems > 0 ? `${startIdx + 1}-${endIdx}` : '0-0';
+        document.getElementById('trade-total-count').textContent = totalItems;
+        document.getElementById('trade-page-num').textContent = `Page ${tradeHistoryPage}/${totalPages || 1}`;
+        
+        // Update button states
+        document.getElementById('trade-prev-btn').disabled = tradeHistoryPage <= 1;
+        document.getElementById('trade-next-btn').disabled = tradeHistoryPage >= totalPages;
+        
+        // Update table
+        const tbody = document.getElementById('trade-history-table');
+        
+        if (pageItems.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="10" class="text-center py-4 text-gray-500">No trade history available</td></tr>`;
+          return;
+        }
+        
+        tbody.innerHTML = pageItems.map(trade => {
+          const closedAt = trade.closed_at ? new Date(trade.closed_at).toLocaleString('id-ID', {
+            month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+          }) : '-';
+          
+          const pair = trade.pair || 'Unknown';
+          const side = trade.side || '-';
+          const sideColor = side === 'buy' || side === 'long' ? 'text-green-600' : 'text-red-600';
+          const sideIcon = side === 'buy' || side === 'long' ? '▲' : '▼';
+          const sideLabel = side === 'long' ? 'BUY' : (side === 'short' ? 'SELL' : side.toUpperCase());
+          
+          const decimals = pair.includes('JPY') ? 3 : (pair.includes('XAU') ? 2 : 5);
+          const entry = trade.entry_price ? trade.entry_price.toFixed(decimals) : '-';
+          
+          // Determine TP/SL status with better visuals
+          const tp1Hit = trade.tp1_hit ? '✅' : '❌';
+          const tp2Hit = trade.tp2_hit ? '✅' : '❌';
+          const tp3Hit = trade.tp3_hit || trade.close_reason === 'TP3' ? '✅' : '❌';
+          const slHit = trade.sl_hit ? '💀' : '-';
+          
+          const tradeProfit = trade.total_profit || trade.profit || 0;
+          const hasDataIssue = trade.has_data_issue || false;
+          const profitColor = tradeProfit > 0 ? 'text-green-600' : (tradeProfit < 0 ? 'text-red-600' : 'text-gray-400');
+          let profitText;
+          if (hasDataIssue) {
+            profitText = '⚠️ N/A';
+          } else {
+            profitText = tradeProfit > 0 ? `+$${tradeProfit.toFixed(2)}` : (tradeProfit < 0 ? `-$${Math.abs(tradeProfit).toFixed(2)}` : '$0.00');
+          }
+          
+          // Get close reason with styling
+          const reason = trade.close_reason || '-';
+          let reasonBg = 'bg-gray-100 text-gray-700';
+          if (reason === 'TP3') reasonBg = 'bg-green-200 text-green-800';
+          else if (reason === 'SL') reasonBg = 'bg-red-200 text-red-800';
+          else if (reason === 'PROFIT') reasonBg = 'bg-green-100 text-green-700';
+          else if (reason.includes('TIME')) reasonBg = 'bg-blue-100 text-blue-700';
+          
+          return `
+            <tr class="border-b hover:bg-gray-50">
+              <td class="px-2 md:px-3 py-2 text-left sticky left-0 bg-white">${closedAt}</td>
+              <td class="px-2 md:px-3 py-2 font-medium">${pair}</td>
+              <td class="px-2 md:px-3 py-2 text-center ${sideColor} font-medium">${sideIcon} ${sideLabel}</td>
+              <td class="px-2 md:px-3 py-2 text-right font-mono">${entry}</td>
+              <td class="px-2 md:px-3 py-2 text-center">${tp1Hit}</td>
+              <td class="px-2 md:px-3 py-2 text-center">${tp2Hit}</td>
+              <td class="px-2 md:px-3 py-2 text-center">${tp3Hit}</td>
+              <td class="px-2 md:px-3 py-2 text-center">${slHit}</td>
+              <td class="px-2 md:px-3 py-2 text-right ${profitColor} font-bold">${profitText}</td>
+              <td class="px-2 md:px-3 py-2 text-center"><span class="px-2 py-1 rounded text-xs ${reasonBg}">${reason}</span></td>
+            </tr>
+          `;
+        }).join('');
+      }
+      
+      function tradeHistoryPrevPage() {
+        if (tradeHistoryPage > 1) {
+          tradeHistoryPage--;
+          updateTradeHistoryUI();
+        }
+      }
+      
+      function tradeHistoryNextPage() {
+        const totalItems = (tradeHistoryData.history || []).length;
+        const totalPages = Math.ceil(totalItems / ITEMS_PER_PAGE);
+        if (tradeHistoryPage < totalPages) {
+          tradeHistoryPage++;
+          updateTradeHistoryUI();
+        }
+      }
+
       // ============== Manual Retrain ==============
       async function retrainOutdatedModels() {
         if (!confirm("⚡ Trigger manual retrain for outdated models?\n\nThis will retrain all models older than 6 hours. The process may take several minutes.")) {
@@ -2145,6 +2479,7 @@
         fetchPositions();
         fetchStatistics();
         fetchSignalHistory();
+        fetchTradeHistory();
         checkSchedulerStatus();
       }
       
@@ -2157,6 +2492,7 @@
       setInterval(fetchReliability, 60000);
       setInterval(fetchPositions, 10000); // Refresh positions every 10s
       setInterval(fetchStatistics, 60000);
+      setInterval(fetchTradeHistory, 60000); // Refresh trade history every 60s
     </script>
   </body>
 </html>

@@ -320,9 +320,15 @@ async def train_pair_model(pair: str, timeframe: str = "H1"):
 @app.get("/api/models")
 async def get_models_info():
     """Get info about all trained models"""
+    from .ml.trainer import get_training_models
+    
     models = get_all_models_info()
     settings = get_settings()
     retrain_hours = settings.RETRAIN_INTERVAL_HOURS
+    
+    # Get currently training models
+    training_models = get_training_models()
+    training_keys = {m['key'] for m in training_models}
     
     # Calculate summary
     total = len(models)
@@ -331,15 +337,42 @@ async def get_models_info():
     up_to_date = sum(1 for m in models if m['exists'] and m['age_hours'] is not None and m['age_hours'] <= retrain_hours)
     # Need retrain = trained but age > RETRAIN_INTERVAL_HOURS
     need_retrain = sum(1 for m in models if m['exists'] and (m['age_hours'] is None or m['age_hours'] > retrain_hours))
+    training_count = len(training_models)
+    
+    # Add training status to each model
+    for model in models:
+        key = f"{model['pair']}_{model['timeframe']}"
+        model['is_training'] = key in training_keys
+        # Find elapsed time if training
+        for tm in training_models:
+            if tm['key'] == key:
+                model['training_elapsed'] = tm['elapsed_seconds']
+                break
     
     return {
         "summary": {
             "total": total,
             "trained": up_to_date,  # "trained" now means "up to date"
             "outdated": need_retrain,  # "outdated" means "need retrain"
-            "not_trained": total - trained
+            "not_trained": total - trained,
+            "training": training_count  # Currently training
         },
-        "models": models
+        "models": models,
+        "training_models": training_models  # List of models currently training
+    }
+
+
+@app.get("/api/training/status")
+async def get_training_status():
+    """Get status of models currently being trained"""
+    from .ml.trainer import get_training_models, is_any_training_in_progress
+    
+    training_models = get_training_models()
+    
+    return {
+        "is_training": is_any_training_in_progress(),
+        "training_count": len(training_models),
+        "training_models": training_models
     }
 
 
@@ -1542,6 +1575,138 @@ async def get_signal_statistics():
     stats["total_signals"] = market_monitor.signals_sent_today
     
     return stats
+
+
+@app.get("/api/trades/history")
+async def get_trade_history(
+    pair: str = None, 
+    limit: int = 50,
+    include_active: bool = False
+):
+    """Get detailed trade history with SL/TP information
+    
+    Args:
+        pair: Filter by currency pair (e.g., 'EURUSD')
+        limit: Maximum number of trades to return (default 50)
+        include_active: Include currently active trades
+    """
+    from .config import DATA_DIR, HISTORY_DIR
+    import json
+    
+    result = {
+        "history": [],
+        "active": [],
+        "stats": {
+            "total_trades": 0,
+            "winning_trades": 0,
+            "losing_trades": 0,
+            "total_profit": 0.0,
+            "tp1_hits": 0,
+            "tp2_hits": 0,
+            "tp3_hits": 0,
+            "sl_hits": 0
+        }
+    }
+    
+    # Load trade history
+    history_file = HISTORY_DIR / "trade_history.json"
+    history = []
+    if history_file.exists():
+        try:
+            with open(history_file, 'r') as f:
+                history = json.load(f)
+        except:
+            pass
+    
+    # Filter by pair if specified
+    if pair:
+        pair = pair.upper().replace("/", "")
+        history = [h for h in history if pair in h.get("pair", "").upper()]
+    
+    # Sort by closed_at descending (most recent first)
+    history.sort(key=lambda x: x.get("closed_at", ""), reverse=True)
+    
+    # Normalize and calculate stats
+    normalized_history = []
+    for trade in history:
+        result["stats"]["total_trades"] += 1
+        profit = trade.get("total_profit", trade.get("profit", 0))
+        
+        # Check if this trade has data issue (close_price equals entry_price with 0 profit)
+        close_price = trade.get("close_price", 0)
+        entry_price = trade.get("entry_price", 0)
+        has_data_issue = (profit == 0 and close_price and entry_price and 
+                          abs(close_price - entry_price) < 0.001)
+        
+        # Only add to total profit if not a data issue
+        if not has_data_issue:
+            result["stats"]["total_profit"] += profit
+        
+        # Infer close_reason for legacy trades
+        close_reason = trade.get("close_reason")
+        if not close_reason:
+            if profit < 0:
+                close_reason = "SL"
+            elif trade.get("tp3_hit"):
+                close_reason = "TP3"
+            elif profit > 0:
+                close_reason = "PROFIT"
+            else:
+                close_reason = "CLOSED"
+        
+        # Infer sl_hit for legacy trades
+        sl_hit = trade.get("sl_hit", False)
+        if not sl_hit and profit < 0 and not trade.get("tp1_hit") and not trade.get("tp2_hit"):
+            sl_hit = True
+        
+        # Normalize trade data
+        normalized_trade = {
+            **trade,
+            "close_reason": close_reason,
+            "sl_hit": sl_hit,
+            "has_data_issue": has_data_issue
+        }
+        normalized_history.append(normalized_trade)
+        
+        # Count wins/losses (exclude data issue trades from losing count)
+        if profit > 0:
+            result["stats"]["winning_trades"] += 1
+        elif profit < 0:
+            result["stats"]["losing_trades"] += 1
+        elif has_data_issue:
+            # Don't count as losing if it's a data issue
+            pass
+        else:
+            result["stats"]["losing_trades"] += 1
+        
+        if trade.get("tp1_hit"):
+            result["stats"]["tp1_hits"] += 1
+        if trade.get("tp2_hit"):
+            result["stats"]["tp2_hits"] += 1
+        if trade.get("tp3_hit") or close_reason == "TP3":
+            result["stats"]["tp3_hits"] += 1
+        if sl_hit:
+            result["stats"]["sl_hits"] += 1
+    
+    # Limit results
+    result["history"] = normalized_history[:limit]
+    
+    # Include active trades if requested
+    if include_active:
+        trades_file = DATA_DIR / "mt5_trades.json"
+        if trades_file.exists():
+            try:
+                with open(trades_file, 'r') as f:
+                    all_trades = json.load(f)
+                for ticket, trade in all_trades.items():
+                    if pair and pair not in trade.get("pair", "").upper():
+                        continue
+                    trade["ticket"] = int(ticket)
+                    result["active"].append(trade)
+            except:
+                pass
+    
+    return result
 
 
 @app.post("/api/trades/record-close")

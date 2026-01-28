@@ -326,7 +326,13 @@ TRAINING_N_JOBS=-1
 TRAINING_N_ESTIMATORS=200
 TRAINING_MAX_DEPTH=8
 RETRAIN_INTERVAL_HOURS=6
+RETRAIN_CHECK_INTERVAL_HOURS=4
 BLOCK_SIGNALS_IF_OUTDATED=true
+
+# Per-Timeframe LOOKBACK_BARS (optimal per timeframe)
+LOOKBACK_BARS_H1=3000   # H1: ~4 bulan data
+LOOKBACK_BARS_H4=1500   # H4: ~8 bulan data
+LOOKBACK_BARS_D1=750    # D1: ~3 tahun data
 
 # Backtest Settings
 BACKTEST_DAYS_H1=14
@@ -358,10 +364,16 @@ The system uses an ensemble of:
 - `TRAINING_N_JOBS=-1` - Parallel processing (-1 = all cores)
 - `TRAINING_N_ESTIMATORS=200` - Number of trees per model
 - `TRAINING_MAX_DEPTH=8` - Tree depth for balance between speed and accuracy
-- `RETRAIN_INTERVAL_HOURS=6` - Auto-retrain every 6 hours
+- `RETRAIN_INTERVAL_HOURS=6` - Retrain model if older than 6 hours
+- `RETRAIN_CHECK_INTERVAL_HOURS=4` - How often to check for outdated models (default 4h)
 - `BLOCK_SIGNALS_IF_OUTDATED=true` - Force retrain before generating signals if models are outdated
 
-Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting.
+**Per-Timeframe LOOKBACK_BARS** (optimal data amount per timeframe):
+- `LOOKBACK_BARS_H1=3000` - H1: ~4 bulan data (3000 jam)
+- `LOOKBACK_BARS_H4=1500` - H4: ~8 bulan data (6000 jam)
+- `LOOKBACK_BARS_D1=750` - D1: ~3 tahun data (750 hari trading)
+
+Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting. The check runs every `RETRAIN_CHECK_INTERVAL_HOURS` hours. Training runs in background threads so the web interface remains responsive during training.
 
 ## Storage
 
@@ -395,6 +407,14 @@ Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting.
 > 💡 The TA-Lib wheel `ta_lib-0.6.3-cp311-cp311-win_amd64.whl` is included and will be installed automatically by `install_windows.bat`
 
 ## Changelog
+
+### v2.3.1 (January 28, 2026)
+- ✅ **Pagination UI** - Trade History dan Model Reliability menampilkan 5 item per halaman dengan navigasi Prev/Next
+- ✅ **F-String Format Fix** - Perbaiki error format specifier pada notifikasi TP hit di Telegram
+- ✅ **Improved Deal History** - `_get_close_info()` sekarang mencari 7 hari ke belakang untuk data profit yang lebih akurat
+- ✅ **Legacy Trade Handling** - API mendeteksi trade dengan data tidak lengkap dan menampilkan "⚠️ N/A" di UI
+- ✅ **Better Error Logging** - Position monitor error sekarang menyertakan traceback untuk debugging lebih mudah
+- ✅ **Trade History API** - Normalisasi data untuk handle `close_reason` dan `sl_hit` yang missing pada trade lama
 
 ### v2.3.0 (January 26, 2026)
 - ✅ **Adaptive TP Strategy** - Auto-switch between AGGRESSIVE/HYBRID/PRO_TRADER based on account balance

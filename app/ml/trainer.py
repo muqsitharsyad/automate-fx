@@ -9,7 +9,11 @@ from pathlib import Path
 import joblib
 import threading
 import atexit
+import warnings
 from loguru import logger
+
+# Suppress joblib/loky worker warnings (common on Windows with parallel processing)
+warnings.filterwarnings('ignore', message='A worker stopped while some jobs were given to the executor')
 
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import StandardScaler
@@ -61,6 +65,57 @@ def get_model_lock(pair: str, timeframe: str) -> threading.Lock:
 def is_training_allowed() -> bool:
     """Check if training is allowed (not shutting down)"""
     return not _is_shutting_down
+
+def is_any_training_in_progress() -> bool:
+    """Check if any model training is currently in progress"""
+    with _training_lock:
+        for key, lock in _model_locks.items():
+            if lock.locked():
+                return True
+    return False
+
+def get_training_status() -> Dict[str, bool]:
+    """Get status of all model training locks"""
+    status = {}
+    with _training_lock:
+        for key, lock in _model_locks.items():
+            status[key] = lock.locked()
+    return status
+
+
+# Track training start times for progress display
+_training_start_times: Dict[str, datetime] = {}
+
+def get_training_models() -> list:
+    """Get list of models currently being trained with timestamps"""
+    training = []
+    with _training_lock:
+        for key, lock in _model_locks.items():
+            if lock.locked():
+                parts = key.split("_")
+                pair = parts[0] if len(parts) > 0 else key
+                timeframe = parts[1] if len(parts) > 1 else "?"
+                start_time = _training_start_times.get(key)
+                elapsed = (datetime.now() - start_time).total_seconds() if start_time else 0
+                training.append({
+                    "pair": pair,
+                    "timeframe": timeframe,
+                    "key": key,
+                    "started_at": start_time.isoformat() if start_time else None,
+                    "elapsed_seconds": elapsed
+                })
+    return training
+
+def mark_training_started(pair: str, timeframe: str):
+    """Mark when training started for a model"""
+    key = f"{pair}_{timeframe}"
+    _training_start_times[key] = datetime.now()
+
+def mark_training_finished(pair: str, timeframe: str):
+    """Remove training start time when finished"""
+    key = f"{pair}_{timeframe}"
+    if key in _training_start_times:
+        del _training_start_times[key]
 
 
 class EnsembleTrainer:
@@ -258,11 +313,13 @@ class EnsembleTrainer:
             logger.info(f"{name} CV Accuracy: {all_metrics[name]['cv_accuracy']:.4f} (+/- {all_metrics[name]['cv_std']:.4f})")
         
         # Create voting ensemble
+        # Note: Use n_jobs=1 for VotingClassifier to avoid joblib worker issues on Windows
+        # The individual models already use parallel processing internally
         estimators = [(name, model) for name, model in self.models.items()]
         self.models['ensemble'] = VotingClassifier(
             estimators=estimators,
             voting='soft',
-            n_jobs=-1
+            n_jobs=1  # Avoid parallel to prevent joblib worker warnings
         )
         self.models['ensemble'].fit(X_scaled, y_mapped)
         
@@ -993,6 +1050,7 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
     
     try:
         logger.info(f"🔒 Acquired lock for training {pair} {timeframe}")
+        mark_training_started(pair, timeframe)
         
         trainer = EnsembleTrainer()
         result = trainer.train(df, pair, timeframe)
@@ -1047,6 +1105,7 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
         
         return result
     finally:
+        mark_training_finished(pair, timeframe)
         model_lock.release()
         logger.info(f"🔓 Released lock for {pair} {timeframe}")
 

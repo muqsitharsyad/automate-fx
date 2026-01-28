@@ -325,6 +325,163 @@ _Min confidence: {confidence:.0%}_
             result['error'] = str(e)
         
         return result
+    
+    async def send_tp_hit_notification(self, trade_info: dict, tp_level: int, profit: float, close_price: float) -> bool:
+        """Send notification when Take Profit is hit"""
+        pair = trade_info.get('pair', 'Unknown')
+        pair_name = PAIR_NAMES.get(pair.replace('m', '').upper(), pair)
+        side = trade_info.get('side', 'unknown')
+        entry_price = trade_info.get('entry_price', 0)
+        timeframe = trade_info.get('timeframe', '?')
+        
+        # Get TP values
+        tp1 = trade_info.get('tp1', 0)
+        tp2 = trade_info.get('tp2', 0)
+        tp3 = trade_info.get('tp3', 0)
+        
+        # Direction emoji
+        direction = "🟢 BUY" if side in ['buy', 'long'] else "🔴 SELL"
+        
+        # Format prices
+        decimals = 3 if 'JPY' in pair.upper() else 5
+        if 'XAU' in pair.upper() or 'XAG' in pair.upper():
+            decimals = 2
+        
+        # TP status indicators
+        tp1_status = "✅" if trade_info.get('tp1_hit', False) or tp_level >= 1 else "⏳"
+        tp2_status = "✅" if trade_info.get('tp2_hit', False) or tp_level >= 2 else "⏳"
+        tp3_status = "✅" if trade_info.get('tp3_hit', False) or tp_level >= 3 else "⏳"
+        
+        # Calculate total realized profit
+        total_realized = trade_info.get('realized_profit', 0) + profit
+        
+        # Pre-format TP values
+        tp1_str = f"{tp1:.{decimals}f}" if tp1 else "-"
+        tp2_str = f"{tp2:.{decimals}f}" if tp2 else "-"
+        tp3_str = f"{tp3:.{decimals}f}" if tp3 else "-"
+        
+        message = f"""
+🎯 *TP{tp_level} HIT!* | {pair_name} {timeframe}
+━━━━━━━━━━━━━━━━━━━━
+
+{direction} @ `{entry_price:.{decimals}f}`
+📍 *Closed at:* `{close_price:.{decimals}f}`
+💰 *Profit:* +${profit:.2f}
+
+*TP Levels:*
+{tp1_status} TP1: `{tp1_str}`
+{tp2_status} TP2: `{tp2_str}`
+{tp3_status} TP3: `{tp3_str}`
+
+💵 *Total Realized:* +${total_realized:.2f}
+━━━━━━━━━━━━━━━━━━━━
+"""
+        
+        return await self.send_message(message)
+    
+    async def send_sl_hit_notification(self, trade_info: dict, loss: float, close_price: float) -> bool:
+        """Send notification when Stop Loss is hit"""
+        pair = trade_info.get('pair', 'Unknown')
+        pair_name = PAIR_NAMES.get(pair.replace('m', '').upper(), pair)
+        side = trade_info.get('side', 'unknown')
+        entry_price = trade_info.get('entry_price', 0)
+        stop_loss = trade_info.get('stop_loss', 0)
+        timeframe = trade_info.get('timeframe', '?')
+        
+        # Direction emoji
+        direction = "🟢 BUY" if side in ['buy', 'long'] else "🔴 SELL"
+        
+        # Format prices
+        decimals = 3 if 'JPY' in pair.upper() else 5
+        if 'XAU' in pair.upper() or 'XAG' in pair.upper():
+            decimals = 2
+        
+        # Check if any TP was hit before SL
+        tp_hits = []
+        if trade_info.get('tp1_hit', False):
+            tp_hits.append("TP1")
+        if trade_info.get('tp2_hit', False):
+            tp_hits.append("TP2")
+        
+        # Calculate net result (realized profit from partials - loss)
+        realized = trade_info.get('realized_profit', 0)
+        net_result = realized + loss  # loss is negative
+        
+        result_emoji = "🔴" if net_result < 0 else "🟢"
+        result_text = f"-${abs(net_result):.2f}" if net_result < 0 else f"+${net_result:.2f}"
+        
+        message = f"""
+🛑 *STOP LOSS HIT* | {pair_name} {timeframe}
+━━━━━━━━━━━━━━━━━━━━
+
+{direction} @ `{entry_price:.{decimals}f}`
+🛑 *SL:* `{stop_loss:.{decimals}f}`
+📍 *Closed at:* `{close_price:.{decimals}f}`
+
+"""
+        
+        if tp_hits:
+            message += f"✅ *TP Hit Before SL:* {', '.join(tp_hits)}\n"
+            message += f"💰 *Partial Profits:* +${realized:.2f}\n"
+        
+        message += f"""
+{result_emoji} *Net Result:* {result_text}
+━━━━━━━━━━━━━━━━━━━━
+"""
+        
+        return await self.send_message(message)
+    
+    async def send_trade_closed_notification(self, trade_info: dict, close_reason: str, profit: float, close_price: float) -> bool:
+        """Send notification when trade is fully closed (manual or time exit)"""
+        pair = trade_info.get('pair', 'Unknown')
+        pair_name = PAIR_NAMES.get(pair.replace('m', '').upper(), pair)
+        side = trade_info.get('side', 'unknown')
+        entry_price = trade_info.get('entry_price', 0)
+        timeframe = trade_info.get('timeframe', '?')
+        
+        # Direction emoji
+        direction = "🟢 BUY" if side in ['buy', 'long'] else "🔴 SELL"
+        
+        # Format prices
+        decimals = 3 if 'JPY' in pair.upper() else 5
+        if 'XAU' in pair.upper() or 'XAG' in pair.upper():
+            decimals = 2
+        
+        # Calculate net result
+        realized = trade_info.get('realized_profit', 0)
+        net_result = realized + profit
+        
+        result_emoji = "🔴" if net_result < 0 else "🟢"
+        result_text = f"-${abs(net_result):.2f}" if net_result < 0 else f"+${net_result:.2f}"
+        
+        # TP status
+        tp_status = []
+        if trade_info.get('tp1_hit', False):
+            tp_status.append("TP1 ✓")
+        if trade_info.get('tp2_hit', False):
+            tp_status.append("TP2 ✓")
+        if trade_info.get('tp3_hit', False):
+            tp_status.append("TP3 ✓")
+        
+        message = f"""
+📊 *TRADE CLOSED* | {pair_name} {timeframe}
+━━━━━━━━━━━━━━━━━━━━
+
+{direction} @ `{entry_price:.{decimals}f}`
+📍 *Closed at:* `{close_price:.{decimals}f}`
+📝 *Reason:* {close_reason}
+
+"""
+        
+        if tp_status:
+            message += f"🎯 *TP Hits:* {', '.join(tp_status)}\n"
+        
+        message += f"""
+{result_emoji} *Net Result:* {result_text}
+━━━━━━━━━━━━━━━━━━━━
+"""
+        
+        return await self.send_message(message)
 
 
 # Global instance

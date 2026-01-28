@@ -13,6 +13,8 @@ Features:
 
 import asyncio
 import json
+import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple
@@ -27,6 +29,7 @@ except ImportError:
 
 from ..config import Settings, DATA_DIR, HISTORY_DIR
 from ..schemas import Signal, SignalSide
+from ..notifications.telegram import telegram_notifier
 
 # File to persist trade info
 TRADES_FILE = DATA_DIR / "mt5_trades.json"
@@ -314,10 +317,29 @@ class MT5Trader:
             logger.error(f"Failed to select symbol {symbol}")
             return {"success": False, "error": f"Failed to select symbol {symbol}"}
         
-        # Determine order type and get current price
-        tick = mt5.symbol_info_tick(symbol)
+        # Get current price with retry (sometimes tick data needs a moment after symbol_select)
+        tick = None
+        price = 0.0
+        for attempt in range(3):
+            tick = mt5.symbol_info_tick(symbol)
+            if tick is None:
+                logger.warning(f"Attempt {attempt+1}/3: No tick data for {symbol}, retrying...")
+                time.sleep(0.5)
+                continue
+            
+            if signal.side == SignalSide.LONG:
+                price = tick.ask
+            else:
+                price = tick.bid
+            
+            if price and price > 0:
+                break
+            
+            logger.warning(f"Attempt {attempt+1}/3: Price is {price} for {symbol}, retrying...")
+            time.sleep(0.5)
+        
         if tick is None:
-            logger.error(f"Failed to get tick data for {symbol}")
+            logger.error(f"Failed to get tick data for {symbol} after 3 attempts")
             return {"success": False, "error": f"No tick data for {symbol}"}
         
         if signal.side == SignalSide.LONG:
@@ -331,8 +353,9 @@ class MT5Trader:
         
         # Validate price
         if price is None or price <= 0:
-            logger.error(f"Invalid price {price} for {symbol}")
-            return {"success": False, "error": f"Invalid price for {symbol}"}
+            # Log more diagnostic info
+            logger.error(f"Invalid price {price} for {symbol} - tick: bid={tick.bid}, ask={tick.ask}, time={tick.time}")
+            return {"success": False, "error": f"Invalid price for {symbol} (market may be closed)"}
         
         # Validate and adjust stops to meet broker's minimum distance
         valid_sl, valid_tp, stops_adjusted = self._validate_stops(
@@ -658,6 +681,44 @@ class MT5Trader:
         """Alias for get_open_positions"""
         return self.get_open_positions()
     
+    def has_open_position(self, pair: str, side: str = None) -> bool:
+        """Check if there's an open position for a pair
+        
+        Args:
+            pair: Currency pair (e.g., 'EURUSD', 'XAUUSD')
+            side: Optional - 'long'/'buy' or 'short'/'sell' to check specific direction
+            
+        Returns:
+            True if position exists, False otherwise
+        """
+        if not self.connected:
+            return False
+        
+        positions = self.get_open_positions()
+        
+        # Normalize pair name (remove 'm' suffix if present)
+        pair_normalized = pair.upper().replace("M", "")
+        
+        for pos in positions:
+            pos_symbol = pos.get("symbol", "").upper().replace("M", "")
+            
+            if pair_normalized in pos_symbol or pos_symbol in pair_normalized:
+                # If no side specified, just check if position exists
+                if side is None:
+                    return True
+                    
+                # Normalize side
+                pos_side = pos.get("side", "").lower()
+                check_side = side.lower()
+                
+                # Match buy/long and sell/short
+                if check_side in ("long", "buy") and pos_side in ("long", "buy"):
+                    return True
+                if check_side in ("short", "sell") and pos_side in ("short", "sell"):
+                    return True
+        
+        return False
+    
     def get_status(self) -> Dict:
         """Get MT5 connection status and account info"""
         if not MT5_AVAILABLE:
@@ -765,6 +826,9 @@ class MT5Trader:
         if not self.connected:
             return
         
+        # First, check for closed positions (SL/TP3 hit by broker)
+        await self._check_closed_positions()
+        
         positions = mt5.positions_get()
         if positions is None or len(positions) == 0:
             return
@@ -806,6 +870,213 @@ class MT5Trader:
             # Apply trailing stop (after breakeven is set)
             await self._apply_trailing_stop(pos, trade_info, is_buy)
     
+    async def _check_closed_positions(self):
+        """Check if any tracked positions were closed (SL/TP3 hit by broker)"""
+        if not hasattr(self, '_trades') or not self._trades:
+            return
+        
+        # Get current open positions
+        positions = mt5.positions_get()
+        open_tickets = set()
+        if positions:
+            for pos in positions:
+                if pos.magic == self.magic_number:
+                    open_tickets.add(pos.ticket)
+        
+        # Find tickets that are in our trades but no longer open
+        closed_tickets = []
+        for ticket in list(self._trades.keys()):
+            if ticket not in open_tickets:
+                closed_tickets.append(ticket)
+        
+        # Process closed positions
+        for ticket in closed_tickets:
+            trade_info = self._trades.get(ticket)
+            if not trade_info:
+                continue
+            
+            # Try to get deal info from history to determine close reason
+            close_reason, final_profit, close_price = await self._get_close_info(ticket, trade_info)
+            
+            # Record to trade history
+            self._record_trade_history(
+                ticket=ticket,
+                trade_info=trade_info,
+                close_reason=close_reason,
+                final_profit=final_profit,
+                close_price=close_price
+            )
+            
+            # Send notification based on close reason
+            try:
+                if close_reason == "SL":
+                    await telegram_notifier.send_sl_hit_notification(
+                        trade_info,
+                        loss=abs(final_profit),
+                        close_price=close_price
+                    )
+                elif close_reason == "TP3":
+                    await telegram_notifier.send_tp_hit_notification(
+                        trade_info,
+                        tp_level=3,
+                        profit=final_profit,
+                        close_price=close_price
+                    )
+                else:
+                    await telegram_notifier.send_trade_closed_notification(
+                        trade_info,
+                        close_reason=close_reason,
+                        close_price=close_price,
+                        profit=final_profit
+                    )
+            except Exception as e:
+                logger.error(f"Failed to send close notification: {e}")
+            
+            logger.info(f"💫 Trade closed: {trade_info.get('pair')} - Reason: {close_reason}, Profit: ${final_profit:.2f}")
+            
+            # Clean up - safely remove from tracked trades
+            try:
+                if ticket in self._trades:
+                    del self._trades[ticket]
+                    self._save_trades()
+            except Exception as e:
+                logger.error(f"Error removing ticket {ticket} from trades: {e}")
+    
+    async def _get_close_info(self, ticket: int, trade_info: Dict) -> Tuple[str, float, float]:
+        """Get close reason and final profit from MT5 deal history"""
+        try:
+            from datetime import timedelta
+            
+            # Get history for this ticket - look back 7 days for safety
+            from_date = datetime.now() - timedelta(days=7)
+            to_date = datetime.now() + timedelta(hours=1)
+            
+            # Try to get deals for this position
+            deals = mt5.history_deals_get(from_date, to_date, position=ticket)
+            
+            # Calculate profit from deals
+            deals_profit = 0.0
+            close_price = trade_info.get("entry_price", 0)
+            
+            if deals and len(deals) > 0:
+                entry_type = 0 if trade_info.get("side") == "buy" else 1
+                for deal in deals:
+                    deals_profit += deal.profit
+                    # Get close price from closing deal (opposite type)
+                    if deal.type != entry_type and deal.entry == 1:  # entry=1 means out (close)
+                        close_price = deal.price
+            
+            # Also get profit from partial closes that were tracked
+            realized_profit = trade_info.get("realized_profit", 0)
+            tp1_profit = trade_info.get("tp1_profit", 0)
+            tp2_profit = trade_info.get("tp2_profit", 0)
+            
+            # Total profit = deals profit (may include partials) or use tracked partials
+            # If deals_profit is 0, use the tracked values
+            if deals_profit == 0 and (realized_profit > 0 or tp1_profit > 0 or tp2_profit > 0):
+                # Use tracked partial profits
+                total_profit = realized_profit if realized_profit else (tp1_profit + tp2_profit)
+            else:
+                total_profit = deals_profit
+            
+            # Try to get close price from the last known position data if still 0
+            if close_price == trade_info.get("entry_price", 0):
+                # Try getting from orders history
+                orders = mt5.history_orders_get(from_date, to_date, position=ticket)
+                if orders and len(orders) > 0:
+                    for order in reversed(orders):
+                        if order.price_current and order.price_current > 0:
+                            close_price = order.price_current
+                            break
+            
+            # Determine close reason based on TP levels and profit
+            tp1_hit = trade_info.get("tp1_hit", False)
+            tp2_hit = trade_info.get("tp2_hit", False)
+            tp3 = trade_info.get("tp3", 0)
+            is_buy = trade_info.get("side") == "buy"
+            
+            if total_profit < 0:
+                return ("SL", total_profit, close_price)
+            
+            # Check if TP3 was hit based on price
+            if tp3 and close_price:
+                if (is_buy and close_price >= tp3 * 0.999) or (not is_buy and close_price <= tp3 * 1.001):
+                    return ("TP3", total_profit, close_price)
+            
+            # If TP1 and TP2 were both hit, likely TP3 or full exit
+            if tp1_hit and tp2_hit:
+                return ("TP3", total_profit, close_price)
+            
+            if total_profit > 0:
+                return ("PROFIT", total_profit, close_price)
+            
+            return ("CLOSED", total_profit, close_price)
+                
+        except Exception as e:
+            logger.error(f"Error getting close info for ticket {ticket}: {e}")
+            # Fallback to tracked profits
+            realized = trade_info.get("realized_profit", 0)
+            return ("CLOSED", realized, trade_info.get("entry_price", 0))
+    
+    def _record_trade_history(self, ticket: int, trade_info: Dict, close_reason: str, 
+                              final_profit: float, close_price: float):
+        """Record completed trade to history file"""
+        try:
+            # Calculate total realized profit (partial closes + final)
+            realized_from_partials = trade_info.get("realized_profit", 0)
+            tp1_profit = trade_info.get("tp1_profit", 0)
+            tp2_profit = trade_info.get("tp2_profit", 0)
+            total_profit = realized_from_partials + final_profit
+            
+            entry = {
+                "ticket": ticket,
+                "signal_id": trade_info.get("signal_id"),
+                "pair": trade_info.get("pair"),
+                "timeframe": trade_info.get("timeframe"),
+                "side": trade_info.get("side"),
+                "entry_price": trade_info.get("entry_price"),
+                "stop_loss": trade_info.get("stop_loss"),
+                "tp1": trade_info.get("tp1"),
+                "tp2": trade_info.get("tp2"),
+                "tp3": trade_info.get("tp3"),
+                "tp1_hit": trade_info.get("tp1_hit", False),
+                "tp2_hit": trade_info.get("tp2_hit", False),
+                "tp3_hit": close_reason == "TP3",
+                "sl_hit": close_reason == "SL",
+                "tp1_profit": tp1_profit,
+                "tp2_profit": tp2_profit,
+                "final_profit": final_profit,
+                "total_profit": total_profit,
+                "close_reason": close_reason,
+                "close_price": close_price,
+                "opened_at": trade_info.get("opened_at"),
+                "closed_at": datetime.now().isoformat(),
+            }
+            
+            # Load existing history
+            history = []
+            if TRADE_HISTORY_FILE.exists():
+                try:
+                    with open(TRADE_HISTORY_FILE, 'r') as f:
+                        history = json.load(f)
+                except:
+                    pass
+            
+            history.append(entry)
+            
+            # Keep only last 500 trades
+            if len(history) > 500:
+                history = history[-500:]
+            
+            # Save
+            with open(TRADE_HISTORY_FILE, 'w') as f:
+                json.dump(history, f, indent=2)
+            
+            logger.info(f"📝 Recorded trade history: {entry['pair']} {close_reason} profit=${total_profit:.2f}")
+            
+        except Exception as e:
+            logger.error(f"Failed to record trade history: {e}")
+
     async def _check_trade_age(self, position, trade_info: Dict) -> bool:
         """Check if trade is too old and should be closed based on timeframe
         
@@ -994,6 +1265,17 @@ class MT5Trader:
                         trade_info["tp1_profit"] = profit
                         self._save_trades()  # Persist change
                         logger.info(f"🎯 TP1 hit for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
+                        
+                        # Send Telegram notification
+                        try:
+                            await telegram_notifier.send_tp_hit_notification(
+                                trade_info, 
+                                tp_level=1, 
+                                profit=profit,
+                                close_price=current_price
+                            )
+                        except Exception as e:
+                            logger.error(f"Failed to send TP1 notification: {e}")
         
         # TP2 check
         if trade_info["tp1_hit"] and not trade_info["tp2_hit"] and trade_info["tp2"]:
@@ -1012,6 +1294,17 @@ class MT5Trader:
                             trade_info["tp2_profit"] = profit
                             self._save_trades()  # Persist change
                             logger.info(f"🎯 TP2 hit for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
+                            
+                            # Send Telegram notification
+                            try:
+                                await telegram_notifier.send_tp_hit_notification(
+                                    trade_info, 
+                                    tp_level=2, 
+                                    profit=profit,
+                                    close_price=current_price
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to send TP2 notification: {e}")
         
         # TP3 - let it hit the TP set on position (remaining will close automatically)
     
@@ -1308,6 +1601,7 @@ class MT5Trader:
                 await self.check_and_manage_positions()
             except Exception as e:
                 logger.error(f"Position monitor error: {e}")
+                logger.error(f"Traceback: {traceback.format_exc()}")
             
             await asyncio.sleep(5)  # Check every 5 seconds
 

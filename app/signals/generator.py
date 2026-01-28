@@ -170,6 +170,11 @@ class SignalGenerator:
         indicators = compute_all_indicators(df)
         atr = float(indicators['atr14'].iloc[-1]) if 'atr14' in indicators else close * 0.001
         
+        # ====== PAIR TYPE DETECTION ======
+        is_jpy_pair = pair and 'JPY' in pair.upper()
+        is_gold = pair and 'XAU' in pair.upper()
+        is_silver = pair and 'XAG' in pair.upper()
+        
         # Get TP strategy - AUTO mode adapts based on balance
         tp_strategy = getattr(self.settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
         
@@ -183,15 +188,12 @@ class SignalGenerator:
             pro_trader_threshold = getattr(self.settings, 'PRO_TRADER_THRESHOLD', 1000)
             
             if account_size < aggressive_threshold:
-                # Small account: AGGRESSIVE mode - grow fast
                 strategy_mode = 'AGGRESSIVE'
                 logger.debug(f"AUTO mode: AGGRESSIVE (balance ${account_size:.0f} < ${aggressive_threshold})")
             elif account_size >= pro_trader_threshold:
-                # Large account: PRO TRADER mode - protect capital
                 strategy_mode = 'PRO_TRADER'
                 logger.debug(f"AUTO mode: PRO TRADER (balance ${account_size:.0f} >= ${pro_trader_threshold})")
             else:
-                # Mid-range ($500-$1000): HYBRID mode - balanced approach
                 strategy_mode = 'HYBRID'
                 logger.debug(f"AUTO mode: HYBRID (balance ${account_size:.0f}, between thresholds)")
         elif tp_strategy == 'AGGRESSIVE':
@@ -201,23 +203,104 @@ class SignalGenerator:
         else:
             strategy_mode = 'PRO_TRADER'
         
-        # ====== PAIR-SPECIFIC SETTINGS ======
-        # Gold/Silver always use tighter settings due to high ATR
-        if pair == 'XAUUSD':
-            atr_mult = {
-                'M15': 0.8,
-                'M30': 1.0,
-                'H1': 1.2,
-                'H4': 1.5,
-                'D1': 2.0
-            }.get(timeframe, 1.2)
-            rr_ratio = 1.5
+        # ====== MAXIMUM SL LIMITS (adaptive based on strategy mode) ======
+        # AGGRESSIVE: tighter SL for quick trades
+        # HYBRID: moderate SL
+        # PRO_TRADER: wider SL for swing trading
+        
+        if is_jpy_pair:
+            # JPY pairs: 0.01 = 1 pip
+            if strategy_mode == 'AGGRESSIVE':
+                max_sl_distance = {'M15': 0.20, 'M30': 0.35, 'H1': 0.50, 'H4': 0.80, 'D1': 1.20}.get(timeframe, 0.50)
+            elif strategy_mode == 'HYBRID':
+                max_sl_distance = {'M15': 0.25, 'M30': 0.40, 'H1': 0.60, 'H4': 1.00, 'D1': 1.50}.get(timeframe, 0.60)
+            else:  # PRO_TRADER
+                max_sl_distance = {'M15': 0.30, 'M30': 0.50, 'H1': 0.80, 'H4': 1.20, 'D1': 2.00}.get(timeframe, 0.80)
+                
+        elif is_gold:
+            # Gold: $1 = 1 point
+            if strategy_mode == 'AGGRESSIVE':
+                max_sl_distance = {'M15': 3.0, 'M30': 5.0, 'H1': 8.0, 'H4': 12.0, 'D1': 20.0}.get(timeframe, 8.0)
+            elif strategy_mode == 'HYBRID':
+                max_sl_distance = {'M15': 4.0, 'M30': 6.0, 'H1': 10.0, 'H4': 16.0, 'D1': 28.0}.get(timeframe, 10.0)
+            else:  # PRO_TRADER
+                max_sl_distance = {'M15': 5.0, 'M30': 8.0, 'H1': 12.0, 'H4': 20.0, 'D1': 35.0}.get(timeframe, 12.0)
+                
+        elif is_silver:
+            if strategy_mode == 'AGGRESSIVE':
+                max_sl_distance = {'H1': 0.15, 'H4': 0.25, 'D1': 0.40}.get(timeframe, 0.15)
+            elif strategy_mode == 'HYBRID':
+                max_sl_distance = {'H1': 0.20, 'H4': 0.30, 'D1': 0.50}.get(timeframe, 0.20)
+            else:  # PRO_TRADER
+                max_sl_distance = {'H1': 0.25, 'H4': 0.40, 'D1': 0.60}.get(timeframe, 0.25)
+                
+        else:
+            # Regular pairs (EURUSD, GBPUSD, etc): 0.0001 = 1 pip
+            if strategy_mode == 'AGGRESSIVE':
+                max_sl_distance = {'M15': 0.0015, 'M30': 0.0020, 'H1': 0.0030, 'H4': 0.0050, 'D1': 0.0080}.get(timeframe, 0.0030)
+            elif strategy_mode == 'HYBRID':
+                max_sl_distance = {'M15': 0.0018, 'M30': 0.0025, 'H1': 0.0040, 'H4': 0.0065, 'D1': 0.0100}.get(timeframe, 0.0040)
+            else:  # PRO_TRADER
+                max_sl_distance = {'M15': 0.0020, 'M30': 0.0030, 'H1': 0.0050, 'H4': 0.0080, 'D1': 0.0120}.get(timeframe, 0.0050)
+        
+        # ====== PAIR-SPECIFIC ATR MULTIPLIERS & RR RATIOS ======
+        if is_gold:
+            # Gold: ATR multipliers based on strategy mode
+            if strategy_mode == 'AGGRESSIVE':
+                atr_mult = {'M15': 0.6, 'M30': 0.8, 'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(timeframe, 1.0)
+                rr_ratio = 1.3
+            elif strategy_mode == 'HYBRID':
+                atr_mult = {'M15': 0.7, 'M30': 0.9, 'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(timeframe, 1.1)
+                rr_ratio = 1.5
+            else:  # PRO_TRADER
+                atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(timeframe, 1.2)
+                rr_ratio = 1.8
             lookback = {'M15': 10, 'M30': 12, 'H1': 15, 'H4': 20, 'D1': 25}.get(timeframe, 15)
             
-        elif pair == 'XAGUSD':
-            atr_mult = {'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(timeframe, 1.2)
-            rr_ratio = 1.5
+        elif is_silver:
+            if strategy_mode == 'AGGRESSIVE':
+                atr_mult = {'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(timeframe, 1.0)
+                rr_ratio = 1.3
+            elif strategy_mode == 'HYBRID':
+                atr_mult = {'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(timeframe, 1.1)
+                rr_ratio = 1.5
+            else:  # PRO_TRADER
+                atr_mult = {'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(timeframe, 1.2)
+                rr_ratio = 1.8
             lookback = 15
+        
+        elif is_jpy_pair:
+            # ====== JPY PAIRS: Reduced multipliers ======
+            # JPY pairs have large ATR values (1.0-2.0), need tighter multipliers
+            if strategy_mode == 'AGGRESSIVE':
+                atr_mult = {
+                    'M15': 0.6,
+                    'M30': 0.8,
+                    'H1': 1.0,
+                    'H4': 1.2,
+                    'D1': 1.5
+                }.get(timeframe, 1.0)
+                rr_ratio = {'M15': 1.2, 'M30': 1.3, 'H1': 1.5, 'H4': 1.5, 'D1': 1.8}.get(timeframe, 1.5)
+            elif strategy_mode == 'HYBRID':
+                atr_mult = {
+                    'M15': 0.7,
+                    'M30': 0.9,
+                    'H1': 1.1,
+                    'H4': 1.4,
+                    'D1': 1.8
+                }.get(timeframe, 1.1)
+                rr_ratio = {'M15': 1.5, 'M30': 1.6, 'H1': 1.8, 'H4': 1.8, 'D1': 2.0}.get(timeframe, 1.8)
+            else:  # PRO_TRADER
+                atr_mult = {
+                    'M15': 0.8,
+                    'M30': 1.0,
+                    'H1': 1.2,
+                    'H4': 1.5,
+                    'D1': 2.0
+                }.get(timeframe, 1.2)
+                rr_ratio = {'M15': 1.8, 'M30': 1.8, 'H1': 2.0, 'H4': 2.5, 'D1': 3.0}.get(timeframe, 2.0)
+            
+            lookback = {'M15': 10, 'M30': 12, 'H1': 15, 'H4': 18, 'D1': 20}.get(timeframe, 15)
             
         elif strategy_mode == 'AGGRESSIVE':
             # ====== AGGRESSIVE MODE: Tight TP for all pairs ======
@@ -314,6 +397,14 @@ class SignalGenerator:
             sl_swing = recent_low - (atr * 0.5)
             stop_loss = max(sl_atr, sl_swing)
             
+            # ====== CAP SL DISTANCE ======
+            # Prevent excessively wide SL
+            sl_distance = close - stop_loss
+            if sl_distance > max_sl_distance:
+                logger.info(f"⚠️ SL too wide for {pair}: {sl_distance:.5f} -> capped to {max_sl_distance:.5f}")
+                stop_loss = close - max_sl_distance
+                sl_distance = max_sl_distance
+            
             risk = close - stop_loss
             take_profit = close + (risk * rr_ratio)
             
@@ -327,6 +418,14 @@ class SignalGenerator:
             sl_swing = recent_high + (atr * 0.5)
             stop_loss = min(sl_atr, sl_swing)
             
+            # ====== CAP SL DISTANCE ======
+            # Prevent excessively wide SL
+            sl_distance = stop_loss - close
+            if sl_distance > max_sl_distance:
+                logger.info(f"⚠️ SL too wide for {pair}: {sl_distance:.5f} -> capped to {max_sl_distance:.5f}")
+                stop_loss = close + max_sl_distance
+                sl_distance = max_sl_distance
+            
             risk = stop_loss - close
             take_profit = close - (risk * rr_ratio)
             
@@ -336,11 +435,25 @@ class SignalGenerator:
                 {'r': 3.0, 'price': close - (risk * 3), 'size': 0.34}
             ]
         
+        # Log SL/TP calculation for debugging
+        if is_jpy_pair:
+            sl_pips = abs(close - stop_loss) * 100  # JPY: 0.01 = 1 pip
+            tp_pips = abs(close - take_profit) * 100
+        elif is_gold:
+            sl_pips = abs(close - stop_loss) * 10  # Gold: 0.1 = 1 pip
+            tp_pips = abs(close - take_profit) * 10
+        else:
+            sl_pips = abs(close - stop_loss) * 10000  # Regular: 0.0001 = 1 pip
+            tp_pips = abs(close - take_profit) * 10000
+        
+        logger.debug(f"📐 {pair} {timeframe} [{strategy_mode}]: SL={sl_pips:.1f}pips, TP={tp_pips:.1f}pips, RR=1:{rr_ratio}")
+        
         return {
             'stop_loss': round(stop_loss, 5),
             'take_profit': round(take_profit, 5),
             'tp_levels': tp_levels,
-            'risk_pips': abs(close - stop_loss)
+            'risk_pips': abs(close - stop_loss),
+            'strategy_mode': strategy_mode
         }
     
     def _calculate_position_size(self, entry: float, stop_loss: float, pair: str) -> float:
@@ -692,8 +805,10 @@ class SignalGenerator:
         # Get timeframe-specific parameters
         tf_params = self._get_timeframe_params(timeframe)
         
-        # Fetch data with configurable lookback
-        df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=self.settings.LOOKBACK_BARS)
+        # Fetch data with timeframe-optimized lookback
+        from ..config import get_lookback_bars
+        lookback = get_lookback_bars(timeframe)
+        df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=lookback)
         
         if df.empty or len(df) < 100:
             logger.warning(f"Insufficient data for {pair} {timeframe}")

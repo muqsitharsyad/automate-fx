@@ -713,127 +713,135 @@ class MarketMonitor:
     
     async def _signal_monitoring_loop(self):
         """Signal generation loop - runs less frequently to generate new signals"""
-        self.last_check = datetime.now()
-        logger.info("Running signal generation cycle...")
-        
-        # Check if market is open (skip analysis during weekend)
-        if not self._is_market_open():
-            from datetime import timezone
-            now = datetime.now(timezone.utc)
-            logger.info(f"🌙 Market closed (weekend) - {now.strftime('%A %H:%M UTC')} - skipping analysis")
-            return
-        
-        # Sync account size from MT5 (if connected)
-        from app.config import sync_account_size_from_mt5
-        sync_account_size_from_mt5()
-        
-        # Check model status before generating signals
-        from ..ml.trainer import get_outdated_models, retrain_all_models
-        outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
-        
-        # Check if we should block signals until retrained
-        block_signals = getattr(self.settings, 'BLOCK_SIGNALS_IF_OUTDATED', True)
-        
-        if outdated and block_signals:
-            outdated_count = len(outdated)
-            logger.warning(f"🚫 {outdated_count} models outdated - retraining before generating signals")
-            logger.info("ℹ️ Position monitoring (trailing stop, TP, breakeven) tetap berjalan selama training")
+        try:
+            self.last_check = datetime.now()
+            logger.info("Running signal generation cycle...")
             
-            # Check if retrain is already in progress
-            if hasattr(self, '_retrain_in_progress') and self._retrain_in_progress:
-                logger.info("⏳ Retrain already in progress - skipping this signal cycle")
-                return  # Skip signal generation, let position monitoring continue
-            
-            # Retrain in executor (non-blocking for other async tasks)
-            # Position monitoring runs on SEPARATE scheduler job, so it will continue
-            try:
-                import time
-                start_time = time.time()
-                self._retrain_in_progress = True
-                
-                # Run retrain in executor - this doesn't block position monitoring
-                # because position monitoring is a SEPARATE scheduled job
-                loop = asyncio.get_event_loop()
-                await loop.run_in_executor(None, retrain_all_models, False)
-                
-                elapsed = time.time() - start_time
-                logger.success(f"✅ All models retrained in {elapsed:.1f}s - now generating signals")
-                
-            except Exception as e:
-                logger.error(f"❌ Retrain failed: {e} - skipping signal generation this cycle")
+            # Check if market is open (skip analysis during weekend)
+            if not self._is_market_open():
+                from datetime import timezone
+                now = datetime.now(timezone.utc)
+                logger.info(f"🌙 Market closed (weekend) - {now.strftime('%A %H:%M UTC')} - skipping analysis")
                 return
-            finally:
-                self._retrain_in_progress = False
-        elif outdated:
-            outdated_count = len(outdated)
-            logger.warning(f"⚠️ {outdated_count} outdated models (BLOCK_SIGNALS_IF_OUTDATED=false)")
-        
-        # Collect all signals first (in parallel)
-        all_signals = []
-        tasks = []
-        for pair in TRADING_PAIRS:
-            for timeframe in SIGNAL_TIMEFRAMES:
-                tasks.append(self._collect_signal(pair, timeframe))
-        
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        
-        # Filter out exceptions and None values
-        for result in results:
-            if result is not None and not isinstance(result, Exception):
-                all_signals.append(result)
-        
-        # Sort by confidence (highest first) for priority trading
-        actionable_signals = [
-            s for s in all_signals 
-            if s.side not in [SignalSide.NONE, SignalSide.WAIT]
-            and s.confidence >= self.settings.MIN_CONFIDENCE
-        ]
-        actionable_signals.sort(key=lambda x: x.confidence, reverse=True)
-        
-        # ==================== PREVENT CONFLICTING SIGNALS ====================
-        # Take only the HIGHEST confidence signal per PAIR to avoid hedging
-        # If H1 says BUY and H4 says SELL, only take the one with higher confidence
-        best_per_pair = {}
-        for s in actionable_signals:
-            # Normalize pair name (remove suffix)
-            pair_base = s.pair.replace('m', '').replace('M', '').upper()
             
-            if pair_base not in best_per_pair:
-                best_per_pair[pair_base] = s
-                logger.debug(f"📊 Best signal for {pair_base}: {s.timeframe} {s.side.value} ({s.confidence:.2%})")
-            else:
-                existing = best_per_pair[pair_base]
-                # Log skipped conflicting signal
-                if existing.side != s.side:
-                    logger.warning(f"⚠️ Conflicting signal skipped: {s.pair} {s.timeframe} {s.side.value} ({s.confidence:.2%}) "
-                                  f"- keeping {existing.timeframe} {existing.side.value} ({existing.confidence:.2%})")
-                else:
-                    logger.debug(f"⏭️ Lower confidence signal skipped: {s.pair} {s.timeframe} ({s.confidence:.2%})")
-        
-        # Replace actionable_signals with best per pair only
-        actionable_signals = list(best_per_pair.values())
-        # ======================================================================
-        
-        if actionable_signals:
-            logger.info(f"📊 Found {len(actionable_signals)} actionable signals (best per pair), processing...")
+            # Sync account size from MT5 (if connected)
+            from app.config import sync_account_size_from_mt5
+            sync_account_size_from_mt5()
+            
+            # Check model status before generating signals
+            from ..ml.trainer import get_outdated_models, is_any_training_in_progress, get_training_models
+            outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+            
+            # Get list of models currently being trained
+            training_models = get_training_models()
+            training_keys = {m['key'] for m in training_models}
+            
+            # Create set of outdated model keys
+            outdated_keys = {f"{m['pair']}_{m['timeframe']}" for m in outdated}
+            
+            # Check if we should block signals until retrained
+            block_signals = getattr(self.settings, 'BLOCK_SIGNALS_IF_OUTDATED', True)
+            retrain_check_hours = getattr(self.settings, 'RETRAIN_CHECK_INTERVAL_HOURS', 4)
+            
+            if outdated and block_signals:
+                outdated_count = len(outdated)
+                training_count = len(training_models)
+                # Log status but continue - we'll skip outdated/training models during signal collection
+                if training_count > 0:
+                    logger.info(f"⏳ {training_count} models training, {outdated_count} outdated - generating signals for valid models only")
+                elif outdated_count > 0:
+                    logger.warning(f"⚠️ {outdated_count} models outdated - generating signals for valid models only (retrain runs every {retrain_check_hours}h)")
+            
+            # Collect signals for valid models only (skip outdated and training models)
+            all_signals = []
+            tasks = []
+            skipped_count = 0
+            
+            for pair in TRADING_PAIRS:
+                for timeframe in SIGNAL_TIMEFRAMES:
+                    model_key = f"{pair}_{timeframe}"
+                    
+                    # Skip if model is currently training
+                    if model_key in training_keys:
+                        logger.debug(f"⏳ Skipping {pair} {timeframe} - currently training")
+                        skipped_count += 1
+                        continue
+                    
+                    # Skip if model is outdated (and blocking is enabled)
+                    if block_signals and model_key in outdated_keys:
+                        logger.debug(f"⏳ Skipping {pair} {timeframe} - model outdated")
+                        skipped_count += 1
+                        continue
+                    
+                    tasks.append(self._collect_signal(pair, timeframe))
+            
+            if skipped_count > 0:
+                logger.info(f"ℹ️ Skipped {skipped_count} models (outdated/training), processing {len(tasks)} valid models")
+            
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            
+            # Filter out exceptions and None values
+            for result in results:
+                if result is not None and not isinstance(result, Exception):
+                    all_signals.append(result)
+            
+            # Sort by confidence (highest first) for priority trading
+            actionable_signals = [
+                s for s in all_signals 
+                if s.side not in [SignalSide.NONE, SignalSide.WAIT]
+                and s.confidence >= self.settings.MIN_CONFIDENCE
+            ]
+            actionable_signals.sort(key=lambda x: x.confidence, reverse=True)
+            
+            # ==================== PREVENT CONFLICTING SIGNALS ====================
+            # Take only the HIGHEST confidence signal per PAIR to avoid hedging
+            # If H1 says BUY and H4 says SELL, only take the one with higher confidence
+            best_per_pair = {}
             for s in actionable_signals:
-                logger.info(f"   {s.pair} {s.timeframe} {s.side.value}: {s.confidence:.2%}")
-        
-        # Process signals by confidence priority
-        for signal in actionable_signals:
-            await self._process_signal(signal)
-        
-        # Also update last_signals for non-actionable signals (for display)
-        for signal in all_signals:
-            if signal not in actionable_signals:
-                key = f"{signal.pair}_{signal.timeframe}"
-                existing = self.last_signals.get(key)
-                # Don't overwrite valid actionable signals with non-actionable ones
-                if not (existing and existing.notified and existing.side not in [SignalSide.NONE, SignalSide.WAIT]
-                        and existing.valid_until and datetime.now() < existing.valid_until):
-                    self.last_signals[key] = signal
-        
-        logger.info(f"Signal generation cycle complete. Signals today: {self.signals_sent_today}")
+                # Normalize pair name (remove suffix)
+                pair_base = s.pair.replace('m', '').replace('M', '').upper()
+                
+                if pair_base not in best_per_pair:
+                    best_per_pair[pair_base] = s
+                    logger.debug(f"📊 Best signal for {pair_base}: {s.timeframe} {s.side.value} ({s.confidence:.2%})")
+                else:
+                    existing = best_per_pair[pair_base]
+                    # Log skipped conflicting signal
+                    if existing.side != s.side:
+                        logger.warning(f"⚠️ Conflicting signal skipped: {s.pair} {s.timeframe} {s.side.value} ({s.confidence:.2%}) "
+                                      f"- keeping {existing.timeframe} {existing.side.value} ({existing.confidence:.2%})")
+                    else:
+                        logger.debug(f"⏭️ Lower confidence signal skipped: {s.pair} {s.timeframe} ({s.confidence:.2%})")
+            
+            # Replace actionable_signals with best per pair only
+            actionable_signals = list(best_per_pair.values())
+            # ======================================================================
+            
+            if actionable_signals:
+                logger.info(f"📊 Found {len(actionable_signals)} actionable signals (best per pair), processing...")
+                for s in actionable_signals:
+                    logger.info(f"   {s.pair} {s.timeframe} {s.side.value}: {s.confidence:.2%}")
+            
+            # Process signals by confidence priority
+            for signal in actionable_signals:
+                await self._process_signal(signal)
+            
+            # Also update last_signals for non-actionable signals (for display)
+            for signal in all_signals:
+                if signal not in actionable_signals:
+                    key = f"{signal.pair}_{signal.timeframe}"
+                    existing = self.last_signals.get(key)
+                    # Don't overwrite valid actionable signals with non-actionable ones
+                    if not (existing and existing.notified and existing.side not in [SignalSide.NONE, SignalSide.WAIT]
+                            and existing.valid_until and datetime.now() < existing.valid_until):
+                        self.last_signals[key] = signal
+            
+            logger.info(f"Signal generation cycle complete. Signals today: {self.signals_sent_today}")
+            
+        except Exception as e:
+            logger.error(f"Signal monitoring error: {e}")
+            import traceback
+            logger.debug(f"Signal monitoring traceback: {traceback.format_exc()}")
 
     async def _monitoring_loop(self):
         """Legacy monitoring loop - calls both position and signal loops"""
@@ -900,12 +908,14 @@ class MarketMonitor:
         logger.info("Starting scheduled model retraining...")
         
         from ..ml.trainer import train_model
+        from ..config import get_lookback_bars
         
         retrained_count = 0
         for pair in TRADING_PAIRS:
             for timeframe in SIGNAL_TIMEFRAMES:
                 try:
-                    df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=self.settings.LOOKBACK_BARS)
+                    lookback = get_lookback_bars(timeframe)
+                    df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=lookback)
                     if not df.empty:
                         result = train_model(df, pair, timeframe)
                         if 'error' not in result:
@@ -927,9 +937,29 @@ class MarketMonitor:
             import traceback
             logger.error(traceback.format_exc())
     
+    def _train_single_model_sync(self, pair: str, timeframe: str) -> dict:
+        """Train a single model synchronously (to be run in thread pool)"""
+        from ..ml.trainer import train_model
+        from ..data.fetcher import data_fetcher
+        from ..config import get_lookback_bars
+        
+        try:
+            lookback = get_lookback_bars(timeframe)
+            df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=lookback)
+            if df.empty:
+                return {'pair': pair, 'timeframe': timeframe, 'error': 'No data available', 'status': 'failed'}
+            
+            result = train_model(df, pair, timeframe)
+            result['pair'] = pair
+            result['timeframe'] = timeframe
+            return result
+        except Exception as e:
+            return {'pair': pair, 'timeframe': timeframe, 'error': str(e), 'status': 'failed'}
+    
     async def _check_and_retrain_outdated_models(self):
-        """Check for outdated models and retrain them - runs periodically"""
-        from ..ml.trainer import get_outdated_models, train_model, is_training_allowed
+        """Check for outdated models and retrain them - runs in background thread"""
+        from ..ml.trainer import get_outdated_models, is_training_allowed
+        import asyncio
         
         # Check if shutdown is in progress
         if not is_training_allowed():
@@ -943,7 +973,7 @@ class MarketMonitor:
             logger.info("✅ All models are up-to-date")
             return
         
-        logger.warning(f"⚠️ Found {len(outdated)} outdated models, starting retrain...")
+        logger.warning(f"⚠️ Found {len(outdated)} outdated models, starting retrain in background...")
         
         success_count = 0
         fail_count = 0
@@ -965,14 +995,8 @@ class MarketMonitor:
                 logger.info(f"🆕 Training {pair} {timeframe} (no existing model)")
             
             try:
-                df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=self.settings.LOOKBACK_BARS)
-                if df.empty:
-                    logger.warning(f"❌ No data available for {pair} {timeframe}")
-                    fail_count += 1
-                    continue
-                
-                # Train with auto-backtest
-                result = train_model(df, pair, timeframe)
+                # Run training in thread pool so it doesn't block event loop
+                result = await asyncio.to_thread(self._train_single_model_sync, pair, timeframe)
                 
                 # Handle blocked/skipped status (concurrent training or shutdown)
                 if result.get('status') in ['blocked', 'skipped']:
@@ -980,7 +1004,7 @@ class MarketMonitor:
                     skip_count += 1
                     continue
                 
-                if 'error' in result:
+                if 'error' in result and result.get('status') == 'failed':
                     logger.error(f"❌ Training failed for {pair} {timeframe}: {result['error']}")
                     fail_count += 1
                 else:
@@ -992,6 +1016,9 @@ class MarketMonitor:
                     else:
                         logger.warning(f"⚠️ {pair} {timeframe} trained but backtest missing")
                     success_count += 1
+                
+                # Yield to event loop after each model to keep web responsive
+                await asyncio.sleep(0.1)
                     
             except Exception as e:
                 logger.error(f"❌ Error retraining {pair} {timeframe}: {e}")
@@ -1073,8 +1100,14 @@ class MarketMonitor:
             logger.info("✅ All models are up-to-date")
             self._needs_background_retrain = False
         
-        # Create scheduler
-        self.scheduler = AsyncIOScheduler()
+        # Create scheduler with job defaults
+        self.scheduler = AsyncIOScheduler(
+            job_defaults={
+                'coalesce': True,  # Combine multiple pending runs into one
+                'max_instances': 1,  # Only one instance of each job at a time
+                'misfire_grace_time': 60  # Allow 60 seconds grace for misfired jobs
+            }
+        )
         
         # Add position monitoring job (frequent - for trailing stop, breakeven, partial close)
         position_interval = getattr(self.settings, 'POSITION_CHECK_INTERVAL', 30)
@@ -1083,7 +1116,9 @@ class MarketMonitor:
             IntervalTrigger(seconds=position_interval),
             id='monitor_positions',
             name='Position Monitoring',
-            replace_existing=True
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True
         )
         
         # Add signal generation job (less frequent - for new signals)
@@ -1093,18 +1128,27 @@ class MarketMonitor:
             IntervalTrigger(seconds=signal_interval),
             id='monitor_signals',
             name='Signal Generation',
-            replace_existing=True
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=120  # Allow 2 minutes grace for signal job
         )
         
-        # Add retraining job - check every 2 hours for outdated models
-        # This ensures models get retrained soon after they become outdated
+        # Add retraining job - check periodically for outdated models
+        # Use configurable interval (default 4 hours)
+        retrain_check_hours = getattr(self.settings, 'RETRAIN_CHECK_INTERVAL_HOURS', 4)
         self.scheduler.add_job(
             self._check_and_retrain_outdated_models,
-            IntervalTrigger(hours=2),  # Check every 2 hours (more frequent)
+            IntervalTrigger(hours=retrain_check_hours),
             id='retrain_models',
             name='Model Retraining Check',
-            replace_existing=True
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=300  # Allow 5 minutes grace for retrain job
         )
+        
+        logger.info(f"📅 Retrain check scheduled every {retrain_check_hours}h (retrain if model > {self.settings.RETRAIN_INTERVAL_HOURS}h old)")
         
         self.scheduler.start()
         self.is_running = True
