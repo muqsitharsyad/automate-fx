@@ -1054,11 +1054,12 @@
           document.getElementById("risk-correlation-list").textContent = 
             correlations.join(", ");
           
-          // Show warning box
+          // Show warning box with direction info
+          // ⚠️ = same direction (conflict/blocked), ✅ = opposite (hedge/allowed)
           const warningBox = document.getElementById("risk-warnings");
           warningBox.classList.remove("hidden");
           document.getElementById("risk-warning-details").innerHTML = 
-            `<strong>Correlated pairs detected:</strong><br>${correlations.map(c => `• ${c}`).join("<br>")}`;
+            `<strong>Correlated pairs:</strong> <span class="text-xs">(📈Long 📉Short | ⚠️Conflict ✅Hedge)</span><br>${correlations.map(c => `• ${c}`).join("<br>")}`;
         } else {
           document.getElementById("risk-correlation-list").textContent = "None";
           document.getElementById("risk-warnings").classList.add("hidden");
@@ -1104,8 +1105,10 @@
         if (warnings.length > 0) {
           warningBox.classList.remove("hidden");
           const existingWarnings = document.getElementById("risk-warning-details").innerHTML;
+          // Show correlation info with direction context
+          // ⚠️ = same direction (conflict), ✅ = opposite (hedge)
           const correlationWarnings = correlations.length > 0 ? 
-            `<strong>Correlated pairs detected:</strong><br>${correlations.map(c => `• ${c}`).join("<br>")}<br>` : '';
+            `<strong>Correlated pairs:</strong> <span class="text-xs">(📈Long 📉Short | ⚠️Conflict ✅Hedge)</span><br>${correlations.map(c => `• ${c}`).join("<br>")}<br>` : '';
           document.getElementById("risk-warning-details").innerHTML = correlationWarnings + warnings.join("<br>");
         } else if (correlations.length === 0) {
           warningBox.classList.add("hidden");

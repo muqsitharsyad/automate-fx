@@ -47,6 +47,7 @@ class MT5Trader:
         self.magic_number = 202601  # Unique ID for our trades
         self._position_monitor_task = None
         self._running = False
+        self._aged_trade_log_times: Dict[int, datetime] = {}  # Track last log time per ticket
         
         # TP distribution (33%, 33%, 34%)
         self.tp_distribution = [0.33, 0.33, 0.34]
@@ -826,6 +827,10 @@ class MT5Trader:
         if not self.connected:
             return
         
+        # Skip during weekend - market is closed, no trading operations needed
+        if not self._is_market_open():
+            return
+        
         # First, check for closed positions (SL/TP3 hit by broker)
         await self._check_closed_positions()
         
@@ -910,10 +915,19 @@ class MT5Trader:
             # Send notification based on close reason
             try:
                 if close_reason == "SL":
+                    # For SL hit, use the SL price if close_price looks invalid
+                    sl_price = trade_info.get('stop_loss', 0)
+                    entry_price = trade_info.get('entry_price', 0)
+                    # Validate close_price - should be within 10% of entry price
+                    if close_price and entry_price and abs(close_price - entry_price) / entry_price > 0.10:
+                        # close_price is way off, use SL price instead
+                        logger.warning(f"Invalid close_price {close_price}, using SL price {sl_price}")
+                        close_price = sl_price if sl_price else entry_price
+                    
                     await telegram_notifier.send_sl_hit_notification(
                         trade_info,
-                        loss=abs(final_profit),
-                        close_price=close_price
+                        loss=-abs(final_profit),  # Pass as negative
+                        close_price=close_price if close_price else sl_price
                     )
                 elif close_reason == "TP3":
                     await telegram_notifier.send_tp_hit_notification(
@@ -939,6 +953,9 @@ class MT5Trader:
                 if ticket in self._trades:
                     del self._trades[ticket]
                     self._save_trades()
+                # Clean up aged trade log tracking
+                if ticket in self._aged_trade_log_times:
+                    del self._aged_trade_log_times[ticket]
             except Exception as e:
                 logger.error(f"Error removing ticket {ticket} from trades: {e}")
     
@@ -966,18 +983,22 @@ class MT5Trader:
                     if deal.type != entry_type and deal.entry == 1:  # entry=1 means out (close)
                         close_price = deal.price
             
-            # Also get profit from partial closes that were tracked
+            # Also get profit from partial closes that were tracked (for logging only)
             realized_profit = trade_info.get("realized_profit", 0)
             tp1_profit = trade_info.get("tp1_profit", 0)
             tp2_profit = trade_info.get("tp2_profit", 0)
             
-            # Total profit = deals profit (may include partials) or use tracked partials
-            # If deals_profit is 0, use the tracked values
+            # IMPORTANT: deals_profit already includes ALL deals for this position
+            # (including partial closes), so it's already the NET TOTAL
+            # We use deals_profit directly, NOT add realized_profit again
             if deals_profit == 0 and (realized_profit > 0 or tp1_profit > 0 or tp2_profit > 0):
-                # Use tracked partial profits
-                total_profit = realized_profit if realized_profit else (tp1_profit + tp2_profit)
+                # MT5 didn't return deals, use tracked partial profits as fallback
+                # This is ONLY for fallback when MT5 history is unavailable
+                net_profit = realized_profit if realized_profit else (tp1_profit + tp2_profit)
+                logger.warning(f"MT5 deals returned 0 profit, using tracked partials: ${net_profit:.2f}")
             else:
-                total_profit = deals_profit
+                # Use MT5 deals profit directly (already net of all deals)
+                net_profit = deals_profit
             
             # Try to get close price from the last known position data if still 0
             if close_price == trade_info.get("entry_price", 0):
@@ -995,22 +1016,22 @@ class MT5Trader:
             tp3 = trade_info.get("tp3", 0)
             is_buy = trade_info.get("side") == "buy"
             
-            if total_profit < 0:
-                return ("SL", total_profit, close_price)
+            if net_profit < 0:
+                return ("SL", net_profit, close_price)
             
             # Check if TP3 was hit based on price
             if tp3 and close_price:
                 if (is_buy and close_price >= tp3 * 0.999) or (not is_buy and close_price <= tp3 * 1.001):
-                    return ("TP3", total_profit, close_price)
+                    return ("TP3", net_profit, close_price)
             
             # If TP1 and TP2 were both hit, likely TP3 or full exit
             if tp1_hit and tp2_hit:
-                return ("TP3", total_profit, close_price)
+                return ("TP3", net_profit, close_price)
             
-            if total_profit > 0:
-                return ("PROFIT", total_profit, close_price)
+            if net_profit > 0:
+                return ("PROFIT", net_profit, close_price)
             
-            return ("CLOSED", total_profit, close_price)
+            return ("CLOSED", net_profit, close_price)
                 
         except Exception as e:
             logger.error(f"Error getting close info for ticket {ticket}: {e}")
@@ -1022,11 +1043,14 @@ class MT5Trader:
                               final_profit: float, close_price: float):
         """Record completed trade to history file"""
         try:
-            # Calculate total realized profit (partial closes + final)
-            realized_from_partials = trade_info.get("realized_profit", 0)
+            # final_profit from _get_close_info already contains NET profit from MT5 deals
+            # which includes partial closes + final close
+            # So we just use final_profit directly - NO double-counting
             tp1_profit = trade_info.get("tp1_profit", 0)
             tp2_profit = trade_info.get("tp2_profit", 0)
-            total_profit = realized_from_partials + final_profit
+            
+            # total_profit = final_profit from MT5 (already net)
+            total_profit = final_profit
             
             entry = {
                 "ticket": ticket,
@@ -1077,6 +1101,36 @@ class MT5Trader:
         except Exception as e:
             logger.error(f"Failed to record trade history: {e}")
 
+    def _is_market_open(self) -> bool:
+        """Check if forex market is open
+        
+        Forex market hours (UTC):
+        - Opens: Sunday 10 PM UTC
+        - Closes: Friday 10 PM UTC
+        
+        Returns False during weekend closure.
+        """
+        from datetime import timezone
+        now = datetime.now(timezone.utc)
+        weekday = now.weekday()  # 0=Monday, 6=Sunday
+        hour = now.hour
+        
+        # Market is CLOSED:
+        # - All day Saturday (weekday=5)
+        # - Sunday before 10 PM UTC (weekday=6, hour < 22)
+        # - Friday after 10 PM UTC (weekday=4, hour >= 22)
+        
+        if weekday == 5:  # Saturday - fully closed
+            return False
+        
+        if weekday == 6 and hour < 22:  # Sunday before 10 PM UTC
+            return False
+        
+        if weekday == 4 and hour >= 22:  # Friday after 10 PM UTC
+            return False
+        
+        return True
+
     async def _check_trade_age(self, position, trade_info: Dict) -> bool:
         """Check if trade is too old and should be closed based on timeframe
         
@@ -1090,6 +1144,10 @@ class MT5Trader:
         
         Returns True if trade was closed, False otherwise
         """
+        # Skip during weekend - market is closed
+        if not self._is_market_open():
+            return False
+        
         # Get timeframe from signal_id or trade info
         signal_id = trade_info.get('signal_id', '')
         timeframe = trade_info.get('timeframe', '')
@@ -1127,12 +1185,18 @@ class MT5Trader:
         if age_hours > max_age_hours:
             symbol = position.symbol
             profit = position.profit
+            ticket = position.ticket
             
             # Pro Trader Strategy: Only close if in profit
             # Let SL handle losses - it's there for a reason
             if profit <= 0:
-                logger.info(f"⏰ Trade {symbol} ({tf_label}) aged {age_hours:.1f}h but in loss (${profit:.2f}). "
-                           f"Keeping open - let SL do its job.")
+                # Only log once per hour to avoid spam (position check runs every 5 sec)
+                now = datetime.now()
+                last_log = self._aged_trade_log_times.get(ticket)
+                if last_log is None or (now - last_log).total_seconds() >= 3600:
+                    self._aged_trade_log_times[ticket] = now
+                    logger.info(f"⏰ Trade {symbol} ({tf_label}) aged {age_hours:.1f}h but in loss (${profit:.2f}). "
+                               f"Keeping open - let SL do its job.")
                 return False
             
             logger.info(f"⏰ Trade {symbol} ({tf_label}) aged {age_hours:.1f}h with profit ${profit:.2f}. "
@@ -1158,6 +1222,9 @@ class MT5Trader:
                 if position.ticket in self._trades:
                     del self._trades[position.ticket]
                     self._save_trades()
+                # Clean up aged trade log tracking
+                if position.ticket in self._aged_trade_log_times:
+                    del self._aged_trade_log_times[position.ticket]
                 
                 return True
             else:
@@ -1603,7 +1670,11 @@ class MT5Trader:
                 logger.error(f"Position monitor error: {e}")
                 logger.error(f"Traceback: {traceback.format_exc()}")
             
-            await asyncio.sleep(5)  # Check every 5 seconds
+            # Sleep longer during weekend to save resources
+            if self._is_market_open():
+                await asyncio.sleep(5)  # Check every 5 seconds during market hours
+            else:
+                await asyncio.sleep(300)  # Check every 5 minutes during weekend
 
 
 # Global instance

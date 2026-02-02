@@ -37,6 +37,8 @@ class MarketMonitor:
         self._signal_cooldown: Dict[str, datetime] = {}
         self._daily_reset_date: Optional[datetime] = None
         self._needs_background_retrain = False  # Flag for background retrain
+        self._weekend_skipped_retrain = False  # Flag: retrain skipped during weekend
+        self._was_market_closed = False  # Track market state for transition detection
         
         # Load persisted signals on init
         self._load_active_signals()
@@ -429,8 +431,12 @@ class MarketMonitor:
             logger.error(f"Error calculating daily risk exposure: {e}")
             return 0.0
     
-    def _check_correlation_conflict(self, pair: str) -> bool:
-        """Check if trading this pair would conflict with existing correlated positions"""
+    def _check_correlation_conflict(self, pair: str, signal_side: str = None) -> bool:
+        """Check if trading this pair would conflict with existing correlated positions
+        
+        Only blocks if signal direction is SAME as existing position (double exposure).
+        Opposite directions are allowed (natural hedge).
+        """
         try:
             if not mt5_trader.connected:
                 return False
@@ -444,13 +450,22 @@ class MarketMonitor:
             if not correlated:
                 return False  # No correlation conflicts
             
-            # Check if any open position is on a correlated pair
-            open_pairs = [pos.get('symbol', '').replace('m', '').replace('.s', '').replace('pro', '') for pos in positions]
-            
-            for open_pair in open_pairs:
+            # Check if any open position is on a correlated pair with SAME direction
+            for pos in positions:
+                open_pair = pos.get('symbol', '').replace('m', '').replace('.s', '').replace('pro', '').upper()
+                
                 if open_pair in correlated:
-                    logger.info(f"⚠️ Correlation conflict: {pair} correlates with open position {open_pair}")
-                    return True
+                    # Get position direction
+                    pos_type = pos.get('type', '')
+                    pos_direction = 'long' if pos_type in [0, 'buy', 'BUY'] else 'short'
+                    
+                    # Only conflict if SAME direction (double exposure)
+                    if signal_side and signal_side.lower() == pos_direction:
+                        logger.info(f"⚠️ Correlation conflict: {pair} {signal_side.upper()} correlates with {open_pair} {pos_direction.upper()} (same direction)")
+                        return True
+                    else:
+                        # Opposite direction = natural hedge, allow it
+                        logger.debug(f"✅ No conflict: {pair} {signal_side.upper() if signal_side else '?'} vs {open_pair} {pos_direction.upper()} (opposite = hedge)")
             
             return False
             
@@ -614,9 +629,9 @@ class MarketMonitor:
             logger.info(f"🛑 Max daily risk reached ({daily_risk:.2f}%/{max_risk}%) [{limits['strategy_mode']}]")
             return False
         
-        # Check correlation conflicts
-        if self._check_correlation_conflict(signal.pair):
-            logger.info(f"🛑 Correlation conflict detected for {signal.pair}")
+        # Check correlation conflicts (only same direction = double exposure)
+        if self._check_correlation_conflict(signal.pair, signal.side.value):
+            logger.info(f"🛑 Correlation conflict detected for {signal.pair} (same direction as correlated pair)")
             return False
         
         logger.info(f"✅ Signal approved for sending: {signal.pair} {signal.timeframe} {signal.side.value} ({signal.confidence:.2%})")
@@ -703,6 +718,10 @@ class MarketMonitor:
             if not self.settings.MT5_AUTO_TRADE or not mt5_trader.connected:
                 return
             
+            # Skip during weekend - market is closed, save resources
+            if not self._is_market_open():
+                return
+            
             # Manage open positions (trailing stop, breakeven, partial close, trade age)
             await mt5_trader.check_and_manage_positions()
             
@@ -713,6 +732,8 @@ class MarketMonitor:
     
     async def _signal_monitoring_loop(self):
         """Signal generation loop - runs less frequently to generate new signals"""
+        import asyncio  # Import at function start to ensure availability
+        
         try:
             self.last_check = datetime.now()
             logger.info("Running signal generation cycle...")
@@ -722,7 +743,19 @@ class MarketMonitor:
                 from datetime import timezone
                 now = datetime.now(timezone.utc)
                 logger.info(f"🌙 Market closed (weekend) - {now.strftime('%A %H:%M UTC')} - skipping analysis")
+                self._was_market_closed = True
                 return
+            
+            # Check if market just opened (transition from weekend)
+            if self._was_market_closed and self._weekend_skipped_retrain:
+                logger.info("🌅 Market just opened after weekend! Triggering immediate model retrain check...")
+                self._was_market_closed = False
+                self._weekend_skipped_retrain = False
+                # Run retrain in background
+                asyncio.create_task(self._check_and_retrain_outdated_models())
+            elif self._was_market_closed:
+                self._was_market_closed = False
+                logger.info("🌅 Market just opened after weekend")
             
             # Sync account size from MT5 (if connected)
             from app.config import sync_account_size_from_mt5
@@ -964,6 +997,15 @@ class MarketMonitor:
         # Check if shutdown is in progress
         if not is_training_allowed():
             logger.warning("🛑 Skipping retrain check - shutdown in progress")
+            return
+        
+        # Skip during weekend - no new candle data, save resources
+        # Will auto-retrain when market opens
+        if not self._is_market_open():
+            from datetime import timezone
+            now = datetime.now(timezone.utc)
+            logger.info(f"🌙 Market closed (weekend) - {now.strftime('%A %H:%M UTC')} - skipping retrain (no new data)")
+            self._weekend_skipped_retrain = True  # Flag to retrain when market opens
             return
         
         logger.info(f"🔍 Checking for outdated models (max age: {self.settings.RETRAIN_INTERVAL_HOURS}h)...")
@@ -1223,20 +1265,38 @@ class MarketMonitor:
         open_positions = self._get_open_positions_count()
         daily_risk = self._get_daily_risk_exposure()
         
-        # Get correlation warnings
+        # Get correlation warnings with direction info
         warnings = []
         if mt5_trader.connected:
             positions = mt5_trader.get_open_positions()
             if positions:
-                open_pairs = set(pos.get('symbol', '').replace('m', '').replace('.s', '').replace('pro', '') for pos in positions)
+                # Build pair -> direction map
+                pair_directions = {}
+                for pos in positions:
+                    pair_name = pos.get('symbol', '').replace('m', '').replace('.s', '').replace('pro', '').upper()
+                    pos_type = pos.get('type', '')
+                    direction = '📈' if pos_type in [0, 'buy', 'BUY'] else '📉'  # 📈=LONG, 📉=SHORT
+                    pair_directions[pair_name] = direction
+                
+                open_pairs = set(pair_directions.keys())
+                seen = set()
                 for pair in open_pairs:
                     correlated = CORRELATED_PAIRS.get(pair, [])
                     for other_pair in open_pairs:
                         if other_pair != pair and other_pair in correlated:
-                            warnings.append(f"{pair} ↔️ {other_pair}")
+                            # Create unique key to avoid duplicates
+                            key = tuple(sorted([pair, other_pair]))
+                            if key not in seen:
+                                seen.add(key)
+                                dir1 = pair_directions.get(pair, '?')
+                                dir2 = pair_directions.get(other_pair, '?')
+                                # Same direction = ⚠️ conflict, opposite = ✅ hedge
+                                if dir1 == dir2:
+                                    warnings.append(f"{pair} {dir1} ⚠️ {other_pair} {dir2}")
+                                else:
+                                    warnings.append(f"{pair} {dir1} ✅ {other_pair} {dir2}")
         
-        # Remove duplicates
-        warnings = list(set(warnings))
+        # warnings already deduplicated via 'seen' set
         
         # Get adaptive limits based on strategy mode
         limits = self._get_effective_limits()

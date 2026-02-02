@@ -353,7 +353,12 @@ _Min confidence: {confidence:.0%}_
         tp3_status = "✅" if trade_info.get('tp3_hit', False) or tp_level >= 3 else "⏳"
         
         # Calculate total realized profit
-        total_realized = trade_info.get('realized_profit', 0) + profit
+        # For TP1/TP2 partial close: profit is incremental, add to realized
+        # For TP3 final close: profit is NET from MT5 (already includes all partials)
+        if tp_level == 3:
+            total_realized = profit  # Already NET from MT5
+        else:
+            total_realized = trade_info.get('realized_profit', 0) + profit
         
         # Pre-format TP values
         tp1_str = f"{tp1:.{decimals}f}" if tp1 else "-"
@@ -403,9 +408,11 @@ _Min confidence: {confidence:.0%}_
         if trade_info.get('tp2_hit', False):
             tp_hits.append("TP2")
         
-        # Calculate net result (realized profit from partials - loss)
+        # loss parameter is now the NET profit from MT5 (already includes partial closes)
+        # So we just use it directly, no need to add realized_profit
         realized = trade_info.get('realized_profit', 0)
-        net_result = realized + loss  # loss is negative
+        # net_result = loss directly (already NET from MT5 deals)
+        net_result = loss  # Already includes realized profit from partials
         
         result_emoji = "🔴" if net_result < 0 else "🟢"
         result_text = f"-${abs(net_result):.2f}" if net_result < 0 else f"+${net_result:.2f}"
@@ -447,9 +454,10 @@ _Min confidence: {confidence:.0%}_
         if 'XAU' in pair.upper() or 'XAG' in pair.upper():
             decimals = 2
         
-        # Calculate net result
+        # profit is now NET from MT5 (already includes partial closes)
+        # Just use it directly, no need to add realized_profit
         realized = trade_info.get('realized_profit', 0)
-        net_result = realized + profit
+        net_result = profit  # Already NET from MT5 deals
         
         result_emoji = "🔴" if net_result < 0 else "🟢"
         result_text = f"-${abs(net_result):.2f}" if net_result < 0 else f"+${net_result:.2f}"

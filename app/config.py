@@ -275,8 +275,10 @@ def cleanup_old_logs(max_age_days: int = 3) -> int:
     """
     deleted_count = 0
     cutoff_date = datetime.now() - timedelta(days=max_age_days)
+    cutoff_date_errors = datetime.now() - timedelta(days=7)  # Error logs kept 7 days
     
     try:
+        # Clean up app logs (3 days retention)
         for log_file in LOGS_DIR.glob("app_*.log"):
             # Get file modification time
             file_mtime = datetime.fromtimestamp(log_file.stat().st_mtime)
@@ -286,8 +288,17 @@ def cleanup_old_logs(max_age_days: int = 3) -> int:
                 deleted_count += 1
                 logger.debug(f"Deleted old log: {log_file.name}")
         
+        # Clean up error logs (7 days retention)
+        for log_file in LOGS_DIR.glob("errors_*.log"):
+            file_mtime = datetime.fromtimestamp(log_file.stat().st_mtime)
+            
+            if file_mtime < cutoff_date_errors:
+                log_file.unlink()
+                deleted_count += 1
+                logger.debug(f"Deleted old error log: {log_file.name}")
+        
         if deleted_count > 0:
-            logger.info(f"🗑️ Cleaned up {deleted_count} old log files (older than {max_age_days} days)")
+            logger.info(f"🗑️ Cleaned up {deleted_count} old log files (app: {max_age_days}d, errors: 7d)")
         
         return deleted_count
     except Exception as e:

@@ -1117,7 +1117,7 @@ def check_model_needs_retraining(pair: str, timeframe: str, max_age_hours: int =
 
 
 def get_outdated_models(max_age_hours: int = 6) -> list:
-    """Get list of models that need retraining"""
+    """Get list of models that need retraining, sorted by age (oldest first)"""
     from ..config import TRADING_PAIRS, SIGNAL_TIMEFRAMES
     
     outdated = []
@@ -1132,6 +1132,11 @@ def get_outdated_models(max_age_hours: int = 6) -> list:
                     'age_hours': age if age != float('inf') else None,
                     'trained_at': trainer.trained_at
                 })
+    
+    # Sort by age (oldest first) - prioritize most outdated models
+    # Models with no age (None) get sorted last (they're new/missing, not outdated)
+    outdated.sort(key=lambda x: (x['age_hours'] is None, -(x['age_hours'] or 0)))
+    
     return outdated
 
 
