@@ -1,9 +1,10 @@
 """
 Model Training Module - Train ensemble ML models
 """
+import math
 import pandas as pd
 import numpy as np
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Tuple, Optional, List
 from datetime import datetime
 from pathlib import Path
 import joblib
@@ -12,6 +13,20 @@ import atexit
 import warnings
 from loguru import logger
 
+
+def _sanitize_float(value, default=None):
+    """Sanitize float values for JSON serialization (NaN/Inf not allowed)"""
+    if value is None:
+        return default
+    try:
+        if isinstance(value, (float, np.floating)):
+            if math.isnan(value) or math.isinf(value):
+                return default
+    except (TypeError, ValueError):
+        return default
+    return value
+
+
 # Suppress joblib/loky worker warnings (common on Windows with parallel processing)
 warnings.filterwarnings('ignore', message='A worker stopped while some jobs were given to the executor')
 
@@ -19,6 +34,7 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, classification_report
 from sklearn.ensemble import RandomForestClassifier, VotingClassifier
+from sklearn.feature_selection import SelectFromModel, mutual_info_classif
 from xgboost import XGBClassifier
 
 try:
@@ -45,6 +61,9 @@ from ..config import MODELS_DIR
 _training_lock = threading.RLock()
 _model_locks: Dict[str, threading.Lock] = {}
 _is_shutting_down = False
+
+# Epoch counter - increments each time a model finishes training (for UI refresh detection)
+_retrain_epoch: int = 0
 
 def _on_shutdown():
     """Mark shutdown to prevent new training tasks"""
@@ -113,9 +132,16 @@ def mark_training_started(pair: str, timeframe: str):
 
 def mark_training_finished(pair: str, timeframe: str):
     """Remove training start time when finished"""
+    global _retrain_epoch
     key = f"{pair}_{timeframe}"
     if key in _training_start_times:
         del _training_start_times[key]
+    _retrain_epoch += 1
+
+
+def get_retrain_epoch() -> int:
+    """Get current retrain epoch counter (increments each time a model finishes training)"""
+    return _retrain_epoch
 
 
 class EnsembleTrainer:
@@ -160,11 +186,22 @@ class EnsembleTrainer:
         }
     
     def _create_base_models(self) -> Dict[str, Any]:
-        """Create base models for ensemble"""
+        """Create base models for ensemble with optimized hyperparameters
+        
+        Key optimizations for better accuracy:
+        - Lower learning rate with more estimators = better generalization
+        - Moderate max_depth to prevent overfitting
+        - L1/L2 regularization to reduce noise
+        - Balanced class weights for imbalanced data
+        """
         config = self._get_training_config()
         n_jobs = config['n_jobs']
-        n_estimators = config['n_estimators']
+        base_estimators = config['n_estimators']
         max_depth = config['max_depth']
+        
+        # For better accuracy: more trees with lower learning rate
+        n_estimators = max(base_estimators, 150)
+        learning_rate = 0.05  # Slower learning = better generalization
         
         # XGBoost uses nthread, others use n_jobs
         xgb_threads = n_jobs if n_jobs > 0 else None  # None = auto for XGB
@@ -173,19 +210,28 @@ class EnsembleTrainer:
             'xgb': XGBClassifier(
                 n_estimators=n_estimators,
                 max_depth=max_depth,
-                learning_rate=0.1,
+                learning_rate=learning_rate,
                 objective='multi:softprob',
                 eval_metric='mlogloss',
                 use_label_encoder=False,
                 random_state=42,
-                n_jobs=xgb_threads
+                n_jobs=xgb_threads,
+                # Regularization to prevent overfitting
+                reg_alpha=0.1,  # L1 regularization
+                reg_lambda=1.0,  # L2 regularization
+                min_child_weight=3,  # Minimum sum of instance weight
+                subsample=0.8,  # Use 80% of data per tree
+                colsample_bytree=0.8,  # Use 80% of features per tree
             ),
             'rf': RandomForestClassifier(
                 n_estimators=n_estimators,
-                max_depth=max_depth + 4,  # RF can benefit from deeper trees
+                max_depth=max_depth + 2,  # RF benefits from deeper trees
                 class_weight='balanced',
                 random_state=42,
-                n_jobs=n_jobs
+                n_jobs=n_jobs,
+                min_samples_split=5,  # Require more samples to split
+                min_samples_leaf=3,   # Require more samples per leaf
+                max_features='sqrt',  # Use sqrt of features
             )
         }
         
@@ -193,11 +239,17 @@ class EnsembleTrainer:
             models['lgbm'] = LGBMClassifier(
                 n_estimators=n_estimators,
                 max_depth=max_depth,
-                learning_rate=0.1,
+                learning_rate=learning_rate,
                 class_weight='balanced',
                 random_state=42,
                 n_jobs=n_jobs,
-                verbose=-1
+                verbose=-1,
+                # Regularization
+                reg_alpha=0.1,
+                reg_lambda=1.0,
+                min_child_samples=10,
+                subsample=0.8,
+                colsample_bytree=0.8,
             )
         
         if HAS_CATBOOST:
@@ -205,16 +257,76 @@ class EnsembleTrainer:
             cat_threads = None if n_jobs == -1 else max(1, n_jobs)
             models['catboost'] = CatBoostClassifier(
                 iterations=n_estimators,
-                depth=min(max_depth, 10),  # CatBoost max depth is 16, but 10 is usually enough
-                learning_rate=0.1,
+                depth=min(max_depth, 8),  # CatBoost works well with shallower trees
+                learning_rate=learning_rate,
                 loss_function='MultiClass',
                 random_state=42,
-                logging_level='Silent',  # Suppress all CatBoost logging to prevent I/O errors
-                allow_writing_files=False,  # Don't write training files
-                thread_count=cat_threads
+                logging_level='Silent',
+                allow_writing_files=False,
+                thread_count=cat_threads,
+                # Regularization (use bootstrap_type instead of subsample)
+                l2_leaf_reg=3.0,
+                bootstrap_type='Bernoulli',
+                subsample=0.8,
             )
         
         return models
+    
+    def _select_features(self, X: pd.DataFrame, y: np.ndarray, max_features: int = 50) -> List[str]:
+        """Select most important features using mutual information + RF importance
+        
+        Feature selection reduces noise and improves model generalization.
+        Uses a combination of:
+        1. Mutual information for non-linear relationships
+        2. Random Forest importance for tree-based prediction
+        
+        Args:
+            X: Feature DataFrame
+            y: Labels array
+            max_features: Maximum number of features to keep
+            
+        Returns:
+            List of selected feature names
+        """
+        if len(X.columns) <= max_features:
+            return X.columns.tolist()
+        
+        logger.info(f"Selecting top {max_features} features from {len(X.columns)}...")
+        
+        # Scale for MI calculation
+        X_scaled = self.scaler.fit_transform(X)
+        
+        try:
+            # 1. Mutual Information scores
+            mi_scores = mutual_info_classif(X_scaled, y, random_state=42, n_neighbors=5)
+            mi_ranking = dict(zip(X.columns, mi_scores))
+            
+            # 2. Random Forest importance
+            rf_temp = RandomForestClassifier(n_estimators=50, max_depth=6, random_state=42, n_jobs=1)
+            rf_temp.fit(X_scaled, y)
+            rf_importance = dict(zip(X.columns, rf_temp.feature_importances_))
+            
+            # 3. Combine scores (normalized)
+            mi_max = max(mi_scores) if max(mi_scores) > 0 else 1
+            rf_max = max(rf_temp.feature_importances_) if max(rf_temp.feature_importances_) > 0 else 1
+            
+            combined_scores = {}
+            for col in X.columns:
+                # Normalize and combine (50% MI, 50% RF)
+                mi_norm = mi_ranking[col] / mi_max
+                rf_norm = rf_importance[col] / rf_max
+                combined_scores[col] = 0.5 * mi_norm + 0.5 * rf_norm
+            
+            # Sort by combined score and select top features
+            sorted_features = sorted(combined_scores.items(), key=lambda x: x[1], reverse=True)
+            selected = [f[0] for f in sorted_features[:max_features]]
+            
+            logger.info(f"Selected {len(selected)} features. Top 5: {selected[:5]}")
+            return selected
+            
+        except Exception as e:
+            logger.warning(f"Feature selection failed: {e}. Using all features.")
+            return X.columns.tolist()
     
     def _get_timeframe_params(self, timeframe: str) -> tuple:
         """Get optimal n_bars and threshold based on timeframe
@@ -223,20 +335,20 @@ class EnsembleTrainer:
         - Shorter timeframes: faster signals, smaller moves
         - Longer timeframes: slower signals, larger moves needed
         
-        Threshold lowered slightly to detect more valid signals:
-        - Too high = miss good signals (low frequency)
-        - Too low = false signals (low accuracy)
+        Threshold optimized to reduce neutral labels while maintaining accuracy:
+        - Using ATR-relative approach in labels now
+        - These thresholds are fallback for simple threshold method
         
         Returns: (n_bars, threshold)
         """
         params = {
-            'M15': (4, 0.0006),   # 4 candles = 1 hour, 0.06% threshold
-            'M30': (4, 0.0008),   # 4 candles = 2 hours, 0.08% threshold
-            'H1':  (4, 0.001),    # 4 candles = 4 hours, 0.1% threshold (was 0.15%)
-            'H4':  (3, 0.0015),   # 3 candles = 12 hours, 0.15% threshold (was 0.2%)
-            'D1':  (2, 0.003),    # 2 candles = 2 days, 0.3% threshold (was 0.4%)
+            'M15': (6, 0.0004),   # 6 candles = 1.5 hours, 0.04% threshold
+            'M30': (5, 0.0005),   # 5 candles = 2.5 hours, 0.05% threshold
+            'H1':  (5, 0.0008),   # 5 candles = 5 hours, 0.08% threshold (reduced neutral)
+            'H4':  (4, 0.0012),   # 4 candles = 16 hours, 0.12% threshold
+            'D1':  (3, 0.002),    # 3 candles = 3 days, 0.2% threshold
         }
-        return params.get(timeframe, (4, 0.001))
+        return params.get(timeframe, (5, 0.0008))
     
     def train(self, df: pd.DataFrame, pair: str, timeframe: str, n_bars: int = None) -> Dict[str, Any]:
         """
@@ -267,16 +379,24 @@ class EnsembleTrainer:
             logger.warning(f"Insufficient data for training: {len(X)} samples")
             return {'error': 'Insufficient data'}
         
+        # Convert labels to int for sklearn BEFORE feature selection
+        y_mapped = y.map({1: 2, 0: 1, -1: 0}).values  # -1->0, 0->1, 1->2
+        
+        # ========== FEATURE SELECTION ==========
+        # Select most important features to reduce noise and improve generalization
+        max_features = min(60, len(X.columns))  # Keep at most 60 features
+        selected_features = self._select_features(X, y_mapped, max_features=max_features)
+        X = X[selected_features]
+        
         self.feature_columns = X.columns.tolist()
+        logger.info(f"Training with {len(self.feature_columns)} selected features")
         
         # Scale features
         X_scaled = self.scaler.fit_transform(X)
         
-        # Convert labels to int for sklearn
-        y_mapped = y.map({1: 2, 0: 1, -1: 0}).values  # -1->0, 0->1, 1->2
-        
-        # Time series cross-validation
-        tscv = TimeSeriesSplit(n_splits=5)
+        # ========== STRATIFIED TIME SERIES CV ==========
+        # More CV splits for better estimate, with gap to prevent leakage
+        tscv = TimeSeriesSplit(n_splits=7, gap=2)  # 7 folds with 2-bar gap
         
         # Create and train base models
         base_models = self._create_base_models()
@@ -287,13 +407,19 @@ class EnsembleTrainer:
             logger.info(f"Training {name} model...")
             
             cv_scores = []
+            cv_precisions = []
+            cv_f1s = []
+            
             for train_idx, val_idx in tscv.split(X_scaled):
                 X_train, X_val = X_scaled[train_idx], X_scaled[val_idx]
                 y_train, y_val = y_mapped[train_idx], y_mapped[val_idx]
                 
                 model.fit(X_train, y_train)
                 val_pred = model.predict(X_val)
+                
                 cv_scores.append(accuracy_score(y_val, val_pred))
+                cv_precisions.append(precision_score(y_val, val_pred, average='weighted', zero_division=0))
+                cv_f1s.append(f1_score(y_val, val_pred, average='weighted', zero_division=0))
             
             # Train on full data
             model.fit(X_scaled, y_mapped)
@@ -304,13 +430,15 @@ class EnsembleTrainer:
             all_metrics[name] = {
                 'cv_accuracy': np.mean(cv_scores),
                 'cv_std': np.std(cv_scores),
+                'cv_precision': np.mean(cv_precisions),
+                'cv_f1': np.mean(cv_f1s),
                 'train_accuracy': accuracy_score(y_mapped, preds),
                 'precision': precision_score(y_mapped, preds, average='weighted', zero_division=0),
                 'recall': recall_score(y_mapped, preds, average='weighted', zero_division=0),
                 'f1': f1_score(y_mapped, preds, average='weighted', zero_division=0)
             }
             
-            logger.info(f"{name} CV Accuracy: {all_metrics[name]['cv_accuracy']:.4f} (+/- {all_metrics[name]['cv_std']:.4f})")
+            logger.info(f"{name} CV Accuracy: {all_metrics[name]['cv_accuracy']:.4f} (+/- {all_metrics[name]['cv_std']:.4f}), CV F1: {all_metrics[name]['cv_f1']:.4f}")
         
         # Create voting ensemble
         # Note: Use n_jobs=1 for VotingClassifier to avoid joblib worker issues on Windows
@@ -336,6 +464,23 @@ class EnsembleTrainer:
         self.metrics = all_metrics
         
         self.trained_at = datetime.now()
+        
+        # ========== CV ACCURACY VALIDATION ==========
+        # Check if model meets minimum quality threshold before saving
+        from app.config import get_settings
+        settings = get_settings()
+        min_cv_accuracy = getattr(settings, 'MIN_CV_ACCURACY', 0.38)
+        
+        avg_cv_accuracy = self.get_average_cv_accuracy()
+        if avg_cv_accuracy < min_cv_accuracy:
+            logger.warning(f"⚠️ Model {pair} {timeframe} CV accuracy TOO LOW: {avg_cv_accuracy:.2%} < {min_cv_accuracy:.0%}")
+            logger.warning(f"⚠️ Model will be saved but FLAGGED as unreliable")
+            self.metrics['model_quality'] = 'UNRELIABLE'
+            self.metrics['avg_cv_accuracy'] = avg_cv_accuracy
+        else:
+            logger.info(f"✅ Model {pair} {timeframe} CV accuracy OK: {avg_cv_accuracy:.2%}")
+            self.metrics['model_quality'] = 'RELIABLE'
+            self.metrics['avg_cv_accuracy'] = avg_cv_accuracy
         
         # Save model
         self.save(pair, timeframe)
@@ -528,6 +673,52 @@ class EnsembleTrainer:
         """Get stored training metrics"""
         return self.metrics
     
+    def get_average_cv_accuracy(self) -> float:
+        """Get average cross-validation accuracy across all base models"""
+        if not self.metrics:
+            return 0.0
+        
+        cv_accuracies = []
+        for name, metrics in self.metrics.items():
+            if name == 'ensemble' or name in ['model_quality', 'avg_cv_accuracy']:
+                continue
+            if isinstance(metrics, dict) and 'cv_accuracy' in metrics:
+                cv_accuracies.append(metrics['cv_accuracy'])
+        
+        if not cv_accuracies:
+            return 0.0
+        
+        return sum(cv_accuracies) / len(cv_accuracies)
+    
+    def is_model_reliable(self) -> bool:
+        """Check if model meets minimum quality thresholds
+        
+        Uses DYNAMIC thresholds from config, ignoring stored model_quality flag
+        so threshold changes take effect immediately without retraining.
+        """
+        from app.config import get_settings
+        settings = get_settings()
+        min_cv_accuracy = getattr(settings, 'MIN_CV_ACCURACY', 0.35)
+        min_realistic_wr = getattr(settings, 'MIN_REALISTIC_WIN_RATE', 0.45)
+        
+        # Check CV accuracy dynamically (ignore stored model_quality flag)
+        avg_cv = self.get_average_cv_accuracy()
+        if avg_cv < min_cv_accuracy:
+            return False
+        
+        # REQUIRE backtest data before allowing signals (safety-first)
+        if not self.backtest_results:
+            logger.warning("Model has no backtest data - blocking signals until backtest completes")
+            return False
+        
+        # Check realistic win rate from backtest
+        trading_sim = self.backtest_results.get('trading_simulation', {})
+        realistic_wr = trading_sim.get('realistic_win_rate', 0)
+        if realistic_wr > 0 and realistic_wr < min_realistic_wr:
+            return False
+        
+        return True
+    
     def _get_backtest_bars(self, timeframe: str) -> int:
         """Get number of bars to use for backtesting based on timeframe settings"""
         from ..config import get_settings
@@ -548,8 +739,94 @@ class EnsembleTrainer:
             bars_per_day = 24
         
         return days * bars_per_day
+    
+    def _get_mtf_bias_at_time(self, df_h4: pd.DataFrame, df_d1: pd.DataFrame, timestamp: datetime, current_tf: str) -> Dict[str, int]:
+        """Get MTF bias that would have existed at a specific historical time
+        
+        Args:
+            df_h4: H4 DataFrame with indicators
+            df_d1: D1 DataFrame with indicators
+            timestamp: The backtest timestamp to check
+            current_tf: Current timeframe (to include in bias)
+            
+        Returns:
+            Dict with bias for each timeframe: {tf: direction}
+        """
+        bias = {}
+        
+        for tf, htf_df in [('H4', df_h4), ('D1', df_d1)]:
+            if htf_df is None or htf_df.empty:
+                bias[tf] = 0
+                continue
+            
+            try:
+                # Find the most recent bar at or before the timestamp
+                mask = htf_df.index <= timestamp
+                if not mask.any():
+                    bias[tf] = 0
+                    continue
+                
+                row = htf_df.loc[mask].iloc[-1]
+                
+                close = float(row['close'])
+                ema21 = float(row['ema21']) if 'ema21' in row and not pd.isna(row['ema21']) else None
+                ema50 = float(row['ema50']) if 'ema50' in row and not pd.isna(row['ema50']) else None
+                adx = float(row['adx']) if 'adx' in row and not pd.isna(row['adx']) else 20
+                
+                if ema21 is None or ema50 is None:
+                    bias[tf] = 0
+                    continue
+                
+                # Check EMA alignment
+                ema_bias = 0
+                if close > ema21 > ema50:
+                    ema_bias = 1  # Bullish
+                elif close < ema21 < ema50:
+                    ema_bias = -1  # Bearish
+                
+                # Only confirm if trending (ADX > 20)
+                if adx > 20:
+                    bias[tf] = ema_bias
+                else:
+                    bias[tf] = 0
+                    
+            except Exception as e:
+                bias[tf] = 0
+        
+        return bias
+    
+    def _check_mtf_confluence_at_time(self, df_h4: pd.DataFrame, df_d1: pd.DataFrame, 
+                                       timestamp: datetime, direction: int, min_agreement: int = 2) -> Tuple[bool, str]:
+        """Check MTF confluence at a specific historical timestamp
+        
+        Returns:
+            Tuple of (is_confirmed, reason)
+        """
+        bias = self._get_mtf_bias_at_time(df_h4, df_d1, timestamp, 'H1')
+        
+        # Ignore neutral/none - they have no opinion
+        agreements = 0
+        total_with_opinion = 0
+        for tf_bias in bias.values():
+            if tf_bias != 0:  # Has opinion
+                total_with_opinion += 1
+                if tf_bias == direction:
+                    agreements += 1
+        
+        # If no TF has opinion, pass (no conflicting info)
+        if total_with_opinion == 0:
+            return True, "MTF OK (no conflicting TFs)"
+        
+        # Need majority of TFs with opinion to agree
+        needed = max(1, (total_with_opinion + 1) // 2)
+        
+        if agreements >= needed:
+            return True, f"MTF OK ({agreements}/{total_with_opinion})"
+        else:
+            return False, f"MTF FAIL ({agreements}/{total_with_opinion} need {needed})"
 
-    def backtest(self, df: pd.DataFrame, test_size: float = 0.2, timeframe: str = 'H1', min_confidence: float = 0.70) -> Dict[str, Any]:
+    def backtest(self, df: pd.DataFrame, test_size: float = 0.2, timeframe: str = 'H1', 
+                 min_confidence: float = 0.70, pair: str = None, disable_filters: bool = False) -> Dict[str, Any]:
         """
         Perform REALISTIC backtesting on held-out test data
         
@@ -582,8 +859,36 @@ class EnsembleTrainer:
         logger.info(f"Running REALISTIC backtest: TF={timeframe}, n_bars={n_bars}, "
                    f"threshold={threshold}, backtest_bars={backtest_bars}, min_confidence={min_confidence:.0%}")
         
+        # Compute indicators on df for simulation (ATR, EMA, ADX needed)
+        from ..indicators.technical import compute_all_indicators
+        indicators_dict = compute_all_indicators(df.copy())
+        
+        # Create df_with_indicators DataFrame from original df + indicators
+        df_with_indicators = df.copy()
+        for key, value in indicators_dict.items():
+            if isinstance(value, pd.Series) and len(value) == len(df):
+                df_with_indicators[key] = value
+        
+        # Map common indicator names used in simulation
+        if 'atr14' in df_with_indicators.columns:
+            df_with_indicators['atr'] = df_with_indicators['atr14']
+        if 'ema21' not in df_with_indicators.columns and 'ema_21' in df_with_indicators.columns:
+            df_with_indicators['ema21'] = df_with_indicators['ema_21']
+        if 'ema50' not in df_with_indicators.columns and 'ema_50' in df_with_indicators.columns:
+            df_with_indicators['ema50'] = df_with_indicators['ema_50']
+        
+        # Debug: verify indicator columns exist
+        logger.debug(f"Backtest indicators: atr={'atr' in df_with_indicators.columns}, "
+                    f"adx={'adx' in df_with_indicators.columns}, "
+                    f"ema21={'ema21' in df_with_indicators.columns}, "
+                    f"ema50={'ema50' in df_with_indicators.columns}")
+        
+        # Save original df for prepare_training_data, use df_with_indicators for simulation
+        df_original = df.copy()
+        df = df_with_indicators
+        
         # Prepare data with SAME parameters as training
-        X, y = prepare_training_data(df, n_bars=n_bars, threshold=threshold)
+        X, y = prepare_training_data(df_original, n_bars=n_bars, threshold=threshold)
         
         if len(X) < 100:
             return {'error': 'Insufficient data for backtesting'}
@@ -595,6 +900,13 @@ class EnsembleTrainer:
         
         X_test = X.iloc[split_idx:]
         y_test = y.iloc[split_idx:]
+        
+        # Filter to only use selected features (same as training)
+        if self.feature_columns:
+            available_cols = [c for c in self.feature_columns if c in X_test.columns]
+            if len(available_cols) < len(self.feature_columns):
+                logger.warning(f"Backtest: Only {len(available_cols)}/{len(self.feature_columns)} features available")
+            X_test = X_test[available_cols]
         
         logger.info(f"Backtest using {len(X_test)} bars ({len(X_test)} candles of {timeframe})")
         
@@ -690,16 +1002,53 @@ class EnsembleTrainer:
         else:
             strategy_mode = 'PRO_TRADER'
         
-        # ATR multiplier per strategy mode and timeframe (matching generator.py)
-        if strategy_mode == 'AGGRESSIVE':
+        # Determine pair type for ATR multiplier adjustment (matching generator.py)
+        is_gold = pair and pair.upper() == 'XAUUSD'
+        is_silver = pair and pair.upper() == 'XAGUSD'
+        is_jpy_pair = pair and 'JPY' in pair.upper()
+        
+        # ATR multiplier per strategy mode, timeframe, and pair type (matching generator.py exactly)
+        if is_gold:
+            # Gold: reduced ATR multipliers
+            if strategy_mode == 'AGGRESSIVE':
+                atr_mult = {'M15': 0.6, 'M30': 0.8, 'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(timeframe, 1.0)
+                rr_ratio = 1.3
+            elif strategy_mode == 'HYBRID':
+                atr_mult = {'M15': 0.7, 'M30': 0.9, 'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(timeframe, 1.1)
+                rr_ratio = 1.5
+            else:  # PRO_TRADER
+                atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(timeframe, 1.2)
+                rr_ratio = 1.8
+        elif is_silver:
+            if strategy_mode == 'AGGRESSIVE':
+                atr_mult = {'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(timeframe, 1.0)
+                rr_ratio = 1.3
+            elif strategy_mode == 'HYBRID':
+                atr_mult = {'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(timeframe, 1.1)
+                rr_ratio = 1.5
+            else:  # PRO_TRADER
+                atr_mult = {'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(timeframe, 1.2)
+                rr_ratio = 1.8
+        elif is_jpy_pair:
+            # JPY pairs: reduced multipliers due to large ATR values
+            if strategy_mode == 'AGGRESSIVE':
+                atr_mult = {'M15': 0.6, 'M30': 0.8, 'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(timeframe, 1.0)
+                rr_ratio = {'M15': 1.0, 'M30': 1.0, 'H1': 1.3, 'H4': 1.3, 'D1': 1.3}.get(timeframe, 1.3)
+            elif strategy_mode == 'HYBRID':
+                atr_mult = {'M15': 0.7, 'M30': 0.9, 'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(timeframe, 1.1)
+                rr_ratio = {'M15': 1.2, 'M30': 1.3, 'H1': 1.6, 'H4': 1.6, 'D1': 1.6}.get(timeframe, 1.6)
+            else:  # PRO_TRADER
+                atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(timeframe, 1.2)
+                rr_ratio = {'M15': 1.5, 'M30': 1.5, 'H1': 2.0, 'H4': 2.0, 'D1': 2.0}.get(timeframe, 2.0)
+        elif strategy_mode == 'AGGRESSIVE':
             atr_mult = {'M15': 1.0, 'M30': 1.2, 'H1': 1.4, 'H4': 1.8, 'D1': 2.2}.get(timeframe, 1.4)
-            rr_ratio = {'M15': 1.2, 'M30': 1.3, 'H1': 1.5, 'H4': 1.5, 'D1': 1.8}.get(timeframe, 1.5)
+            rr_ratio = {'M15': 1.0, 'M30': 1.0, 'H1': 1.3, 'H4': 1.3, 'D1': 1.3}.get(timeframe, 1.3)
         elif strategy_mode == 'HYBRID':
             atr_mult = {'M15': 1.1, 'M30': 1.3, 'H1': 1.6, 'H4': 2.0, 'D1': 2.6}.get(timeframe, 1.6)
-            rr_ratio = {'M15': 1.5, 'M30': 1.6, 'H1': 1.8, 'H4': 1.8, 'D1': 2.0}.get(timeframe, 1.8)
+            rr_ratio = {'M15': 1.2, 'M30': 1.3, 'H1': 1.6, 'H4': 1.6, 'D1': 1.6}.get(timeframe, 1.6)
         else:  # PRO_TRADER
             atr_mult = {'M15': 1.2, 'M30': 1.5, 'H1': 1.8, 'H4': 2.2, 'D1': 3.0}.get(timeframe, 1.5)
-            rr_ratio = {'M15': 1.8, 'M30': 1.8, 'H1': 2.0, 'H4': 2.5, 'D1': 3.0}.get(timeframe, 2.0)
+            rr_ratio = {'M15': 1.5, 'M30': 1.5, 'H1': 2.0, 'H4': 2.0, 'D1': 2.0}.get(timeframe, 2.0)
         
         logger.info(f"Backtest using {strategy_mode} mode: ATR mult={atr_mult}, RR={rr_ratio}")
         
@@ -709,11 +1058,181 @@ class EnsembleTrainer:
         sl_hits = 0
         tp_hits = 0
         
+        # Get filter settings (matching generator.py)
+        # If disable_filters is True (debug mode), skip all filters
+        if disable_filters:
+            only_trade_trending = False
+            require_trend_alignment = False
+            enable_mtf_confluence = False
+            logger.debug("DEBUG MODE: All quality filters are DISABLED")
+        else:
+            only_trade_trending = getattr(settings, 'ONLY_TRADE_TRENDING', True)
+            require_trend_alignment = getattr(settings, 'REQUIRE_TREND_ALIGNMENT', True)
+            enable_mtf_confluence = getattr(settings, 'ENABLE_MTF_CONFLUENCE', True)
+            
+            # DEBUG: log when all filters are enabled
+            if only_trade_trending and require_trend_alignment and enable_mtf_confluence:
+                logger.debug("All quality filters are ENABLED (ADX, Trend, MTF)")
+            
+        # MTF min agreement: D1 only needs H4 agreement (1), lower TFs need both H4+D1 (2)
+        # D1 signals shouldn't check D1 bias against itself - that's redundant
+        base_mtf_agreement = getattr(settings, 'MTF_MIN_AGREEMENT', 2)
+        mtf_min_agreement = 1 if timeframe == 'D1' else base_mtf_agreement
+        
+        # Track filtered trades
+        filtered_by_adx = 0
+        filtered_by_trend = 0
+        filtered_by_mtf = 0
+        filtered_by_rsi = 0
+        filtered_by_bb = 0
+        
+        # ========== FETCH MTF DATA FOR CONFLUENCE CHECK ==========
+        df_h4 = None
+        df_d1 = None
+        if enable_mtf_confluence and pair:
+            try:
+                from ..data.fetcher import data_fetcher
+                from ..indicators.technical import compute_all_indicators
+                
+                # Fetch H4 and D1 data
+                df_h4_raw = data_fetcher.fetch_ohlcv(pair, 'H4', limit=500)
+                df_d1_raw = data_fetcher.fetch_ohlcv(pair, 'D1', limit=200)
+                
+                # Compute indicators for MTF bias calculation
+                if not df_h4_raw.empty and len(df_h4_raw) >= 50:
+                    indicators_h4 = compute_all_indicators(df_h4_raw)
+                    df_h4 = df_h4_raw.copy()
+                    for key, value in indicators_h4.items():
+                        if isinstance(value, pd.Series) and len(value) == len(df_h4_raw):
+                            df_h4[key] = value
+                    logger.debug(f"Backtest MTF: Loaded {len(df_h4)} H4 bars")
+                    
+                if not df_d1_raw.empty and len(df_d1_raw) >= 50:
+                    indicators_d1 = compute_all_indicators(df_d1_raw)
+                    df_d1 = df_d1_raw.copy()
+                    for key, value in indicators_d1.items():
+                        if isinstance(value, pd.Series) and len(value) == len(df_d1_raw):
+                            df_d1[key] = value
+                    logger.debug(f"Backtest MTF: Loaded {len(df_d1)} D1 bars")
+                    
+            except Exception as e:
+                logger.warning(f"Backtest: Failed to fetch MTF data: {e}")
+                df_h4 = None
+                df_d1 = None
+        
         if total_signals > 0:
             for idx, pred, conf in zip(tradeable_indices, tradeable_preds, tradeable_proba):
                 try:
                     # Get position in df
                     pos = df.index.get_loc(idx)
+                    
+                    # ========== FILTER: ADX TRENDING CHECK ==========
+                    # Skip if market not trending (timeframe-specific threshold)
+                    # H1: 12, H4: 12, D1: 10 (lowered to catch more signals in consolidating markets)
+                    if only_trade_trending:
+                        adx_val = df['adx'].iloc[pos] if 'adx' in df.columns else 25
+                        adx_threshold = {'H1': 12, 'H4': 12, 'D1': 10}.get(timeframe, 12)
+                        if not pd.isna(adx_val) and adx_val < adx_threshold:
+                            filtered_by_adx += 1
+                            continue  # Skip this trade
+                    
+                    # ========== FILTER: TREND ALIGNMENT CHECK ==========
+                    # Skip if prediction against major trend (MUST MATCH generator.py logic exactly)
+                    if require_trend_alignment:
+                        # Check EMA alignment (same as generator.py)
+                        if all(col in df.columns for col in ['ema21', 'ema50']):
+                            ema21 = df['ema21'].iloc[pos]
+                            ema50 = df['ema50'].iloc[pos]
+                            ema200 = df['ema200'].iloc[pos] if 'ema200' in df.columns else None
+                            close = df['close'].iloc[pos]
+                            
+                            if not pd.isna(ema21) and not pd.isna(ema50):
+                                # Determine major trend (same logic as generator.py)
+                                major_trend = 'neutral'
+                                
+                                if ema200 is not None and not pd.isna(ema200):
+                                    # Strong bullish: price > ema21 > ema50 > ema200
+                                    if close > ema21 > ema50 > ema200:
+                                        major_trend = 'bullish'
+                                    # Strong bearish: price < ema21 < ema50 < ema200
+                                    elif close < ema21 < ema50 < ema200:
+                                        major_trend = 'bearish'
+                                    # Weak bullish: price > ema50
+                                    elif close > ema50:
+                                        major_trend = 'weak_bullish'
+                                    # Weak bearish: price < ema50
+                                    elif close < ema50:
+                                        major_trend = 'weak_bearish'
+                                else:
+                                    # Fallback without EMA200: price > ema21 > ema50
+                                    if close > ema21 > ema50:
+                                        major_trend = 'bullish'
+                                    elif close < ema21 < ema50:
+                                        major_trend = 'bearish'
+                                    elif close > ema50:
+                                        major_trend = 'weak_bullish'
+                                    elif close < ema50:
+                                        major_trend = 'weak_bearish'
+                                
+                                # D1 & H4: Only block against STRONG trends (allow weak trend reversals)
+                                # H1: Block against both strong and weak counter-trends
+                                if timeframe in ['D1', 'H4']:
+                                    # D1/H4 RELAXED: Only block strong counter-trend
+                                    if pred == 2 and major_trend == 'bearish':
+                                        filtered_by_trend += 1
+                                        continue
+                                    if pred == 0 and major_trend == 'bullish':
+                                        filtered_by_trend += 1
+                                        continue
+                                else:
+                                    # H1 STRICT: Block both strong and weak counter-trend
+                                    if pred == 2 and major_trend in ['bearish', 'weak_bearish']:
+                                        filtered_by_trend += 1
+                                        continue
+                                    if pred == 0 and major_trend in ['bullish', 'weak_bullish']:
+                                        filtered_by_trend += 1
+                                        continue
+                    
+                    # ========== FILTER: MTF CONFLUENCE CHECK ==========
+                    # Skip if higher timeframes don't agree with signal direction
+                    if enable_mtf_confluence and df_h4 is not None and df_d1 is not None:
+                        # Map prediction to direction: 2 (BUY) -> 1, 0 (SELL) -> -1
+                        direction = 1 if pred == 2 else -1
+                        timestamp = idx if isinstance(idx, datetime) else df.index[pos]
+                        
+                        mtf_ok, mtf_reason = self._check_mtf_confluence_at_time(
+                            df_h4, df_d1, timestamp, direction, mtf_min_agreement
+                        )
+                        if not mtf_ok:
+                            filtered_by_mtf += 1
+                            continue
+                    
+                    # ========== FILTER: RSI EXTREME (matching generator.py) ==========
+                    if not disable_filters and 'rsi14' in df.columns:
+                        rsi_val = df['rsi14'].iloc[pos]
+                        if not pd.isna(rsi_val):
+                            if pred == 2 and rsi_val > 75:  # LONG at overbought
+                                filtered_by_rsi += 1
+                                continue
+                            if pred == 0 and rsi_val < 25:  # SHORT at oversold
+                                filtered_by_rsi += 1
+                                continue
+                    
+                    # ========== FILTER: BOLLINGER BAND EXTREME (matching generator.py) ==========
+                    if not disable_filters and 'bb_upper' in df.columns and 'bb_lower' in df.columns:
+                        close_val = df['close'].iloc[pos]
+                        bb_upper = df['bb_upper'].iloc[pos]
+                        bb_lower = df['bb_lower'].iloc[pos]
+                        if not pd.isna(bb_upper) and not pd.isna(bb_lower):
+                            bb_range = bb_upper - bb_lower
+                            if bb_range > 0:
+                                bb_pos = (close_val - bb_lower) / bb_range
+                                if pred == 2 and bb_pos > 0.95:  # LONG at upper BB
+                                    filtered_by_bb += 1
+                                    continue
+                                if pred == 0 and bb_pos < 0.05:  # SHORT at lower BB
+                                    filtered_by_bb += 1
+                                    continue
                     
                     # Entry price
                     entry = df['close'].iloc[pos]
@@ -721,13 +1240,41 @@ class EnsembleTrainer:
                     # Calculate ATR at entry
                     atr = df['atr'].iloc[pos] if 'atr' in df.columns and not pd.isna(df['atr'].iloc[pos]) else entry * 0.001
                     
-                    # Calculate SL and TP
+                    # ========== SL CAP (matching generator.py) ==========
+                    risk = atr * atr_mult
+                    if pair:
+                        pair_upper = pair.upper()
+                        if 'JPY' in pair_upper:
+                            if strategy_mode == 'AGGRESSIVE':
+                                max_sl = {'M15': 0.15, 'M30': 0.25, 'H1': 0.40, 'H4': 0.60, 'D1': 0.90}.get(timeframe, 0.40)
+                            elif strategy_mode == 'HYBRID':
+                                max_sl = {'M15': 0.20, 'M30': 0.30, 'H1': 0.50, 'H4': 0.80, 'D1': 1.10}.get(timeframe, 0.50)
+                            else:
+                                max_sl = {'M15': 0.25, 'M30': 0.40, 'H1': 0.60, 'H4': 1.00, 'D1': 1.40}.get(timeframe, 0.60)
+                        elif pair_upper == 'XAUUSD':
+                            if strategy_mode == 'AGGRESSIVE':
+                                max_sl = {'H1': 8.0, 'H4': 12.0, 'D1': 20.0}.get(timeframe, 8.0)
+                            elif strategy_mode == 'HYBRID':
+                                max_sl = {'H1': 10.0, 'H4': 16.0, 'D1': 28.0}.get(timeframe, 10.0)
+                            else:
+                                max_sl = {'H1': 12.0, 'H4': 20.0, 'D1': 35.0}.get(timeframe, 12.0)
+                        else:
+                            if strategy_mode == 'AGGRESSIVE':
+                                max_sl = {'M15': 0.0012, 'M30': 0.0018, 'H1': 0.0025, 'H4': 0.0040, 'D1': 0.0065}.get(timeframe, 0.0025)
+                            elif strategy_mode == 'HYBRID':
+                                max_sl = {'M15': 0.0015, 'M30': 0.0022, 'H1': 0.0032, 'H4': 0.0050, 'D1': 0.0080}.get(timeframe, 0.0032)
+                            else:
+                                max_sl = {'M15': 0.0018, 'M30': 0.0025, 'H1': 0.0040, 'H4': 0.0065, 'D1': 0.0095}.get(timeframe, 0.0040)
+                        if risk > max_sl:
+                            risk = max_sl
+                    
+                    # Calculate SL and TP using rr_ratio (matching generator.py)
                     if pred == 2:  # BUY
-                        sl = entry - (atr * atr_mult)
-                        tp = entry + (atr * atr_mult * rr_ratio)
+                        sl = entry - risk
+                        tp = entry + (risk * rr_ratio)
                     else:  # SELL (pred == 0)
-                        sl = entry + (atr * atr_mult)
-                        tp = entry - (atr * atr_mult * rr_ratio)
+                        sl = entry + risk
+                        tp = entry - (risk * rr_ratio)
                     
                     # Simulate forward: check if SL or TP hit first
                     hit_result = None
@@ -809,9 +1356,18 @@ class EnsembleTrainer:
             buy_wins = int(((tradeable_preds == 2) & (tradeable_actual == 2)).sum())
             sell_wins = int(((tradeable_preds == 0) & (tradeable_actual == 0)).sum())
             
+            # Count actually executed trades (after filters)
+            executed_trades = int(realistic_wins + realistic_losses)
+            
             trading_simulation = {
                 'total_signals': total_signals,
                 'signals_skipped': int(len(preds) - total_signals),
+                'filtered_by_adx': filtered_by_adx,
+                'filtered_by_trend': filtered_by_trend,
+                'filtered_by_mtf': filtered_by_mtf,
+                'filtered_by_rsi': filtered_by_rsi,
+                'filtered_by_bb': filtered_by_bb,
+                'executed_trades': executed_trades,
                 'min_confidence_used': min_confidence,
                 'timeframe': timeframe,
                 'max_hold_bars': max_hold_bars,
@@ -840,6 +1396,12 @@ class EnsembleTrainer:
             trading_simulation = {
                 'total_signals': 0,
                 'signals_skipped': len(preds),
+                'filtered_by_adx': 0,
+                'filtered_by_trend': 0,
+                'filtered_by_mtf': 0,
+                'filtered_by_rsi': 0,
+                'filtered_by_bb': 0,
+                'executed_trades': 0,
                 'min_confidence_used': min_confidence,
                 'timeframe': timeframe,
                 'max_hold_bars': 0,
@@ -891,10 +1453,21 @@ class EnsembleTrainer:
         tp_h = trading_simulation.get('tp_hits', 0)
         sl_h = trading_simulation.get('sl_hits', 0)
         exp = trading_simulation.get('expired_trades', 0)
+        total_executed = tp_h + sl_h + exp
+        
+        filtered_adx = trading_simulation.get('filtered_by_adx', 0)
+        filtered_trend = trading_simulation.get('filtered_by_trend', 0)
+        filtered_mtf = trading_simulation.get('filtered_by_mtf', 0)
+        executed = trading_simulation.get('executed_trades', 0)
+        
+        # Show N/A win rate when no trades executed
+        win_rate_str = f"{realistic_wr:.1%}" if total_executed > 0 else "N/A"
         
         logger.info(f"Backtest complete for {timeframe}: "
                    f"Signals={trading_simulation['total_signals']}, "
-                   f"Realistic Win Rate={realistic_wr:.1%} "
+                   f"Filtered(ADX:{filtered_adx}, Trend:{filtered_trend}, MTF:{filtered_mtf}), "
+                   f"Executed={executed}, "
+                   f"Win Rate={win_rate_str} "
                    f"(TP:{tp_h}, SL:{sl_h}, Expired:{exp})")
         
         return self.backtest_results
@@ -995,23 +1568,31 @@ class EnsembleTrainer:
                 message = f'⚠️ WARNING: Realistic backtest shows only {realistic_wr*100:.1f}% win rate. Model may not be profitable!'
                 rating = 'Poor'
         
+        # Sanitize all float values to prevent JSON serialization errors with NaN/Inf
+        # When backtest exists, report 0 as 0 (not None) - None means "no backtest data"
+        has_backtest = bool(self.backtest_results)
+        has_trading_sim = bool(trading_sim)
+        
         return {
-            'score': round(score, 1),
+            'score': _sanitize_float(round(score, 1), 0),
             'rating': rating,
             'message': message,
-            'cv_accuracy': round(cv_accuracy * 100, 1) if cv_accuracy else None,
-            'f1_score': round(f1 * 100, 1) if f1 else None,
-            'precision': round(precision * 100, 1) if precision else None,
-            'backtest_accuracy': round(self.backtest_results.get('accuracy', 0) * 100, 1) if self.backtest_results else None,
+            'cv_accuracy': _sanitize_float(round(cv_accuracy * 100, 1) if cv_accuracy else None),
+            'f1_score': _sanitize_float(round(f1 * 100, 1) if f1 else None),
+            'precision': _sanitize_float(round(precision * 100, 1) if precision else None),
+            'backtest_accuracy': _sanitize_float(round(self.backtest_results.get('accuracy', 0) * 100, 1) if has_backtest else None),
             # Trading simulation results (mimics real signal generation)
-            'trading_accuracy': round(trading_sim.get('trading_accuracy', 0) * 100, 1) if trading_sim else None,
-            'win_rate': round(trading_sim.get('win_rate', 0) * 100, 1) if trading_sim else None,
+            'trading_accuracy': _sanitize_float(round(trading_sim.get('trading_accuracy', 0) * 100, 1) if has_trading_sim else None),
+            'win_rate': _sanitize_float(round(trading_sim.get('win_rate', 0) * 100, 1) if has_trading_sim else None),
             # REALISTIC metrics from SL/TP simulation (MOST IMPORTANT!)
-            'realistic_win_rate': round(realistic_wr * 100, 1) if realistic_wr else None,
-            'tp_hits': trading_sim.get('tp_hits', 0) if trading_sim else None,
-            'sl_hits': trading_sim.get('sl_hits', 0) if trading_sim else None,
-            'expired_trades': trading_sim.get('expired_trades', 0) if trading_sim else None,
-            'total_trades': trading_sim.get('total_signals', 0) if trading_sim else None,
+            # Use has_trading_sim (not realistic_wr truthiness) to distinguish "0%" from "no data"
+            'realistic_win_rate': _sanitize_float(round(realistic_wr * 100, 1)) if has_trading_sim else None,
+            'tp_hits': trading_sim.get('tp_hits', 0) if has_trading_sim else None,
+            'sl_hits': trading_sim.get('sl_hits', 0) if has_trading_sim else None,
+            'expired_trades': trading_sim.get('expired_trades', 0) if has_trading_sim else None,
+            # total_trades = actual executed trades (TP + SL + Expired), NOT total_signals
+            'total_trades': (trading_sim.get('tp_hits', 0) + trading_sim.get('sl_hits', 0) + trading_sim.get('expired_trades', 0)) if has_trading_sim else None,
+            'total_signals': trading_sim.get('total_signals', 0) if has_trading_sim else None,  # Original signals before filters
             'recommendations': recommendations
         }
 
@@ -1020,13 +1601,19 @@ class EnsembleTrainer:
 _trainers: Dict[str, EnsembleTrainer] = {}
 
 
-def get_trainer(pair: str, timeframe: str) -> EnsembleTrainer:
-    """Get or create trainer for pair/timeframe"""
+def get_trainer(pair: str, timeframe: str, force_reload: bool = False) -> EnsembleTrainer:
+    """Get or create trainer for pair/timeframe
+    
+    Args:
+        pair: Trading pair
+        timeframe: Timeframe
+        force_reload: If True, reload from file even if cached (to get latest backtest results)
+    """
     key = f"{pair}_{timeframe}"
     
-    if key not in _trainers:
+    if force_reload or key not in _trainers:
         _trainers[key] = EnsembleTrainer()
-        # Try to load existing model
+        # Load from file (includes latest backtest_results)
         _trainers[key].load(pair, timeframe)
     
     return _trainers[key]
@@ -1056,7 +1643,8 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
         result = trainer.train(df, pair, timeframe)
         
         if 'error' not in result:
-            _trainers[f"{pair}_{timeframe}"] = trainer
+            # Don't update cache yet - wait until backtest is done
+            # _trainers[f"{pair}_{timeframe}"] = trainer  # Moved to after backtest
             
             # Save model first
             save_result = trainer.save(pair, timeframe)
@@ -1074,7 +1662,7 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
                 
             try:
                 logger.info(f"🔍 Running auto-backtest for {pair} {timeframe}...")
-                backtest_results = trainer.backtest(df, test_size=0.2, timeframe=timeframe)
+                backtest_results = trainer.backtest(df, test_size=0.2, timeframe=timeframe, pair=pair)
                 
                 # Store backtest results
                 trainer.backtest_results = backtest_results
@@ -1083,18 +1671,25 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
                 # Get trading simulation summary
                 trading_sim = backtest_results.get('trading_simulation', {})
                 result['trading_accuracy'] = trading_sim.get('trading_accuracy', 0)
-                result['trading_win_rate'] = trading_sim.get('win_rate', 0)
-                result['total_trades'] = trading_sim.get('total_signals', 0)
+                # Use realistic_win_rate (actual TP/SL hits), not prediction accuracy
+                result['trading_win_rate'] = trading_sim.get('realistic_win_rate', 0)
+                # total_trades = actual executed (TP + SL + Expired), NOT total_signals
+                result['total_trades'] = trading_sim.get('tp_hits', 0) + trading_sim.get('sl_hits', 0) + trading_sim.get('expired_trades', 0)
+                result['total_signals'] = trading_sim.get('total_signals', 0)
                 
                 # Save again with backtest results included
                 save_result = trainer.save(pair, timeframe)
                 if save_result and save_result.get('success'):
                     logger.info(f"✅ Model saved with backtest results for {pair} {timeframe}")
                 
+                # NOW update cache - after backtest is complete and saved
+                _trainers[f"{pair}_{timeframe}"] = trainer
+                
+                # Show realistic metrics - win rate N/A when 0 trades
+                win_rate_str = f"{result['trading_win_rate']:.1%}" if result['total_trades'] > 0 else "N/A"
                 logger.info(f"✅ Auto-backtest complete for {pair} {timeframe}: "
-                           f"Trading Acc={result['trading_accuracy']:.1%}, "
-                           f"Win Rate={result['trading_win_rate']:.1%}, "
-                           f"Trades={result['total_trades']}")
+                           f"Signals={result['total_signals']}, Trades={result['total_trades']}, "
+                           f"Win Rate={win_rate_str}")
             except Exception as e:
                 logger.error(f"❌ Auto-backtest FAILED for {pair} {timeframe}: {e}")
                 import traceback

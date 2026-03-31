@@ -4,7 +4,7 @@ Market Monitor Module - Continuous real-time market monitoring
 import asyncio
 import json
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from datetime import datetime, timedelta
 from loguru import logger
 
@@ -17,10 +17,13 @@ from ..signals.generator import signal_generator
 from ..notifications.telegram import telegram_notifier, send_signal_notification
 from ..data.fetcher import data_fetcher
 from ..trading import mt5_trader
+from ..config import HISTORY_DIR
 
 
 # File path for persisting active signals
 ACTIVE_SIGNALS_FILE = DATA_DIR / "active_signals.json"
+TRADE_HISTORY_FILE = HISTORY_DIR / "trade_history.json"
+SIGNAL_HISTORY_FILE = HISTORY_DIR / "signal_history.json"
 
 
 class MarketMonitor:
@@ -40,8 +43,16 @@ class MarketMonitor:
         self._weekend_skipped_retrain = False  # Flag: retrain skipped during weekend
         self._was_market_closed = False  # Track market state for transition detection
         
+        # Consecutive loss tracking
+        self._consecutive_losses = 0
+        self._last_loss_check_time: Optional[datetime] = None
+        self._trading_blocked_until: Optional[datetime] = None
+        
         # Load persisted signals on init
         self._load_active_signals()
+        
+        # Initialize consecutive loss count from trade history
+        self._init_consecutive_loss_count()
     
     def _load_active_signals(self):
         """Load active signals from disk on startup"""
@@ -118,6 +129,97 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Error loading active signals: {e}")
     
+    def _init_consecutive_loss_count(self):
+        """Initialize consecutive loss count from recent trade history"""
+        try:
+            if not TRADE_HISTORY_FILE.exists():
+                self._consecutive_losses = 0
+                return
+            
+            with open(TRADE_HISTORY_FILE, 'r') as f:
+                trades = json.load(f)
+            
+            if not trades:
+                self._consecutive_losses = 0
+                return
+            
+            # Sort by closed_at descending (most recent first)
+            trades_with_dates = []
+            for t in trades:
+                closed_at = t.get('closed_at')
+                if closed_at:
+                    try:
+                        dt = datetime.fromisoformat(closed_at)
+                        trades_with_dates.append((dt, t))
+                    except:
+                        pass
+            
+            trades_with_dates.sort(key=lambda x: x[0], reverse=True)
+            
+            # Count consecutive losses from most recent trades
+            consecutive = 0
+            for dt, trade in trades_with_dates:
+                profit = trade.get('profit', 0) or trade.get('final_profit', 0) or 0
+                sl_hit = trade.get('sl_hit', False)
+                
+                # Loss = negative profit OR SL hit
+                if profit < 0 or sl_hit:
+                    consecutive += 1
+                else:
+                    break  # First win breaks the streak
+            
+            self._consecutive_losses = consecutive
+            logger.info(f"📊 Consecutive losses initialized: {consecutive}")
+            
+        except Exception as e:
+            logger.error(f"Error initializing consecutive loss count: {e}")
+            self._consecutive_losses = 0
+    
+    def _update_consecutive_loss_count(self, is_loss: bool):
+        """Update consecutive loss counter after a trade closes"""
+        if is_loss:
+            self._consecutive_losses += 1
+            logger.warning(f"📉 Consecutive loss count: {self._consecutive_losses}")
+            
+            # Check if we hit the limit
+            max_consecutive = getattr(self.settings, 'MAX_CONSECUTIVE_LOSSES', 3)
+            if self._consecutive_losses >= max_consecutive:
+                cooldown_hours = getattr(self.settings, 'CONSECUTIVE_LOSS_COOLDOWN_HOURS', 4)
+                self._trading_blocked_until = datetime.now() + timedelta(hours=cooldown_hours)
+                logger.warning(f"🚫 Trading BLOCKED until {self._trading_blocked_until} ({self._consecutive_losses} consecutive losses)")
+        else:
+            if self._consecutive_losses > 0:
+                logger.info(f"📈 Win! Resetting consecutive loss count (was {self._consecutive_losses})")
+            self._consecutive_losses = 0
+            self._trading_blocked_until = None
+    
+    def _is_trading_blocked_by_consecutive_losses(self) -> bool:
+        """Check if trading is blocked due to consecutive losses"""
+        if self._trading_blocked_until is None:
+            return False
+        
+        if datetime.now() >= self._trading_blocked_until:
+            logger.info(f"✅ Consecutive loss cooldown expired - trading allowed")
+            self._trading_blocked_until = None
+            return False
+        
+        remaining = self._trading_blocked_until - datetime.now()
+        logger.warning(f"🚫 Trading blocked for {remaining.seconds // 60} more minutes (consecutive losses)")
+        return True
+    
+    def get_consecutive_losses_info(self) -> Dict[str, Any]:
+        """Get information about consecutive loss status"""
+        max_consecutive = getattr(self.settings, 'MAX_CONSECUTIVE_LOSSES', 3)
+        cooldown_hours = getattr(self.settings, 'CONSECUTIVE_LOSS_COOLDOWN_HOURS', 4)
+        
+        return {
+            'consecutive_losses': self._consecutive_losses,
+            'max_allowed': max_consecutive,
+            'is_blocked': self._is_trading_blocked_by_consecutive_losses(),
+            'blocked_until': self._trading_blocked_until.isoformat() if self._trading_blocked_until else None,
+            'cooldown_hours': cooldown_hours
+        }
+    
     async def _retry_untraded_signals(self):
         """Retry trades for signals that were notified but trade failed
         
@@ -170,7 +272,14 @@ class MarketMonitor:
                     success_count += 1
                     logger.info(f"✅ Retry successful: {key} - Ticket: {trade_result.get('ticket')}")
                 else:
-                    logger.warning(f"❌ Retry failed: {key} - {trade_result.get('error')}")
+                    error_msg = trade_result.get('error', 'Unknown error')
+                    # If signal is stale (price moved too much), mark as expired
+                    if 'STALE' in error_msg or 'Invalid stops' in error_msg:
+                        logger.warning(f"🚫 Signal {key} is STALE - marking as expired")
+                        signal.valid_until = now  # Expire immediately
+                        self.last_signals[key] = signal
+                    else:
+                        logger.warning(f"❌ Retry failed: {key} - {error_msg}")
             except Exception as e:
                 logger.error(f"Retry error for {key}: {e}")
         
@@ -214,6 +323,45 @@ class MarketMonitor:
             
         except Exception as e:
             logger.error(f"Error saving active signals: {e}")
+    
+    def _save_signal_history(self, signal: Signal, traded: bool = False, trade_ticket: int = None):
+        """Save signal to persistent history file for dashboard display"""
+        try:
+            history = []
+            if SIGNAL_HISTORY_FILE.exists():
+                try:
+                    with open(SIGNAL_HISTORY_FILE, 'r') as f:
+                        history = json.load(f)
+                except Exception:
+                    pass
+            
+            entry = {
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "pair": signal.pair,
+                "timeframe": signal.timeframe,
+                "side": signal.side.value,
+                "confidence": round(signal.confidence * 100, 2),
+                "confidence_level": signal.confidence_level.value if signal.confidence_level else "unknown",
+                "entry_price": signal.entry_price,
+                "stop_loss": signal.stop_loss,
+                "take_profit_1": signal.take_profit_1,
+                "risk_reward_ratio": signal.risk_reward_ratio,
+                "trade_executed": traded,
+                "trade_ticket": trade_ticket,
+                "status": "traded" if traded else "sent"
+            }
+            
+            history.append(entry)
+            
+            # Keep last 200 signals
+            if len(history) > 200:
+                history = history[-200:]
+            
+            with open(SIGNAL_HISTORY_FILE, 'w') as f:
+                json.dump(history, f, indent=2, default=str)
+            
+        except Exception as e:
+            logger.error(f"Error saving signal history: {e}")
     
     def _reset_daily_counter(self):
         """Reset daily signal counter"""
@@ -570,6 +718,11 @@ class MarketMonitor:
         # Get adaptive limits based on strategy mode
         limits = self._get_effective_limits()
         
+        # === CHECK CONSECUTIVE LOSS PROTECTION ===
+        if self._is_trading_blocked_by_consecutive_losses():
+            logger.warning(f"🚫 Trading blocked due to {self._consecutive_losses} consecutive losses - skipping {signal.pair}")
+            return False
+        
         # === CHECK IF POSITION ALREADY EXISTS (skip entirely if yes) ===
         from ..trading import mt5_trader
         if mt5_trader.connected and mt5_trader.has_open_position(signal.pair, signal.side.value):
@@ -661,6 +814,7 @@ class MarketMonitor:
             
             # Determine if we should update last_signals
             should_update = False
+            should_retry_trade = False
             
             if signal.side in [SignalSide.NONE, SignalSide.WAIT]:
                 # New signal is not actionable
@@ -671,7 +825,11 @@ class MarketMonitor:
             else:
                 # New signal is actionable (LONG or SHORT)
                 if existing_still_valid and existing_signal.side == signal.side:
-                    # Same direction as existing valid signal - don't overwrite (cooldown)
+                    # Same direction as existing valid signal
+                    if not existing_signal.traded:
+                        # Notified but not traded - retry trade execution
+                        should_retry_trade = True
+                    # else: already traded, cooldown
                     should_update = False
                 else:
                     # Different direction OR no valid existing signal
@@ -679,6 +837,31 @@ class MarketMonitor:
             
             if should_update:
                 self.last_signals[key] = signal
+            
+            # Retry trade for notified-but-untraded signals
+            if should_retry_trade and self.settings.MT5_AUTO_TRADE and mt5_trader.connected:
+                existing_pos = mt5_trader.get_existing_position_for_symbol(signal.pair)
+                if not existing_pos:
+                    logger.info(f"🔄 Retrying untraded signal: {signal.pair} {tf} {existing_signal.side.value}")
+                    try:
+                        trade_result = await mt5_trader.execute_signal(existing_signal)
+                        if trade_result.get('success'):
+                            existing_signal.traded = True
+                            existing_signal.trade_ticket = trade_result.get('ticket')
+                            self.last_signals[key] = existing_signal
+                            self._save_active_signals()
+                            logger.info(f"🤖 Retry trade executed: {signal.pair} {existing_signal.side.value} - Ticket: {trade_result.get('ticket')}")
+                        else:
+                            error = trade_result.get('error', 'Unknown')
+                            reason = trade_result.get('reason', '')
+                            logger.warning(f"Retry trade failed for {signal.pair}: {error}")
+                            if 'STALE' in str(error) or 'entry_deviation' in str(reason):
+                                existing_signal.valid_until = datetime.now()
+                                self.last_signals[key] = existing_signal
+                                self._save_active_signals()
+                    except Exception as e:
+                        logger.error(f"Retry trade error for {signal.pair}: {e}")
+                return
             
             # Check if we should send notification
             if self._should_send_signal(signal):
@@ -693,6 +876,10 @@ class MarketMonitor:
                     # Persist active signals to disk
                     self._save_active_signals()
                     
+                    # Track if trade was executed for signal history
+                    traded = False
+                    trade_ticket = None
+                    
                     # Execute MT5 auto trade if enabled
                     if self.settings.MT5_AUTO_TRADE:
                         try:
@@ -700,6 +887,8 @@ class MarketMonitor:
                             if trade_result.get('success'):
                                 signal.traded = True
                                 signal.trade_ticket = trade_result.get('ticket')
+                                traded = True
+                                trade_ticket = trade_result.get('ticket')
                                 self.last_signals[key] = signal  # Update with traded status
                                 self._save_active_signals()  # Persist traded status
                                 logger.info(f"🤖 MT5 Auto trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
@@ -707,6 +896,9 @@ class MarketMonitor:
                                 logger.warning(f"MT5 trade failed: {trade_result.get('error')}")
                         except Exception as e:
                             logger.error(f"MT5 auto trade error: {e}")
+                    
+                    # Save signal to history file
+                    self._save_signal_history(signal, traded=traded, trade_ticket=trade_ticket)
         
         except Exception as e:
             logger.error(f"Error analyzing {pair}: {e}")
@@ -732,8 +924,6 @@ class MarketMonitor:
     
     async def _signal_monitoring_loop(self):
         """Signal generation loop - runs less frequently to generate new signals"""
-        import asyncio  # Import at function start to ensure availability
-        
         try:
             self.last_check = datetime.now()
             logger.info("Running signal generation cycle...")
@@ -904,9 +1094,43 @@ class MarketMonitor:
             and datetime.now() < existing_signal.valid_until
         )
         
-        # Check cooldown (same direction as existing valid signal)
+        # If existing signal is notified but NOT traded, retry the trade execution
+        if existing_still_valid and not existing_signal.traded and existing_signal.side == signal.side:
+            if self.settings.MT5_AUTO_TRADE and mt5_trader.connected:
+                # Check if position already exists (maybe manually opened)
+                existing_pos = mt5_trader.get_existing_position_for_symbol(signal.pair)
+                if existing_pos:
+                    logger.debug(f"⏭️ {signal.pair} position already exists, skip retry")
+                    return
+                
+                logger.info(f"🔄 Retrying untraded signal: {signal.pair} {signal.timeframe} {signal.side.value}")
+                try:
+                    trade_result = await mt5_trader.execute_signal(existing_signal)
+                    if trade_result.get('success'):
+                        existing_signal.traded = True
+                        existing_signal.trade_ticket = trade_result.get('ticket')
+                        self.last_signals[key] = existing_signal
+                        self._save_active_signals()
+                        logger.info(f"🤖 MT5 Retry trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
+                    else:
+                        error = trade_result.get('error', 'Unknown')
+                        reason = trade_result.get('reason', '')
+                        logger.warning(f"MT5 retry failed for {signal.pair}: {error}")
+                        # If signal is stale, expire it so new signal can be generated
+                        if 'STALE' in str(error) or 'entry_deviation' in str(reason):
+                            logger.info(f"📛 Signal {key} expired due to: {error}")
+                            existing_signal.valid_until = datetime.now()
+                            self.last_signals[key] = existing_signal
+                            self._save_active_signals()
+                except Exception as e:
+                    logger.error(f"MT5 retry error for {signal.pair}: {e}")
+            else:
+                logger.info(f"Signal in cooldown (notified, not traded): {signal.pair} {signal.timeframe}")
+            return
+        
+        # Check cooldown (same direction as existing valid signal that IS traded)
         if existing_still_valid and existing_signal.side == signal.side:
-            logger.debug(f"Signal in cooldown: {signal.pair} {signal.timeframe}")
+            logger.info(f"Signal in cooldown (already traded): {signal.pair} {signal.timeframe}")
             return
         
         # Update last_signals
@@ -925,16 +1149,29 @@ class MarketMonitor:
                 # Persist active signals to disk
                 self._save_active_signals()
                 
+                # Track if trade was executed for signal history
+                traded = False
+                trade_ticket = None
+                
                 # Execute MT5 auto trade if enabled
                 if self.settings.MT5_AUTO_TRADE:
                     try:
                         trade_result = await mt5_trader.execute_signal(signal)
                         if trade_result.get('success'):
+                            signal.traded = True
+                            signal.trade_ticket = trade_result.get('ticket')
+                            traded = True
+                            trade_ticket = trade_result.get('ticket')
+                            self.last_signals[key] = signal
+                            self._save_active_signals()
                             logger.info(f"🤖 MT5 Auto trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
                         else:
                             logger.warning(f"MT5 trade failed: {trade_result.get('error')}")
                     except Exception as e:
                         logger.error(f"MT5 auto trade error: {e}")
+                
+                # Save signal to history file
+                self._save_signal_history(signal, traded=traded, trade_ticket=trade_ticket)
     
     async def _retrain_models(self):
         """Periodic model retraining"""
@@ -992,7 +1229,6 @@ class MarketMonitor:
     async def _check_and_retrain_outdated_models(self):
         """Check for outdated models and retrain them - runs in background thread"""
         from ..ml.trainer import get_outdated_models, is_training_allowed
-        import asyncio
         
         # Check if shutdown is in progress
         if not is_training_allowed():
@@ -1046,17 +1282,24 @@ class MarketMonitor:
                     skip_count += 1
                     continue
                 
-                if 'error' in result and result.get('status') == 'failed':
+                # Check for ANY error (not just status='failed')
+                if 'error' in result:
                     logger.error(f"❌ Training failed for {pair} {timeframe}: {result['error']}")
                     fail_count += 1
+                elif 'backtest_results' in result:
+                    # Check if backtest has actual trades
+                    trading_sim = result.get('backtest_results', {}).get('trading_simulation', {})
+                    total_trades = trading_sim.get('tp_hits', 0) + trading_sim.get('sl_hits', 0) + trading_sim.get('expired_trades', 0)
+                    total_signals = trading_sim.get('total_signals', 0)
+                    # Use realistic_win_rate (actual TP/SL hit rate)
+                    win_rate = trading_sim.get('realistic_win_rate', 0)
+                    win_rate_str = f"{win_rate:.1%}" if total_trades > 0 else "N/A"
+                    
+                    logger.info(f"✅ {pair} {timeframe} trained & backtested - "
+                               f"Signals: {total_signals}, Trades: {total_trades}, Win Rate: {win_rate_str}")
+                    success_count += 1
                 else:
-                    # Check if backtest was successful
-                    if 'backtest_results' in result:
-                        logger.info(f"✅ {pair} {timeframe} trained & backtested successfully - "
-                                   f"Accuracy: {result.get('training_accuracy', 0):.1%}, "
-                                   f"Trading Acc: {result.get('trading_accuracy', 0):.1%}")
-                    else:
-                        logger.warning(f"⚠️ {pair} {timeframe} trained but backtest missing")
+                    logger.warning(f"⚠️ {pair} {timeframe} trained but backtest missing")
                     success_count += 1
                 
                 # Yield to event loop after each model to keep web responsive
@@ -1090,8 +1333,15 @@ class MarketMonitor:
         
         logger.info("Starting Market Monitor...")
         
-        # Initialize Telegram
-        await telegram_notifier.connect()
+        # Initialize Telegram (non-blocking - don't fail startup if Telegram fails)
+        try:
+            await asyncio.wait_for(telegram_notifier.connect(), timeout=15)
+        except asyncio.TimeoutError:
+            logger.warning("Telegram connection timed out - continuing without Telegram")
+        except asyncio.CancelledError:
+            logger.warning("Telegram connection cancelled - continuing without Telegram")
+        except Exception as e:
+            logger.warning(f"Telegram connection failed: {e} - continuing without Telegram")
         
         # Send startup message
         if telegram_notifier._connected:
@@ -1102,6 +1352,13 @@ class MarketMonitor:
             mt5_connected = await mt5_trader.connect()
             if mt5_connected:
                 logger.info("🤖 MT5 Auto Trading enabled and connected")
+                
+                # Register callback for consecutive loss tracking
+                mt5_trader.set_trade_close_callback(
+                    lambda is_loss, trade_info: self._update_consecutive_loss_count(is_loss)
+                )
+                logger.info("📊 Consecutive loss tracking enabled")
+                
                 # Retry untraded signals from previous session
                 await self._retry_untraded_signals()
             else:
@@ -1205,8 +1462,7 @@ class MarketMonitor:
         # Run background retrain AFTER first monitoring cycle completes
         if self._needs_background_retrain:
             logger.info("🔄 Starting background model retrain...")
-            # Run retrain in background task
-            import asyncio
+            # Run retrain in background task (asyncio already imported at module level)
             asyncio.create_task(self._background_retrain())
     
     async def stop(self):

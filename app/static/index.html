@@ -244,7 +244,7 @@
             <div class="text-base md:text-xl font-bold text-green-600" id="stats-realized">
               $0
             </div>
-            <div class="text-xs text-gray-600">Realized P/L</div>
+            <div class="text-xs text-gray-600">Trading P/L</div>
           </div>
           <div class="text-center p-2 md:p-3 bg-yellow-50 rounded">
             <div class="text-base md:text-xl font-bold text-yellow-600" id="stats-floating">
@@ -672,7 +672,7 @@
               🧪 Run Backtest All
             </button>
             <button
-              onclick="fetchReliability()"
+              onclick="fetchReliability(true)"
               class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm"
             >
               🔄 Refresh
@@ -681,6 +681,10 @@
         </div>
 
         <!-- Reliability Summary -->
+        <div id="rel-training-banner" class="hidden mb-3 p-3 bg-purple-50 border border-purple-200 rounded-lg flex items-center gap-2">
+          <div class="animate-spin h-4 w-4 border-2 border-purple-600 border-t-transparent rounded-full"></div>
+          <span class="text-sm text-purple-700">Training models in background... Backtest data will appear automatically as each model completes.</span>
+        </div>
         <div id="reliability-summary" class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3 md:gap-4 mb-4">
           <div class="text-center p-3 bg-blue-50 rounded">
             <div class="text-xl font-bold text-blue-600" id="rel-avg-score">
@@ -1568,11 +1572,40 @@
         }
       }
 
+      // Track retrain epoch for auto-refresh detection
+      let lastRetrainEpoch = 0;
+      let wasTrainingInProgress = false;
+      
       // ===== Reliability Functions =====
-      async function fetchReliability() {
+      async function fetchReliability(forceRefresh = false) {
         try {
-          const res = await fetch(`${API_BASE}/api/models/reliability-summary`);
+          // Add refresh parameter to force reload from file (get latest backtest results)
+          const url = forceRefresh 
+            ? `${API_BASE}/api/models/reliability-summary?refresh=true`
+            : `${API_BASE}/api/models/reliability-summary`;
+          const res = await fetch(url);
           const data = await res.json();
+          
+          // Detect training completion: epoch changed = new model finished training
+          const currentEpoch = data.retrain_epoch || 0;
+          const isTraining = data.training_in_progress || false;
+          
+          if (currentEpoch > lastRetrainEpoch && lastRetrainEpoch > 0) {
+            // A model just finished training - data in cache is already updated
+            // No need to force reload, the _trainers cache has the latest data
+            console.log(`Training epoch changed: ${lastRetrainEpoch} → ${currentEpoch}`);
+          }
+          lastRetrainEpoch = currentEpoch;
+          
+          // When training just completed (was training → not training), force one more refresh
+          if (wasTrainingInProgress && !isTraining) {
+            console.log("Training completed - scheduling force refresh");
+            wasTrainingInProgress = false;
+            // Force refresh after short delay to ensure all cache is updated
+            setTimeout(() => fetchReliability(false), 3000);
+          }
+          wasTrainingInProgress = isTraining;
+          
           reliabilityData = data;
           reliabilityPage = 1;
           updateReliabilityUI();
@@ -1583,6 +1616,14 @@
 
       function updateReliabilityUI() {
         const data = reliabilityData;
+        
+        // Show/hide training-in-progress banner
+        const trainingBannerEl = document.getElementById("rel-training-banner");
+        if (data.training_in_progress) {
+          trainingBannerEl.classList.remove("hidden");
+        } else {
+          trainingBannerEl.classList.add("hidden");
+        }
         
         // Update summary
         const summary = data.summary || {};
@@ -1679,7 +1720,7 @@
           }</td>
             <td class="px-3 py-2 text-center text-xs">${tpSlDisplay}</td>
             <td class="px-3 py-2 text-center text-gray-600">${
-              totalTrades > 0 ? totalTrades : "--"
+              totalTrades > 0 ? totalTrades : (needsBacktest ? "--" : "0")
             }</td>
             <td class="px-3 py-2 text-center">
               <button onclick="runBacktest('${model.pair}', '${
@@ -1790,7 +1831,7 @@
         btn.disabled = false;
         btn.textContent = "🧪 Run Backtest All";
         statusEl.innerHTML = `<span class="text-green-600">✅ Completed: ${completed} successful, ${failed} failed</span>`;
-        fetchReliability(); // Refresh table
+        fetchReliability(true); // Refresh table with force reload to get latest results
       }
 
       // ============== Active Positions ==============
@@ -2092,13 +2133,13 @@
         document.getElementById("stats-partial").textContent =
           stats.partial_closes || 0;
 
-        // Realized profit (from partial closes + closed trades)
-        const realized = stats.realized_profit || 0;
+        // Trading P/L (from closed trades)
+        const realized = stats.trading_pl || 0;
         const realizedEl = document.getElementById("stats-realized");
         realizedEl.textContent = `${
           realized >= 0 ? "+" : ""
         }$${realized.toFixed(2)}`;
-        realizedEl.className = `text-xl font-bold ${
+        realizedEl.className = `text-base md:text-xl font-bold ${
           realized >= 0 ? "text-green-600" : "text-red-600"
         }`;
 
@@ -2108,7 +2149,7 @@
         floatingEl.textContent = `${
           floating >= 0 ? "+" : ""
         }$${floating.toFixed(2)}`;
-        floatingEl.className = `text-xl font-bold ${
+        floatingEl.className = `text-base md:text-xl font-bold ${
           floating >= 0 ? "text-green-600" : "text-red-600"
         }`;
 
@@ -2118,7 +2159,7 @@
         netEl.textContent = `${netProfit >= 0 ? "+" : ""}$${netProfit.toFixed(
           2
         )}`;
-        netEl.className = `text-xl font-bold ${
+        netEl.className = `text-base md:text-xl font-bold ${
           netProfit >= 0 ? "text-green-600" : "text-red-600"
         }`;
 
@@ -2255,12 +2296,16 @@
           const tp3Hit = trade.tp3_hit || trade.close_reason === 'TP3' ? '✅' : '❌';
           const slHit = trade.sl_hit ? '💀' : '-';
           
-          const tradeProfit = trade.total_profit || trade.profit || 0;
+          const tradeProfit = trade.total_profit ?? trade.final_profit ?? trade.profit ?? 0;
           const hasDataIssue = trade.has_data_issue || false;
-          const profitColor = tradeProfit > 0 ? 'text-green-600' : (tradeProfit < 0 ? 'text-red-600' : 'text-gray-400');
+          let profitColor = tradeProfit > 0 ? 'text-green-600' : (tradeProfit < 0 ? 'text-red-600' : 'text-gray-400');
           let profitText;
           if (hasDataIssue) {
             profitText = '⚠️ N/A';
+          } else if (tradeProfit === 0 && trade.sl_hit) {
+            // SL hit but profit data missing from MT5
+            profitText = '💀 SL';
+            profitColor = 'text-red-500';
           } else {
             profitText = tradeProfit > 0 ? `+$${tradeProfit.toFixed(2)}` : (tradeProfit < 0 ? `-$${Math.abs(tradeProfit).toFixed(2)}` : '$0.00');
           }
@@ -2492,10 +2537,18 @@
       // Auto-refresh every 30 seconds
       setInterval(fetchStatus, 30000);
       setInterval(fetchModelsInfo, 60000);
-      setInterval(fetchReliability, 60000);
+      // Reliability refreshes faster (15s) during training, normal (60s) otherwise
+      let reliabilityInterval = setInterval(fetchReliability, 60000);
+      function adjustReliabilityRefreshRate() {
+        clearInterval(reliabilityInterval);
+        const interval = wasTrainingInProgress ? 15000 : 60000;
+        reliabilityInterval = setInterval(fetchReliability, interval);
+      }
+      setInterval(adjustReliabilityRefreshRate, 30000); // Re-check rate every 30s
       setInterval(fetchPositions, 10000); // Refresh positions every 10s
       setInterval(fetchStatistics, 60000);
       setInterval(fetchTradeHistory, 60000); // Refresh trade history every 60s
+      setInterval(fetchSignalHistory, 60000); // Refresh signal history every 60s
     </script>
   </body>
 </html>

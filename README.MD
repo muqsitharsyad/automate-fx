@@ -408,6 +408,31 @@ Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting. Th
 
 ## Changelog
 
+### v2.4.0 (February 20, 2026)
+- ✅ **Fix Backtest SL/TP Simulation** - Perbaiki bug yang menampilkan TP/SL/Expired = 0/0/0
+  - Penyebab: `compute_all_indicators()` mengembalikan dict, bukan DataFrame
+  - Solusi: Konversi dict indicators ke kolom DataFrame di trainer.py
+- ✅ **Fix asyncio.CancelledError** - Hapus duplicate `import asyncio` lokal di monitor.py yang meng-shadow module-level import
+- ✅ **Fix Telegram Blocking Startup** - Koneksi Telegram sekarang non-blocking dengan timeout 15 detik
+- ✅ **Sync Backtest dengan Real Trade**:
+  - Trend Alignment: Update backtest untuk include EMA200 + weak_bullish/weak_bearish (sama dengan generator.py)
+  - ATR Multipliers: Tambah pair-specific multipliers di backtest:
+    - Gold/Silver: 1.2x (volatilitas tinggi)
+    - JPY pairs: 1.1x
+    - Regular pairs: 1.0x
+- ✅ **Dynamic CV Accuracy Threshold** - `is_model_reliable()` sekarang menggunakan threshold dari config, bukan flag tersimpan
+  - Perubahan threshold langsung berlaku tanpa perlu retrain
+- ✅ **Lower CV Threshold** - `MIN_CV_ACCURACY` diturunkan dari 38% → 35% untuk mengaktifkan lebih banyak model
+
+**Filter Signal Aktif (Konsisten di Backtest & Real Trade):**
+| Filter | Fungsi | Default |
+|--------|--------|---------|
+| `ONLY_TRADE_TRENDING` | Block jika ADX < 20 | Enabled |
+| `REQUIRE_TREND_ALIGNMENT` | Block counter-trend signal | Enabled |
+| `ENABLE_MTF_CONFLUENCE` | Require H4+D1 setuju | Enabled |
+| `MIN_CV_ACCURACY` | Block model CV < 35% | 0.35 |
+| `MIN_REALISTIC_WIN_RATE` | Block jika backtest WR < 45% | 0.45 |
+
 ### v2.3.1 (January 28, 2026)
 - ✅ **Pagination UI** - Trade History dan Model Reliability menampilkan 5 item per halaman dengan navigasi Prev/Next
 - ✅ **F-String Format Fix** - Perbaiki error format specifier pada notifikasi TP hit di Telegram

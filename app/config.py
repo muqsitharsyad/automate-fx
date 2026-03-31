@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     TELEGRAM_CHAT_ID: str = ""
     
     # Trading Configuration
-    MIN_CONFIDENCE: float = 0.75
+    MIN_CONFIDENCE: float = 0.70
     MONITOR_INTERVAL_SECONDS: int = 60  # Legacy - kept for compatibility
     POSITION_CHECK_INTERVAL: int = 30   # How often to check positions (trailing, breakeven, partial close)
     SIGNAL_CHECK_INTERVAL: int = 300    # How often to generate new signals (5 min default)
@@ -37,6 +37,18 @@ class Settings(BaseSettings):
     MAX_DAILY_LOSS_PERCENT: float = 3.0  # Stop trading after this % loss in a day
     BLOCK_CORRELATED_PAIRS: bool = True  # Don't open if correlated pair already open
     
+    # ML Model Quality Safeguards
+    MIN_CV_ACCURACY: float = 0.35  # Minimum cross-validation accuracy (reject models below this)
+    MIN_REALISTIC_WIN_RATE: float = 0.45  # Minimum realistic backtest win rate to trust model
+    MAX_CONSECUTIVE_LOSSES: int = 3  # Stop trading after this many consecutive SL hits
+    CONSECUTIVE_LOSS_COOLDOWN_HOURS: int = 4  # Hours to wait after hitting consecutive loss limit
+    REQUIRE_TREND_ALIGNMENT: bool = True  # Only trade in direction of major trend
+    
+    # Multi-Timeframe Confluence Settings
+    ENABLE_MTF_CONFLUENCE: bool = True  # Require multiple timeframes to agree before signal
+    MTF_MIN_AGREEMENT: int = 2  # Minimum number of timeframes that must agree (out of 3: H1, H4, D1)
+    ONLY_TRADE_TRENDING: bool = True  # Only trade when ADX indicates trending market
+    
     # Trading Session Filter (UTC hours)
     # Best trading hours for major pairs
     TRADING_SESSION_START: int = 7   # 7 AM UTC (London open)
@@ -53,7 +65,7 @@ class Settings(BaseSettings):
     LOOKBACK_BARS_H4: int = 1500   # H4: ~8 months of data (6000 hours)
     LOOKBACK_BARS_D1: int = 750    # D1: ~3 years of data (750 days)
     
-    RETRAIN_ON_STARTUP: bool = False  # Retrain outdated models before first signal (delays startup)
+    RETRAIN_ON_STARTUP: bool = True  # Retrain outdated models before first signal (delays startup)
     FORCE_RETRAIN_AFTER_HOURS: int = 48  # FORCE retrain if model older than this (no signal until retrained)
     
     # Backtest Settings (days of recent data to test)
@@ -69,10 +81,13 @@ class Settings(BaseSettings):
     MT5_AUTO_BREAKEVEN: bool = True  # Auto move SL to breakeven after TP1
     MT5_PARTIAL_CLOSE: bool = True  # Enable partial close at TP levels
     MT5_TRAILING_STOP: bool = True  # Enable trailing stop
-    MT5_TRAILING_STOP_PIPS: int = 20  # Trailing stop distance in pips
+    MT5_TRAILING_STOP_PIPS: int = 20  # Trailing stop distance in pips (H1 default, adaptive per TF)
+    MT5_TRAILING_STOP_PIPS_H4: int = 40  # H4: wider trailing for swing trades
+    MT5_TRAILING_STOP_PIPS_D1: int = 70  # D1: much wider trailing for daily trades
     MT5_TRAILING_STEP_PIPS: int = 10  # Move trailing stop every X pips of profit
     MT5_TRAILING_AFTER_TP1: bool = True  # Only start trailing after TP1 hit
     MT5_LOT_SIZE: float = 0.01  # Default lot size for trades
+    MT5_CENT_ACCOUNT: bool = False  # True jika menggunakan akun Standard Cent (lot 1,000 units)
     
     # Max Trade Age per Timeframe (Pro Trader Style)
     # Trade will be auto-closed if older than this (in hours)
@@ -108,7 +123,12 @@ def get_settings() -> Settings:
 
 
 def sync_account_size_from_mt5():
-    """Sync account size from MT5 balance if connected"""
+    """Sync account size from MT5 balance if connected
+    
+    Standard Cent accounts report balance in cents (USC).
+    e.g., $100 deposit → MT5 shows 10,000 USC.
+    We convert to real USD for all internal calculations.
+    """
     try:
         from app.trading.mt5_trader import mt5_trader
         
@@ -117,13 +137,19 @@ def sync_account_size_from_mt5():
             if account_info and account_info.get('balance'):
                 new_balance = account_info['balance']
                 settings = get_settings()
+                
+                # Cent account: convert from cents to USD
+                if settings.MT5_CENT_ACCOUNT:
+                    new_balance = new_balance / 100.0
+                
                 old_balance = settings.ACCOUNT_SIZE
                 
                 # Update if balance changed significantly (>1% difference)
-                if abs(new_balance - old_balance) / old_balance > 0.01:
+                if abs(new_balance - old_balance) / max(old_balance, 1) > 0.01:
                     settings.update_account_size(new_balance)
                     from loguru import logger
-                    logger.info(f"💰 Account size updated: ${old_balance:.2f} → ${new_balance:.2f}")
+                    logger.info(f"💰 Account size updated: ${old_balance:.2f} → ${new_balance:.2f}"
+                               f"{' (cent→USD)' if settings.MT5_CENT_ACCOUNT else ''}")
                     return True
         return False
     except Exception as e:

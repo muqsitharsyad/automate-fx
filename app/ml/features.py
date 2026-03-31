@@ -9,12 +9,19 @@ from loguru import logger
 from ..indicators.technical import compute_all_indicators, TechnicalIndicators
 
 
-def create_features(df: pd.DataFrame) -> pd.DataFrame:
+def create_features(df: pd.DataFrame, normalize: bool = True) -> pd.DataFrame:
     """
     Create comprehensive feature set for ML models
     
+    Enhanced with:
+    - Trend-following features for better direction prediction
+    - Momentum divergence detection
+    - Market regime classification
+    - Feature normalization for better model performance
+    
     Args:
         df: DataFrame with OHLCV data
+        normalize: Whether to normalize features (recommended)
         
     Returns:
         DataFrame with all features
@@ -25,12 +32,12 @@ def create_features(df: pd.DataFrame) -> pd.DataFrame:
     
     features = pd.DataFrame(index=df.index)
     
-    # Price features
-    features['close'] = df['close']
-    features['open'] = df['open']
-    features['high'] = df['high']
-    features['low'] = df['low']
-    features['volume'] = df['volume']
+    # ========== RAW PRICES (will be normalized later) ==========
+    close = df['close']
+    open_price = df['open']
+    high = df['high']
+    low = df['low']
+    volume = df['volume']
     
     # Returns
     features['return_1'] = df['close'].pct_change(1)
@@ -129,32 +136,195 @@ def create_features(df: pd.DataFrame) -> pd.DataFrame:
         features[f'return_lag_{lag}'] = features['return_1'].shift(lag)
         features[f'rsi_lag_{lag}'] = features['rsi14'].shift(lag)
     
+    # ========== ENHANCED TREND FEATURES ==========
+    # Trend strength using multiple EMAs
+    features['trend_strength'] = (
+        (close > features['ema9']).astype(int) +
+        (close > features['ema21']).astype(int) +
+        (close > features['ema50']).astype(int) +
+        (close > features['ema200']).astype(int) +
+        (features['ema9'] > features['ema21']).astype(int) +
+        (features['ema21'] > features['ema50']).astype(int) +
+        (features['ema50'] > features['ema200']).astype(int)
+    ) / 7  # Normalized 0-1
+    
+    # Trend consistency (same direction over multiple periods)
+    features['trend_consistency_5'] = (features['return_1'].rolling(5).apply(
+        lambda x: (x > 0).sum() / len(x) if len(x) > 0 else 0.5
+    ))
+    features['trend_consistency_10'] = (features['return_1'].rolling(10).apply(
+        lambda x: (x > 0).sum() / len(x) if len(x) > 0 else 0.5
+    ))
+    
+    # ========== MOMENTUM DIVERGENCE ==========
+    # Price making new high but RSI not = bearish divergence signal
+    price_high_20 = (close == close.rolling(20).max()).astype(int)
+    rsi_high_20 = (features['rsi14'] == features['rsi14'].rolling(20).max()).astype(int)
+    features['bearish_divergence'] = (price_high_20 == 1) & (rsi_high_20 == 0)
+    features['bearish_divergence'] = features['bearish_divergence'].astype(int)
+    
+    price_low_20 = (close == close.rolling(20).min()).astype(int)
+    rsi_low_20 = (features['rsi14'] == features['rsi14'].rolling(20).min()).astype(int)
+    features['bullish_divergence'] = (price_low_20 == 1) & (rsi_low_20 == 0)
+    features['bullish_divergence'] = features['bullish_divergence'].astype(int)
+    
+    # ========== MARKET REGIME ==========
+    # Classify market: trending up (1), trending down (-1), ranging (0)
+    adx_threshold = 25
+    features['is_trending'] = (features['adx'] > adx_threshold).astype(int)
+    features['trend_direction'] = np.where(
+        features['plus_di'] > features['minus_di'], 1,
+        np.where(features['plus_di'] < features['minus_di'], -1, 0)
+    )
+    features['market_regime'] = features['is_trending'] * features['trend_direction']
+    
+    # ========== SUPPORT/RESISTANCE PROXIMITY ==========
+    range_20 = features['highest_20'] - features['lowest_20']
+    features['proximity_to_resistance'] = (features['highest_20'] - close) / (range_20 + 1e-10)
+    features['proximity_to_support'] = (close - features['lowest_20']) / (range_20 + 1e-10)
+    
+    # ========== MOMENTUM ACCELERATION ==========
+    features['rsi_acceleration'] = features['rsi_diff'].diff()
+    features['macd_acceleration'] = features['macd_hist_diff'].diff()
+    
+    # ========== OVERBOUGHT/OVERSOLD ZONES ==========
+    features['rsi_overbought'] = (features['rsi14'] > 70).astype(int)
+    features['rsi_oversold'] = (features['rsi14'] < 30).astype(int)
+    features['stoch_overbought'] = (features['stoch_k'] > 80).astype(int)
+    features['stoch_oversold'] = (features['stoch_k'] < 20).astype(int)
+    
+    # ========== VOLATILITY REGIME ==========
+    atr_mean = features['atr14'].rolling(50).mean()
+    features['volatility_regime'] = features['atr14'] / (atr_mean + 1e-10)
+    features['is_high_volatility'] = (features['volatility_regime'] > 1.5).astype(int)
+    features['is_low_volatility'] = (features['volatility_regime'] < 0.5).astype(int)
+    
+    # ========== CANDLE PATTERN SCORES ==========
+    # Bullish candle: close > open, strong body
+    features['bullish_candle'] = ((close > open_price) & (features['body_to_range'] > 0.6)).astype(int)
+    features['bearish_candle'] = ((close < open_price) & (features['body_to_range'] > 0.6)).astype(int)
+    
     # Clean up
     features = features.replace([np.inf, -np.inf], np.nan)
     features = features.ffill().fillna(0)
     
+    # ========== FEATURE NORMALIZATION ==========
+    if normalize:
+        # Normalize price-based features relative to close price
+        price_cols = ['close', 'open', 'high', 'low', 'ema9', 'ema21', 'ema50', 'ema200',
+                      'bb_upper', 'bb_middle', 'bb_lower', 'highest_20', 'lowest_20']
+        for col in price_cols:
+            if col in features.columns:
+                features[col] = features[col] / close - 1  # Relative to current close
+        
+        # Drop raw lag prices (keep return lags which are already normalized)
+        drop_cols = [c for c in features.columns if c.startswith('close_lag_')]
+        features = features.drop(columns=drop_cols, errors='ignore')
+    
     return features
 
 
-def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001) -> pd.Series:
+def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001, 
+                  use_trend_labels: bool = True) -> pd.Series:
     """
     Create labels for ML training
+    
+    Enhanced with trend-following labels:
+    - Instead of just future return, considers trend continuation
+    - Uses SL/TP-like logic for more realistic labels
     
     Args:
         df: DataFrame with OHLCV data
         n_bars: Number of bars to look ahead
         threshold: Minimum return threshold
+        use_trend_labels: Use enhanced trend-following labels
         
     Returns:
         Series with labels: 1 (long), -1 (short), 0 (neutral)
     """
     close = df['close']
-    future_close = close.shift(-n_bars)
-    returns = (future_close - close) / close
+    high = df['high']
+    low = df['low']
+    
+    if not use_trend_labels:
+        # Original simple label creation
+        future_close = close.shift(-n_bars)
+        returns = (future_close - close) / close
+        
+        labels = pd.Series(0, index=df.index)
+        labels[returns > threshold] = 1
+        labels[returns < -threshold] = -1
+        return labels
+    
+    # ========== ENHANCED TREND-FOLLOWING LABELS ==========
+    # Instead of just looking at close price after n_bars,
+    # we simulate: did price hit TP before SL within n_bars?
     
     labels = pd.Series(0, index=df.index)
-    labels[returns > threshold] = 1
-    labels[returns < -threshold] = -1
+    
+    # Calculate ATR for dynamic thresholds
+    from ..indicators.technical import TechnicalIndicators
+    ti = TechnicalIndicators()
+    atr = ti.atr(df, 14)
+    
+    for i in range(len(df) - n_bars):
+        entry = close.iloc[i]
+        current_atr = atr.iloc[i] if not pd.isna(atr.iloc[i]) else entry * 0.001
+        
+        # Dynamic SL/TP based on ATR
+        # MUST MATCH live trading RR to avoid label-signal mismatch!
+        # Live trading uses ATR × 1.2~1.8 for SL, and TP1 = 0.5~0.7R
+        # So: SL = 1.5 ATR, TP = ~0.75 ATR (≈ TP1 at 0.5R of 1.5 ATR SL)
+        # This trains the model to find entries where TP1 is reachable
+        sl_distance = current_atr * 1.5
+        tp_distance = current_atr * 0.8  # ~0.53R - matches TP1 target in live trading
+        
+        # For LONG: check if high hits TP before low hits SL
+        long_tp = entry + tp_distance
+        long_sl = entry - sl_distance
+        
+        # For SHORT: check if low hits TP before high hits SL
+        short_tp = entry - tp_distance
+        short_sl = entry + sl_distance
+        
+        long_hit_tp = False
+        long_hit_sl = False
+        short_hit_tp = False
+        short_hit_sl = False
+        
+        # Look forward n_bars
+        for j in range(1, min(n_bars + 1, len(df) - i)):
+            future_high = high.iloc[i + j]
+            future_low = low.iloc[i + j]
+            
+            # Check LONG outcome
+            if not long_hit_tp and not long_hit_sl:
+                if future_low <= long_sl:
+                    long_hit_sl = True
+                elif future_high >= long_tp:
+                    long_hit_tp = True
+            
+            # Check SHORT outcome
+            if not short_hit_tp and not short_hit_sl:
+                if future_high >= short_sl:
+                    short_hit_sl = True
+                elif future_low <= short_tp:
+                    short_hit_tp = True
+        
+        # Determine label based on which setup would have worked
+        if long_hit_tp and not long_hit_sl:
+            labels.iloc[i] = 1  # LONG would have worked
+        elif short_hit_tp and not short_hit_sl:
+            labels.iloc[i] = -1  # SHORT would have worked
+        else:
+            # Both or neither worked - use simple return as tiebreaker
+            if i + n_bars < len(close):
+                future_return = (close.iloc[i + n_bars] - entry) / entry
+                if future_return > threshold:
+                    labels.iloc[i] = 1
+                elif future_return < -threshold:
+                    labels.iloc[i] = -1
+                # else: stays 0 (neutral)
     
     return labels
 

@@ -3,6 +3,7 @@ Automate Analysis Forex - Main Application
 Real-time Forex Analysis and Trading Signal Generator
 """
 import asyncio
+import math
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import List, Dict, Optional
@@ -14,6 +15,8 @@ from fastapi.responses import JSONResponse, RedirectResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pathlib import Path
+import json
+import numpy as np
 
 from .config import get_settings, TRADING_PAIRS, PAIR_NAMES, TIMEFRAMES, LOGS_DIR, cleanup_old_logs
 from .schemas import (
@@ -25,6 +28,56 @@ from .monitor.monitor import market_monitor
 from .notifications.telegram import telegram_notifier
 from .data.fetcher import data_fetcher
 from .ml.trainer import train_model, get_trainer, get_all_models_info
+
+
+class NaNSafeJSONEncoder(json.JSONEncoder):
+    """Custom JSON encoder that handles NaN, Inf, and numpy types"""
+    def default(self, obj):
+        if isinstance(obj, (np.floating, np.integer)):
+            return float(obj) if not (math.isnan(obj) or math.isinf(obj)) else None
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        return super().default(obj)
+    
+    def encode(self, obj):
+        return super().encode(self._sanitize(obj))
+    
+    def _sanitize(self, obj):
+        if isinstance(obj, dict):
+            return {k: self._sanitize(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [self._sanitize(v) for v in obj]
+        elif isinstance(obj, float):
+            if math.isnan(obj) or math.isinf(obj):
+                return None
+            return obj
+        elif isinstance(obj, (np.floating, np.integer)):
+            val = float(obj)
+            return None if (math.isnan(val) or math.isinf(val)) else val
+        return obj
+
+
+class NaNSafeJSONResponse(JSONResponse):
+    """JSONResponse that handles NaN and Inf values"""
+    def render(self, content) -> bytes:
+        return json.dumps(
+            content,
+            ensure_ascii=False,
+            allow_nan=False,
+            cls=NaNSafeJSONEncoder,
+            default=str  # Fallback for datetime etc
+        ).encode("utf-8")
+
+
+def sanitize_float(value, default=None):
+    """Sanitize float values for JSON serialization (NaN/Inf not allowed)"""
+    if value is None:
+        return default
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return default
+    return value
+
 
 # Get settings for log level
 _settings = get_settings()
@@ -72,6 +125,9 @@ async def lifespan(app: FastAPI):
     # Start market monitor automatically
     try:
         await market_monitor.start()
+    except asyncio.CancelledError:
+        logger.warning("Startup was cancelled - stopping gracefully")
+        raise  # Re-raise to allow proper shutdown
     except Exception as e:
         logger.error(f"Failed to start monitor: {e}")
     
@@ -79,15 +135,21 @@ async def lifespan(app: FastAPI):
     
     # Cleanup
     logger.info("Shutting down...")
-    await market_monitor.stop()
+    try:
+        await market_monitor.stop()
+    except asyncio.CancelledError:
+        logger.warning("Shutdown was cancelled")
+    except Exception as e:
+        logger.error(f"Error during shutdown: {e}")
 
 
-# Create FastAPI app
+# Create FastAPI app with custom JSON response that handles NaN/Inf
 app = FastAPI(
     title="Automate Analysis Forex",
     description="Real-time Forex Analysis and Trading Signal Generator with Telegram Notifications",
     version="2.0.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    default_response_class=NaNSafeJSONResponse
 )
 
 # Add CORS middleware
@@ -440,18 +502,26 @@ async def sync_account_balance():
     success = sync_account_size_from_mt5()
     account_info = mt5_trader.get_account_info()
     
+    # Convert cent balance to USD for display
+    is_cent = getattr(_settings, 'MT5_CENT_ACCOUNT', False)
+    
     if success and account_info:
+        display_balance = account_info['balance'] / 100.0 if is_cent else account_info['balance']
+        display_equity = account_info['equity'] / 100.0 if is_cent else account_info['equity']
         return {
             "success": True,
             "message": "Account balance synced",
-            "balance": account_info['balance'],
-            "equity": account_info['equity']
+            "balance": display_balance,
+            "equity": display_equity,
+            "is_cent_account": is_cent
         }
     else:
+        raw_balance = account_info['balance'] if account_info else None
+        display_balance = raw_balance / 100.0 if (is_cent and raw_balance) else raw_balance
         return {
             "success": False,
             "message": "No significant change or sync failed",
-            "balance": account_info['balance'] if account_info else None
+            "balance": display_balance
         }
 
 
@@ -510,30 +580,35 @@ async def run_backtest(pair: str, timeframe: str = "H1", test_size: float = 0.2)
 
 
 @app.get("/api/models/reliability-summary")
-async def get_all_models_reliability():
-    """Get reliability summary for all models"""
+async def get_all_models_reliability(refresh: bool = False):
+    """Get reliability summary for all models
+    
+    Args:
+        refresh: If True, force reload models from file to get latest backtest results
+    """
     from .config import TRADING_PAIRS, SIGNAL_TIMEFRAMES
     
     results = []
     
     for pair in TRADING_PAIRS:
         for tf in SIGNAL_TIMEFRAMES:
-            trainer = get_trainer(pair, tf)
+            # Use force_reload when refresh=True to get latest backtest results
+            trainer = get_trainer(pair, tf, force_reload=refresh)
             if trainer.models:
                 reliability = trainer.get_reliability_score()
                 results.append({
                     "pair": pair,
                     "timeframe": tf,
-                    "score": reliability['score'],
+                    "score": sanitize_float(reliability['score'], 0),
                     "rating": reliability['rating'],
-                    "cv_accuracy": reliability.get('cv_accuracy'),
-                    "f1_score": reliability.get('f1_score'),
-                    "backtest_accuracy": reliability.get('backtest_accuracy'),
+                    "cv_accuracy": sanitize_float(reliability.get('cv_accuracy')),
+                    "f1_score": sanitize_float(reliability.get('f1_score')),
+                    "backtest_accuracy": sanitize_float(reliability.get('backtest_accuracy')),
                     # Trading simulation (real trading accuracy)
-                    "trading_accuracy": reliability.get('trading_accuracy'),
-                    "win_rate": reliability.get('win_rate'),
+                    "trading_accuracy": sanitize_float(reliability.get('trading_accuracy')),
+                    "win_rate": sanitize_float(reliability.get('win_rate')),
                     # REALISTIC backtest metrics (SL/TP simulation)
-                    "realistic_win_rate": reliability.get('realistic_win_rate'),
+                    "realistic_win_rate": sanitize_float(reliability.get('realistic_win_rate')),
                     "tp_hits": reliability.get('tp_hits'),
                     "sl_hits": reliability.get('sl_hits'),
                     "expired_trades": reliability.get('expired_trades'),
@@ -542,12 +617,12 @@ async def get_all_models_reliability():
                 })
     
     # Sort by realistic_win_rate first, then score
-    results.sort(key=lambda x: (x.get('realistic_win_rate') or 0, x['score']), reverse=True)
+    results.sort(key=lambda x: (sanitize_float(x.get('realistic_win_rate'), 0), sanitize_float(x['score'], 0)), reverse=True)
     
     # Calculate overall stats
     if results:
         # Only include models with valid scores in average
-        valid_scores = [r['score'] for r in results if r['score'] > 0]
+        valid_scores = [r['score'] for r in results if r['score'] and r['score'] > 0]
         avg_score = sum(valid_scores) / len(valid_scores) if valid_scores else 0
         
         # Calculate average realistic win rate
@@ -569,10 +644,12 @@ async def get_all_models_reliability():
         excellent = good = fair = poor = unknown = 0
         total_tp = total_sl = 0
     
+    from .ml.trainer import is_any_training_in_progress, get_retrain_epoch
+    
     return {
         "summary": {
-            "average_score": round(avg_score, 1),
-            "average_realistic_wr": round(avg_realistic_wr, 1),
+            "average_score": sanitize_float(round(avg_score, 1), 0),
+            "average_realistic_wr": sanitize_float(round(avg_realistic_wr, 1), 0),
             "total_tp_hits": total_tp,
             "total_sl_hits": total_sl,
             "excellent": excellent,
@@ -582,6 +659,8 @@ async def get_all_models_reliability():
             "unknown": unknown,
             "total": len(results)
         },
+        "training_in_progress": is_any_training_in_progress(),
+        "retrain_epoch": get_retrain_epoch(),
         "models": results
     }
 
@@ -1514,7 +1593,8 @@ async def get_signal_statistics():
     
     # Analyze trade history (fully closed trades)
     for trade in trade_history:
-        profit = trade.get("profit", 0)
+        # Use total_profit (from _record_trade_history) with fallback to profit
+        profit = trade.get("total_profit", trade.get("final_profit", trade.get("profit", 0))) or 0
         pair = trade.get("pair", "UNKNOWN")
         side = trade.get("side", "long")
         
@@ -1528,6 +1608,9 @@ async def get_signal_statistics():
         
         stats["closed_trades"] += 1
         
+        # Handle SL hit with 0 profit (missing deal data)
+        sl_hit = trade.get("sl_hit", False) or trade.get("close_reason") == "SL"
+        
         if profit > 0:
             stats["winning_trades"] += 1
             stats["total_profit"] += profit
@@ -1535,6 +1618,10 @@ async def get_signal_statistics():
         elif profit < 0:
             stats["losing_trades"] += 1
             stats["total_loss"] += abs(profit)
+            stats["by_side"][side]["losses"] = stats["by_side"][side].get("losses", 0) + 1
+        elif sl_hit:
+            # SL hit but profit=0 means deal data missing, still a loss
+            stats["losing_trades"] += 1
             stats["by_side"][side]["losses"] = stats["by_side"][side].get("losses", 0) + 1
         else:
             stats["breakeven_trades"] += 1
@@ -1557,16 +1644,21 @@ async def get_signal_statistics():
     # Calculate rates  
     stats["total_trades"] = stats["closed_trades"] + stats["open_positions"]
     
-    # Net profit = realized (partial closes) + closed trades profit + floating
-    stats["net_profit"] = stats["realized_profit"] + stats["total_profit"] - stats["total_loss"] + stats["floating_profit"]
+    # Trading P/L = closed trades profit - loss (total_profit already from deal history)
+    trading_pl = stats["total_profit"] - stats["total_loss"]
     
-    # Win rate based on TP1 hits (partial wins) + full wins
-    total_win_events = stats["tp1_hits"] + stats["winning_trades"]
-    total_loss_events = stats["losing_trades"]
-    total_events = total_win_events + total_loss_events
+    # Net profit = closed trades P/L + realized from open partials + floating
+    # Note: realized_profit is from ACTIVE open positions' partial closes only
+    stats["net_profit"] = trading_pl + stats["realized_profit"] + stats["floating_profit"]
     
-    if total_events > 0:
-        stats["win_rate"] = (total_win_events / total_events) * 100
+    # Also expose trading_pl separately for the dashboard
+    stats["trading_pl"] = trading_pl
+    
+    # Win rate based on closed trades only (more accurate than mixing TP hits)
+    total_closed = stats["winning_trades"] + stats["losing_trades"] + stats["breakeven_trades"]
+    
+    if total_closed > 0:
+        stats["win_rate"] = (stats["winning_trades"] / total_closed) * 100
     
     if stats["closed_trades"] > 0:
         stats["avg_profit_per_trade"] = (stats["total_profit"] - stats["total_loss"]) / stats["closed_trades"]
@@ -1630,17 +1722,24 @@ async def get_trade_history(
     normalized_history = []
     for trade in history:
         result["stats"]["total_trades"] += 1
-        profit = trade.get("total_profit", trade.get("profit", 0))
+        profit = trade.get("total_profit", trade.get("final_profit", trade.get("profit", 0))) or 0
         
         # Check if this trade has data issue (close_price equals entry_price with 0 profit)
+        # Use relative tolerance for different price ranges (XAUUSD ~4500, EURUSD ~1.1)
         close_price = trade.get("close_price", 0)
         entry_price = trade.get("entry_price", 0)
-        has_data_issue = (profit == 0 and close_price and entry_price and 
-                          abs(close_price - entry_price) < 0.001)
+        if entry_price and entry_price > 0:
+            relative_diff = abs(close_price - entry_price) / entry_price if close_price else 1
+        else:
+            relative_diff = 1
         
-        # Only add to total profit if not a data issue
-        if not has_data_issue:
-            result["stats"]["total_profit"] += profit
+        # Data issue = profit is exactly 0 AND close price is suspiciously close to entry
+        # But NOT if SL was explicitly hit (that's a real trade, just missing profit data)
+        sl_hit_explicit = trade.get("sl_hit", False) or trade.get("close_reason") == "SL"
+        has_data_issue = (profit == 0 and relative_diff < 0.0001 and not sl_hit_explicit)
+        
+        # Add to total profit
+        result["stats"]["total_profit"] += profit
         
         # Infer close_reason for legacy trades
         close_reason = trade.get("close_reason")
@@ -1668,16 +1767,20 @@ async def get_trade_history(
         }
         normalized_history.append(normalized_trade)
         
-        # Count wins/losses (exclude data issue trades from losing count)
+        # Count wins/losses
         if profit > 0:
             result["stats"]["winning_trades"] += 1
         elif profit < 0:
             result["stats"]["losing_trades"] += 1
+        elif sl_hit:
+            # SL hit with 0 profit = missing data, count as loss
+            result["stats"]["losing_trades"] += 1
         elif has_data_issue:
-            # Don't count as losing if it's a data issue
+            # Genuine data issue (not SL), don't count
             pass
         else:
-            result["stats"]["losing_trades"] += 1
+            # Breakeven
+            pass
         
         if trade.get("tp1_hit"):
             result["stats"]["tp1_hits"] += 1

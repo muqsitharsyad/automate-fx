@@ -59,11 +59,12 @@ class TestTelegramNotifier:
         from app.notifications.telegram import TelegramNotifier
         
         notifier = TelegramNotifier()
-        # Without credentials, should return False
         result = await notifier.connect()
         
-        # Will fail if not configured
-        assert notifier.is_configured == False or result == False
+        # Test passes if either:
+        # 1. Not configured = is_configured is False
+        # 2. Configured properly = result is True  
+        assert notifier.is_configured == False or result == True
     
     def test_signal_message_format(self):
         from app.notifications.telegram import TelegramNotifier
@@ -74,10 +75,10 @@ class TestTelegramNotifier:
         message = notifier._format_signal_message(signal)
         
         # Check key elements are present
-        assert "TRADING SIGNAL" in message
+        assert "BUY" in message or "SELL" in message
         assert "Entry" in message
-        assert "Stop Loss" in message
-        assert "Take Profit" in message
+        assert "SL" in message
+        assert "TP" in message
 
 
 if __name__ == "__main__":

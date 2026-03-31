@@ -1,10 +1,23 @@
 """
 Data models and schemas for the application
 """
-from pydantic import BaseModel, Field
+import math
+from pydantic import BaseModel, Field, model_validator
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 from enum import Enum
+
+
+def _sanitize_float(value):
+    """Sanitize float values - convert NaN/Inf to None"""
+    if value is None:
+        return None
+    try:
+        if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return value
 
 
 class SignalSide(str, Enum):
@@ -57,6 +70,16 @@ class IndicatorValues(BaseModel):
     pivot: Optional[float] = None
     support_1: Optional[float] = None
     resistance_1: Optional[float] = None
+    
+    @model_validator(mode='before')
+    @classmethod
+    def sanitize_floats(cls, data: Any) -> Any:
+        """Sanitize all float fields to handle NaN/Inf"""
+        if isinstance(data, dict):
+            for key, value in data.items():
+                if isinstance(value, float):
+                    data[key] = _sanitize_float(value)
+        return data
 
 
 class MarketHealth(BaseModel):
@@ -66,6 +89,17 @@ class MarketHealth(BaseModel):
     volatility: str  # low, normal, high
     momentum: str    # bullish, bearish, neutral
     recommendation: str
+    
+    @model_validator(mode='before')
+    @classmethod
+    def sanitize_floats(cls, data: Any) -> Any:
+        """Sanitize all float fields to handle NaN/Inf"""
+        if isinstance(data, dict):
+            if 'score' in data:
+                data['score'] = _sanitize_float(data['score']) or 50.0
+            if 'trend_strength' in data:
+                data['trend_strength'] = _sanitize_float(data['trend_strength']) or 0.0
+        return data
 
 
 class TechnicalAnalysis(BaseModel):
@@ -122,6 +156,32 @@ class Signal(BaseModel):
     notified: bool = False
     traded: bool = False  # True if trade was actually executed in MT5
     trade_ticket: Optional[int] = None  # MT5 trade ticket number
+    
+    @model_validator(mode='before')
+    @classmethod
+    def sanitize_floats(cls, data: Any) -> Any:
+        """Sanitize all float fields to handle NaN/Inf"""
+        if isinstance(data, dict):
+            float_fields = [
+                'confidence', 'entry_price', 'entry_zone_min', 'entry_zone_max',
+                'stop_loss', 'take_profit', 'take_profit_1', 'take_profit_2', 
+                'take_profit_3', 'risk_reward_ratio', 'position_size', 'pip_value',
+                'sl_pips', 'tp_pips', 'potential_loss', 'potential_profit'
+            ]
+            for field in float_fields:
+                if field in data:
+                    data[field] = _sanitize_float(data[field])
+            # Sanitize take_profit_levels list
+            if 'take_profit_levels' in data and data['take_profit_levels']:
+                sanitized_levels = []
+                for level in data['take_profit_levels']:
+                    if isinstance(level, dict):
+                        sanitized_levels.append({
+                            k: _sanitize_float(v) if isinstance(v, float) else v 
+                            for k, v in level.items()
+                        })
+                data['take_profit_levels'] = sanitized_levels
+        return data
 
 
 class MultiTimeframeSignal(BaseModel):

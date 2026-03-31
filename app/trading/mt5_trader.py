@@ -52,6 +52,16 @@ class MT5Trader:
         # TP distribution (33%, 33%, 34%)
         self.tp_distribution = [0.33, 0.33, 0.34]
         
+        # Callback for trade close events (used by monitor for consecutive loss tracking)
+        self._on_trade_close_callback = None
+    
+    def set_trade_close_callback(self, callback):
+        """Set callback to be called when a trade closes
+        
+        The callback will receive (is_loss: bool, trade_info: dict)
+        """
+        self._on_trade_close_callback = callback
+        
     def is_available(self) -> bool:
         """Check if MT5 library is available"""
         return MT5_AVAILABLE
@@ -90,7 +100,11 @@ class MT5Trader:
         # Load persisted trades
         self._load_trades()
         
-        logger.info(f"✅ Connected to MT5: {self.account_info.name} (Balance: ${self.account_info.balance:.2f})")
+        # Display balance (convert from cents if cent account)
+        is_cent = getattr(self.settings, 'MT5_CENT_ACCOUNT', False)
+        display_balance = self.account_info.balance / 100.0 if is_cent else self.account_info.balance
+        logger.info(f"✅ Connected to MT5: {self.account_info.name} "
+                    f"(Balance: ${display_balance:.2f}{' [Cent]' if is_cent else ''})")
         
         # Start position monitor
         await self.start_position_monitor()
@@ -131,29 +145,68 @@ class MT5Trader:
             "server": info.server
         }
     
+    def get_account_balance(self) -> Optional[float]:
+        """Get current account balance"""
+        if not self.connected or not MT5_AVAILABLE:
+            return None
+        
+        info = mt5.account_info()
+        if info is None:
+            return None
+        
+        return info.balance
+    
     def _get_symbol_info(self, pair: str) -> Optional[object]:
         """Get symbol info, handling broker-specific symbol names"""
-        # Try original symbol first
-        symbol_info = mt5.symbol_info(pair)
-        if symbol_info is not None:
-            return symbol_info
+        suffixes = ['', 'm', '.s', 'pro', '.m', '_m']
         
-        # Try with 'm' suffix (micro lots - common for Exness)
-        symbol_info = mt5.symbol_info(f"{pair}m")
-        if symbol_info is not None:
-            return symbol_info
+        for suffix in suffixes:
+            symbol_name = f"{pair}{suffix}"
+            symbol_info = mt5.symbol_info(symbol_name)
+            if symbol_info is not None:
+                return symbol_info
         
-        # Try with '.s' suffix (some brokers)
-        symbol_info = mt5.symbol_info(f"{pair}.s")
-        if symbol_info is not None:
-            return symbol_info
-        
-        # Try with 'pro' suffix
-        symbol_info = mt5.symbol_info(f"{pair}pro")
-        if symbol_info is not None:
-            return symbol_info
+        # If all failed, try reconnecting MT5 and retry (connection may have dropped)
+        if mt5.initialize():
+            for suffix in suffixes:
+                symbol_name = f"{pair}{suffix}"
+                symbol_info = mt5.symbol_info(symbol_name)
+                if symbol_info is not None:
+                    logger.info(f"Symbol {symbol_name} found after MT5 reconnect")
+                    return symbol_info
         
         return None
+    
+    def get_current_price(self, pair: str, is_buy: bool = True) -> Optional[float]:
+        """Get real-time price from MT5
+        
+        Args:
+            pair: Trading pair (e.g., XAUUSD)
+            is_buy: If True return ask price, else return bid price
+            
+        Returns:
+            Current price or None if not available
+        """
+        if not self.connected or not MT5_AVAILABLE:
+            return None
+        
+        symbol_info = self._get_symbol_info(pair)
+        if symbol_info is None:
+            return None
+        
+        symbol = symbol_info.name
+        tick = mt5.symbol_info_tick(symbol)
+        
+        if tick is None:
+            return None
+        
+        price = tick.ask if is_buy else tick.bid
+        
+        # Validate price
+        if price is None or price <= 0:
+            return None
+        
+        return price
     
     def _normalize_volume(self, symbol: str, volume: float) -> float:
         """Normalize volume to broker's requirements"""
@@ -173,10 +226,86 @@ class MT5Trader:
         
         return round(volume, 2)
     
+    def _adjust_volume_for_margin(self, symbol: str, order_type: int, price: float, volume: float) -> float:
+        """Reduce volume if insufficient margin, return 0 if no margin available
+        
+        This prevents "No money" (10019) errors by checking margin before order
+        """
+        if not MT5_AVAILABLE:
+            return volume
+        
+        symbol_info = self._get_symbol_info(symbol)
+        if symbol_info is None:
+            logger.warning(f"[{symbol}] No symbol info, using min lot 0.01")
+            return 0.01
+        
+        min_lot = symbol_info.volume_min
+        lot_step = symbol_info.volume_step
+        
+        # Get account free margin
+        account = mt5.account_info()
+        if account is None:
+            logger.warning(f"[{symbol}] No account info, using min lot")
+            return min_lot
+        
+        free_margin = account.margin_free
+        balance = account.balance
+        
+        # For cent accounts, balance is in cents (e.g., 10,000 = $100)
+        # The margin check uses raw MT5 values which are internally consistent
+        is_cent = getattr(self.settings, 'MT5_CENT_ACCOUNT', False)
+        balance_display = balance / 100.0 if is_cent else balance
+        
+        logger.info(f"[{symbol}] Margin check: balance=${balance_display:.2f}"
+                    f"{' (cent)' if is_cent else ''}, free_margin={free_margin:.2f}, requested={volume} lots")
+        
+        # For small accounts on standard, always start with minimum lot
+        # On cent accounts, balance is in cents so this threshold doesn't apply the same way
+        real_balance = balance / 100.0 if is_cent else balance
+        if not is_cent and real_balance < 500:
+            volume = min_lot
+            logger.info(f"[{symbol}] Small account (${real_balance:.2f}) - using min lot {min_lot}")
+        
+        # Keep reducing volume until we have enough margin or hit minimum
+        original_volume = volume
+        max_attempts = 50  # More attempts for fine-grained reduction
+        
+        for attempt in range(max_attempts):
+            # Check margin requirement for this volume
+            margin_required = mt5.order_calc_margin(order_type, symbol, volume, price)
+            
+            if margin_required is None:
+                logger.warning(f"[{symbol}] Could not calculate margin (attempt {attempt+1}), trying min lot")
+                volume = min_lot
+                margin_required = mt5.order_calc_margin(order_type, symbol, volume, price)
+                if margin_required is None:
+                    logger.error(f"[{symbol}] Cannot calculate margin even for min lot")
+                    return min_lot  # Return min lot and let broker reject if needed
+            
+            # Need at least 20% extra margin for safety (increased from 10%)
+            if margin_required * 1.2 <= free_margin:
+                if volume != original_volume:
+                    logger.info(f"[{symbol}] ✓ Volume adjusted: {original_volume} -> {volume} lots (need ${margin_required:.2f}, have ${free_margin:.2f})")
+                else:
+                    logger.info(f"[{symbol}] ✓ Volume OK: {volume} lots (need ${margin_required:.2f}, have ${free_margin:.2f})")
+                return volume
+            
+            # Reduce volume
+            volume -= lot_step
+            volume = round(volume / lot_step) * lot_step
+            
+            if volume < min_lot:
+                logger.error(f"[{symbol}] ❌ Cannot afford min lot ({min_lot}): need ${margin_required:.2f}, have ${free_margin:.2f}")
+                return 0.0
+        
+        logger.warning(f"[{symbol}] Max attempts reached, returning min lot")
+        return min_lot
+    
     def _validate_stops(self, symbol: str, price: float, sl: float, tp: float, is_buy: bool) -> tuple:
         """Validate and adjust SL/TP to meet broker's minimum stop distance
         
         Returns: (valid_sl, valid_tp, adjusted)
+        If stops are fundamentally invalid (wrong side), returns (None, None, False)
         """
         symbol_info = self._get_symbol_info(symbol)
         if symbol_info is None:
@@ -192,6 +321,29 @@ class MT5Trader:
             logger.warning(f"SL or TP is None for {symbol} - skipping validation")
             return sl, tp, False
         
+        # ========== CRITICAL: Check if SL/TP are on correct side ==========
+        # If price moved significantly, the original signal may be invalid
+        if is_buy:
+            if sl >= price:
+                # SL is above price for BUY - signal is STALE (price dropped)
+                sl_gap = sl - price
+                logger.error(f"[{symbol}] BUY signal STALE: SL ({sl:.5f}) is {sl_gap:.2f} ABOVE current price ({price:.5f}). Skipping trade.")
+                return None, None, False
+            if tp <= price:
+                # TP is below price for BUY - already reached?
+                logger.warning(f"[{symbol}] BUY signal: TP ({tp:.5f}) is below current price ({price:.5f}). Price may have already hit TP.")
+                return None, None, False
+        else:
+            if sl <= price:
+                # SL is below price for SELL - signal is STALE (price rose)
+                sl_gap = price - sl
+                logger.error(f"[{symbol}] SELL signal STALE: SL ({sl:.5f}) is {sl_gap:.2f} BELOW current price ({price:.5f}). Skipping trade.")
+                return None, None, False
+            if tp >= price:
+                # TP is above price for SELL - already reached?
+                logger.warning(f"[{symbol}] SELL signal: TP ({tp:.5f}) is above current price ({price:.5f}). Price may have already hit TP.")
+                return None, None, False
+        
         # Get minimum stop level (in points)
         # stops_level is minimum distance in points from current price
         min_stop_level = symbol_info.trade_stops_level
@@ -206,6 +358,13 @@ class MT5Trader:
         
         # Add buffer for spread and slippage (double the minimum)
         min_distance = min_stop_level * point * 2
+        
+        # SANITY CHECK: For expensive instruments like XAUUSD, ensure minimum distance is reasonable
+        # Min distance should be at least 0.1% of price for safety
+        min_safe_distance = price * 0.001  # 0.1% of price
+        if min_distance < min_safe_distance:
+            logger.debug(f"[{symbol}] min_distance ({min_distance:.5f}) < 0.1% of price, using {min_safe_distance:.5f}")
+            min_distance = min_safe_distance
         
         # SANITY CHECK: min_distance should never be more than 5% of price
         # This prevents absurd adjustments from bad broker data
@@ -235,12 +394,6 @@ class MT5Trader:
                 logger.warning(f"BUY TP too close: {tp:.5f} -> {valid_tp:.5f} (min gap: {min_distance:.5f})")
         else:
             # For SELL: SL must be above price, TP must be below price
-            # Pre-check: ensure SL and TP are on correct sides
-            if sl <= price:
-                logger.warning(f"[{symbol}] SELL SL ({sl:.5f}) is below price ({price:.5f}), this is invalid")
-            if tp >= price:
-                logger.warning(f"[{symbol}] SELL TP ({tp:.5f}) is above price ({price:.5f}), this is invalid")
-            
             # Check if SL is too close to current price
             if sl - price < min_distance:
                 valid_sl = price + min_distance
@@ -260,16 +413,6 @@ class MT5Trader:
         if valid_tp <= 0:
             logger.error(f"[{symbol}] Adjusted TP is invalid ({valid_tp:.5f}), using original ({tp:.5f})")
             valid_tp = tp
-        
-        # Final sanity check - SL/TP must make sense
-        if is_buy:
-            if valid_sl >= price or valid_tp <= price:
-                logger.error(f"Invalid stops for BUY: SL={valid_sl}, TP={valid_tp}, Price={price}")
-                return sl, tp, False  # Return original, don't use invalid adjusted values
-        else:
-            if valid_sl <= price or valid_tp >= price:
-                logger.error(f"Invalid stops for SELL: SL={valid_sl}, TP={valid_tp}, Price={price}")
-                return sl, tp, False  # Return original, don't use invalid adjusted values
         
         return valid_sl, valid_tp, adjusted
     
@@ -358,18 +501,76 @@ class MT5Trader:
             logger.error(f"Invalid price {price} for {symbol} - tick: bid={tick.bid}, ask={tick.ask}, time={tick.time}")
             return {"success": False, "error": f"Invalid price for {symbol} (market may be closed)"}
         
+        # ========== ENTRY DEVIATION FILTER ==========
+        # Reject trade if current price has deviated too far from signal entry.
+        # When price moves away from signal entry, the SL distance (risk) increases
+        # while TP distance stays the same, degrading the RR ratio significantly.
+        #
+        # Example: signal entry=0.589, SL=0.582 (65 pip risk), TP1=0.592 (0.5R=32 pips)
+        #   If price moved to 0.592: risk = 97 pips, TP1 recalc = 48 pips → RR = 0.5:1 (terrible)
+        #
+        # Filter: max deviation = 40% of SL distance (keeps RR degradation manageable)
+        signal_entry = signal.entry_price
+        sl = signal.stop_loss
+        if signal_entry and signal_entry > 0 and sl and sl > 0:
+            sl_distance = abs(signal_entry - sl)
+            entry_deviation = abs(price - signal_entry)
+            max_deviation = sl_distance * 0.4  # Max 40% of SL distance
+            
+            # For direction-aware check: only block if price moved AWAY from TP
+            # (moving towards TP = worse RR, moving towards SL = might get stopped)
+            is_buy = signal.side == SignalSide.LONG
+            moved_against = (is_buy and price > signal_entry) or (not is_buy and price < signal_entry)
+            
+            if entry_deviation > max_deviation:
+                deviation_pct = (entry_deviation / signal_entry) * 100
+                max_pct = (max_deviation / signal_entry) * 100
+                sl_pips = sl_distance * (100 if 'JPY' in signal.pair.upper() else 10000)
+                dev_pips = entry_deviation * (100 if 'JPY' in signal.pair.upper() else 10000)
+                
+                if moved_against:
+                    # Price moved towards TP → RR degraded, risk increased
+                    logger.warning(f"🚫 [{symbol}] Entry deviation too large (price moved towards TP): "
+                                 f"signal={signal_entry:.5f}, current={price:.5f}, "
+                                 f"deviation={dev_pips:.1f}pips > max={sl_distance*0.4*(100 if 'JPY' in signal.pair.upper() else 10000):.1f}pips "
+                                 f"(40% of SL {sl_pips:.0f}pips). RR would be degraded. Skipping.")
+                    return {"success": False, "error": f"Price deviated {deviation_pct:.2f}% from signal (RR degraded)", "reason": "entry_deviation"}
+                else:
+                    # Price moved towards SL → risk reduced but might get stopped out quickly
+                    logger.warning(f"🚫 [{symbol}] Entry deviation too large (price moved towards SL): "
+                                 f"signal={signal_entry:.5f}, current={price:.5f}, "
+                                 f"deviation={dev_pips:.1f}pips > max={sl_distance*0.4*(100 if 'JPY' in signal.pair.upper() else 10000):.1f}pips. "
+                                 f"High risk of immediate SL hit. Skipping.")
+                    return {"success": False, "error": f"Price deviated {deviation_pct:.2f}% from signal (near SL)", "reason": "entry_deviation"}
+        
+        # Calculate volume first (needed to determine TP strategy)
+        volume = self._normalize_volume(symbol, signal.position_size)
+        if volume <= 0:
+            volume = self._normalize_volume(symbol, 0.01)  # Minimum lot
+        
+        # Check if we have enough margin for this trade
+        volume = self._adjust_volume_for_margin(symbol, order_type, price, volume)
+        if volume <= 0:
+            logger.error(f"[{symbol}] Insufficient margin for any lot size")
+            return {"success": False, "error": "Insufficient margin"}
+        
         # Validate and adjust stops to meet broker's minimum distance
+        # For small lots (< 0.03), use TP3 as broker TP since partial close is impossible
+        initial_tp = signal.take_profit_3 if volume < 0.03 else signal.take_profit_1
         valid_sl, valid_tp, stops_adjusted = self._validate_stops(
-            symbol, price, signal.stop_loss, signal.take_profit_1, is_buy
+            symbol, price, signal.stop_loss, initial_tp, is_buy
         )
+        
+        # Check if signal is stale (SL/TP on wrong side of price)
+        if valid_sl is None or valid_tp is None:
+            error_msg = f"Signal STALE - price moved significantly since signal generation"
+            logger.error(f"[{symbol}] {error_msg}: entry was {signal.entry_price:.5f}, now {price:.5f}")
+            return {"success": False, "error": error_msg}
         
         if stops_adjusted:
             logger.info(f"⚠️ Stops adjusted for {symbol}: SL={valid_sl:.5f}, TP={valid_tp:.5f}")
         
-        # Calculate volume
-        volume = self._normalize_volume(symbol, signal.position_size)
-        if volume <= 0:
-            volume = self._normalize_volume(symbol, 0.01)  # Minimum lot
+        logger.info(f"[{symbol}] Trading {volume} lots @ {price:.5f} (SL={valid_sl:.5f}, TP={valid_tp:.5f})")
         
         # Prepare order request
         request = {
@@ -405,6 +606,7 @@ class MT5Trader:
             actual_entry=actual_entry,
             stop_loss=signal.stop_loss,
             is_buy=is_buy,
+            original_entry=signal.entry_price,
             original_tp1=signal.take_profit_1,
             original_tp2=signal.take_profit_2,
             original_tp3=signal.take_profit_3
@@ -415,13 +617,24 @@ class MT5Trader:
         tp3_actual = recalculated_tps['tp3']
         
         logger.info(f"   SL: {signal.stop_loss:.5f}")
-        logger.info(f"   TP1: {tp1_actual:.5f} (1.0R), TP2: {tp2_actual:.5f} (2.0R), TP3: {tp3_actual:.5f} (3.0R)")
+        logger.info(f"   TP1: {tp1_actual:.5f}, TP2: {tp2_actual:.5f}, TP3: {tp3_actual:.5f}")
         logger.info(f"   Ticket: {result.order}")
         
-        # Update MT5 position with recalculated TP1 (initial TP)
-        if abs(tp1_actual - valid_tp) > symbol_info.point * 5:
-            # TP changed significantly, update the position
-            await self._modify_position_sl_tp(result.order, signal.stop_loss, tp1_actual)
+        # Determine if partial close is possible (need >= 0.03 lot for 33% = 0.01)
+        can_partial_close = volume >= 0.03
+        
+        if can_partial_close:
+            # Set broker TP to TP1 - will partial close at TP1, TP2, then TP3
+            target_tp = tp1_actual
+        else:
+            # Lot too small for partial close - close FULL at TP1 for guaranteed profit
+            # TP3 is too far and price often reverses before reaching it
+            target_tp = tp1_actual
+            logger.info(f"   📌 Small lot ({volume}) - broker TP set to TP1, will FULL CLOSE at TP1")
+        
+        # Update MT5 position with appropriate TP
+        if abs(target_tp - valid_tp) > symbol_info.point * 5:
+            await self._modify_position_sl_tp(result.order, signal.stop_loss, target_tp)
         
         # Store trade info with recalculated TPs for management
         await self._store_trade_info_with_actual_tps(
@@ -497,13 +710,12 @@ class MT5Trader:
         self._save_trades()
     
     def _recalculate_tp_levels(self, actual_entry: float, stop_loss: float, is_buy: bool,
+                                original_entry: float,
                                 original_tp1: float, original_tp2: float, original_tp3: float) -> dict:
         """Recalculate TP levels based on actual entry price to maintain consistent RR ratios
         
-        This ensures:
-        - TP1 = 1.0R from actual entry (not signal entry)
-        - TP2 = 2.0R from actual entry
-        - TP3 = 3.0R from actual entry
+        Derives R ratios from original signal TPs (preserves strategy-adaptive ratios).
+        If entry deviation causes TPs to widen too much, caps them based on original TP distances.
         
         Args:
             actual_entry: The actual execution price
@@ -526,17 +738,48 @@ class MT5Trader:
                 'tp3': original_tp3
             }
         
-        # Calculate TP levels based on RR ratios
+        # Derive R ratios from original signal TPs (preserves strategy-adaptive ratios)
+        original_risk = abs(original_entry - stop_loss) if abs(original_entry - stop_loss) > 0 else actual_risk
+        r1 = abs(original_tp1 - original_entry) / original_risk if original_risk > 0 else 0.7
+        r2 = abs(original_tp2 - original_entry) / original_risk if original_risk > 0 else 1.2
+        r3 = abs(original_tp3 - original_entry) / original_risk if original_risk > 0 else 2.0
+        
+        # Calculate TP levels using derived R ratios with actual entry
         if is_buy:
-            # BUY: TP is above entry
-            tp1 = actual_entry + (actual_risk * 1.0)
-            tp2 = actual_entry + (actual_risk * 2.0)
-            tp3 = actual_entry + (actual_risk * 3.0)
+            tp1 = actual_entry + (actual_risk * r1)
+            tp2 = actual_entry + (actual_risk * r2)
+            tp3 = actual_entry + (actual_risk * r3)
         else:
-            # SELL: TP is below entry
-            tp1 = actual_entry - (actual_risk * 1.0)
-            tp2 = actual_entry - (actual_risk * 2.0)
-            tp3 = actual_entry - (actual_risk * 3.0)
+            tp1 = actual_entry - (actual_risk * r1)
+            tp2 = actual_entry - (actual_risk * r2)
+            tp3 = actual_entry - (actual_risk * r3)
+        
+        # ========== CAP TP DISTANCE ==========
+        # If recalculated TPs are >30% wider than original TPs, cap them
+        # This prevents absurdly wide TPs from entry slippage widening the risk
+        orig_tp1_dist = abs(original_tp1 - original_entry)
+        orig_tp2_dist = abs(original_tp2 - original_entry)
+        orig_tp3_dist = abs(original_tp3 - original_entry)
+        max_multiplier = 1.3  # Allow up to 30% wider than original
+        
+        recalc_tp1_dist = abs(tp1 - actual_entry)
+        recalc_tp2_dist = abs(tp2 - actual_entry)
+        recalc_tp3_dist = abs(tp3 - actual_entry)
+        
+        if orig_tp1_dist > 0 and recalc_tp1_dist > orig_tp1_dist * max_multiplier:
+            capped_dist = orig_tp1_dist * max_multiplier
+            tp1 = (actual_entry + capped_dist) if is_buy else (actual_entry - capped_dist)
+            logger.info(f"⚠️ TP1 capped: {recalc_tp1_dist:.5f} -> {capped_dist:.5f}")
+        
+        if orig_tp2_dist > 0 and recalc_tp2_dist > orig_tp2_dist * max_multiplier:
+            capped_dist = orig_tp2_dist * max_multiplier
+            tp2 = (actual_entry + capped_dist) if is_buy else (actual_entry - capped_dist)
+            logger.info(f"⚠️ TP2 capped: {recalc_tp2_dist:.5f} -> {capped_dist:.5f}")
+        
+        if orig_tp3_dist > 0 and recalc_tp3_dist > orig_tp3_dist * max_multiplier:
+            capped_dist = orig_tp3_dist * max_multiplier
+            tp3 = (actual_entry + capped_dist) if is_buy else (actual_entry - capped_dist)
+            logger.info(f"⚠️ TP3 capped: {recalc_tp3_dist:.5f} -> {capped_dist:.5f}")
         
         # Log the recalculation
         logger.debug(f"TP recalculated: risk={actual_risk:.5f}")
@@ -929,10 +1172,11 @@ class MT5Trader:
                         loss=-abs(final_profit),  # Pass as negative
                         close_price=close_price if close_price else sl_price
                     )
-                elif close_reason == "TP3":
+                elif close_reason in ("TP1", "TP2", "TP3"):
+                    tp_level = int(close_reason[-1])  # Extract 1, 2, or 3
                     await telegram_notifier.send_tp_hit_notification(
                         trade_info,
-                        tp_level=3,
+                        tp_level=tp_level,
                         profit=final_profit,
                         close_price=close_price
                     )
@@ -960,73 +1204,173 @@ class MT5Trader:
                 logger.error(f"Error removing ticket {ticket} from trades: {e}")
     
     async def _get_close_info(self, ticket: int, trade_info: Dict) -> Tuple[str, float, float]:
-        """Get close reason and final profit from MT5 deal history"""
+        """Get close reason and final profit from MT5 deal history
+        
+        Uses deal.reason (most reliable) to determine SL/TP, and only
+        sums profits from closing deals (entry==1) for this position.
+        """
         try:
             from datetime import timedelta
             
-            # Get history for this ticket - look back 7 days for safety
-            from_date = datetime.now() - timedelta(days=7)
+            # MT5 deal reason constants
+            DEAL_REASON_SL = 4
+            DEAL_REASON_TP = 5
+            DEAL_REASON_SO = 6  # Stop Out
+            
+            # Get history for this ticket - use trade open time if available
+            open_time = trade_info.get("open_time")
+            if open_time:
+                if isinstance(open_time, str):
+                    try:
+                        from_date = datetime.fromisoformat(open_time) - timedelta(hours=1)
+                    except (ValueError, TypeError):
+                        from_date = datetime.now() - timedelta(days=30)
+                elif isinstance(open_time, datetime):
+                    from_date = open_time - timedelta(hours=1)
+                else:
+                    from_date = datetime.now() - timedelta(days=30)
+            else:
+                from_date = datetime.now() - timedelta(days=30)
             to_date = datetime.now() + timedelta(hours=1)
             
             # Try to get deals for this position
             deals = mt5.history_deals_get(from_date, to_date, position=ticket)
             
-            # Calculate profit from deals
-            deals_profit = 0.0
-            close_price = trade_info.get("entry_price", 0)
+            # If no deals found, try with even wider range
+            if not deals or len(deals) == 0:
+                from_date_wide = datetime.now() - timedelta(days=90)
+                deals = mt5.history_deals_get(from_date_wide, to_date, position=ticket)
+            
+            entry_price = trade_info.get("entry_price", 0)
+            close_price = entry_price  # default
+            net_profit = 0.0
+            close_reason_from_deal = None
+            is_buy = trade_info.get("side") in ("buy", "long")
+            entry_type = 0 if is_buy else 1  # MT5: 0=buy, 1=sell
             
             if deals and len(deals) > 0:
-                entry_type = 0 if trade_info.get("side") == "buy" else 1
+                # Debug: log all deals for this position
+                logger.info(f"📋 Position {ticket}: Found {len(deals)} deals")
+                
+                closing_profit = 0.0
+                has_closing_deal = False
+                
                 for deal in deals:
-                    deals_profit += deal.profit
-                    # Get close price from closing deal (opposite type)
-                    if deal.type != entry_type and deal.entry == 1:  # entry=1 means out (close)
+                    logger.debug(f"  Deal #{deal.ticket}: type={deal.type}, entry={deal.entry}, "
+                               f"price={deal.price}, profit={deal.profit}, "
+                               f"commission={deal.commission}, swap={deal.swap}, "
+                               f"volume={deal.volume}, reason={deal.reason}, "
+                               f"position_id={deal.position_id}")
+                    
+                    # Only count CLOSING deals (entry=1 means "out")
+                    # Skip opening deal (entry=0) and balance/credit operations
+                    if deal.entry == 1:  # Closing deal
+                        closing_profit += deal.profit + deal.swap + deal.commission
                         close_price = deal.price
-            
-            # Also get profit from partial closes that were tracked (for logging only)
-            realized_profit = trade_info.get("realized_profit", 0)
-            tp1_profit = trade_info.get("tp1_profit", 0)
-            tp2_profit = trade_info.get("tp2_profit", 0)
-            
-            # IMPORTANT: deals_profit already includes ALL deals for this position
-            # (including partial closes), so it's already the NET TOTAL
-            # We use deals_profit directly, NOT add realized_profit again
-            if deals_profit == 0 and (realized_profit > 0 or tp1_profit > 0 or tp2_profit > 0):
-                # MT5 didn't return deals, use tracked partial profits as fallback
-                # This is ONLY for fallback when MT5 history is unavailable
-                net_profit = realized_profit if realized_profit else (tp1_profit + tp2_profit)
-                logger.warning(f"MT5 deals returned 0 profit, using tracked partials: ${net_profit:.2f}")
+                        has_closing_deal = True
+                        
+                        # Use deal.reason for close reason (most reliable!)
+                        if deal.reason == DEAL_REASON_SL:
+                            close_reason_from_deal = "SL"
+                        elif deal.reason == DEAL_REASON_TP:
+                            close_reason_from_deal = "TP"
+                        elif deal.reason == DEAL_REASON_SO:
+                            close_reason_from_deal = "SO"
+                
+                if has_closing_deal:
+                    net_profit = closing_profit
+                    logger.info(f"📋 Position {ticket}: Closing deals profit=${net_profit:.2f}, "
+                               f"close_price={close_price}, deal_reason={close_reason_from_deal}")
+                else:
+                    # No closing deal found - position might still be partially open
+                    logger.warning(f"⚠️ Position {ticket}: No closing deal found in {len(deals)} deals")
             else:
-                # Use MT5 deals profit directly (already net of all deals)
-                net_profit = deals_profit
+                logger.warning(f"⚠️ Position {ticket}: No deals returned from MT5 history")
             
-            # Try to get close price from the last known position data if still 0
-            if close_price == trade_info.get("entry_price", 0):
-                # Try getting from orders history
+            # Fallback: if no deals found, try to calculate from tracked data
+            if net_profit == 0.0 and (not deals or len(deals) == 0):
+                realized_profit = trade_info.get("realized_profit", 0)
+                tp1_profit = trade_info.get("tp1_profit", 0)
+                tp2_profit = trade_info.get("tp2_profit", 0)
+                if realized_profit > 0 or tp1_profit > 0 or tp2_profit > 0:
+                    net_profit = realized_profit if realized_profit else (tp1_profit + tp2_profit)
+                    logger.warning(f"Using tracked partials as fallback: ${net_profit:.2f}")
+            
+            # Try to get close price from orders if still at entry
+            if close_price == entry_price:
                 orders = mt5.history_orders_get(from_date, to_date, position=ticket)
                 if orders and len(orders) > 0:
                     for order in reversed(orders):
                         if order.price_current and order.price_current > 0:
                             close_price = order.price_current
                             break
+                
+                # If still at entry, use SL price as fallback for SL closures
+                if close_price == entry_price and close_reason_from_deal == "SL":
+                    sl_price = trade_info.get("stop_loss", 0)
+                    if sl_price:
+                        close_price = sl_price
+                        # Estimate profit from SL distance
+                        if net_profit == 0.0:
+                            net_profit = self._estimate_profit_from_price(
+                                trade_info.get("pair", ""), is_buy, entry_price, sl_price,
+                                trade_info.get("volume", 0.01)
+                            )
+                            logger.warning(f"Estimated SL profit from price: ${net_profit:.2f}")
             
-            # Determine close reason based on TP levels and profit
-            tp1_hit = trade_info.get("tp1_hit", False)
-            tp2_hit = trade_info.get("tp2_hit", False)
+            # ======== DETERMINE CLOSE REASON ========
+            # Priority 1: Use deal.reason from MT5 (most reliable)
+            if close_reason_from_deal == "SL":
+                return ("SL", net_profit, close_price)
+            elif close_reason_from_deal == "TP":
+                # Determine which TP level
+                tp_level = self._determine_tp_level(trade_info, close_price, is_buy)
+                return (tp_level, net_profit, close_price)
+            elif close_reason_from_deal == "SO":
+                return ("STOP_OUT", net_profit, close_price)
+            
+            # Priority 2: Cross-validate using close price vs SL/TP levels
+            sl = trade_info.get("stop_loss", 0)
+            tp1 = trade_info.get("tp1", 0)
+            tp2 = trade_info.get("tp2", 0)
             tp3 = trade_info.get("tp3", 0)
-            is_buy = trade_info.get("side") == "buy"
             
-            if net_profit < 0:
+            # Check if close price matches SL (within 0.1% tolerance)
+            if sl and close_price:
+                sl_diff = abs(close_price - sl) / sl if sl != 0 else float('inf')
+                if sl_diff < 0.002:  # Within 0.2%
+                    logger.info(f"Close price {close_price} matches SL {sl} (diff={sl_diff:.4%})")
+                    return ("SL", net_profit, close_price)
+            
+            # Check TP levels
+            tp_level = self._determine_tp_level(trade_info, close_price, is_buy)
+            if tp_level != "CLOSED":
+                return (tp_level, net_profit, close_price)
+            
+            # Priority 3: Use profit sign as last resort
+            # Also cross-validate: if BUY and close_price < entry, it's a loss
+            if is_buy and close_price < entry_price:
+                expected_loss = True
+            elif not is_buy and close_price > entry_price:
+                expected_loss = True
+            else:
+                expected_loss = False
+            
+            if expected_loss and net_profit > 0:
+                # CONTRADICTION: close_price says loss but deals say profit
+                # Trust close_price - likely a deal retrieval issue
+                logger.error(f"🚨 PROFIT MISMATCH: close_price={close_price} vs entry={entry_price} "
+                           f"implies LOSS but deals_profit=${net_profit:.2f}. Recalculating...")
+                # Estimate profit from price difference (rough but more accurate than wrong deals data)
+                net_profit = self._estimate_profit_from_price(
+                    trade_info.get("pair", ""), is_buy, entry_price, close_price,
+                    trade_info.get("volume", 0.01)
+                )
+                logger.warning(f"🔧 Recalculated profit estimate: ${net_profit:.2f}")
                 return ("SL", net_profit, close_price)
             
-            # Check if TP3 was hit based on price
-            if tp3 and close_price:
-                if (is_buy and close_price >= tp3 * 0.999) or (not is_buy and close_price <= tp3 * 1.001):
-                    return ("TP3", net_profit, close_price)
-            
-            # If TP1 and TP2 were both hit, likely TP3 or full exit
-            if tp1_hit and tp2_hit:
-                return ("TP3", net_profit, close_price)
+            if net_profit < 0 or expected_loss:
+                return ("SL", net_profit, close_price)
             
             if net_profit > 0:
                 return ("PROFIT", net_profit, close_price)
@@ -1035,9 +1379,62 @@ class MT5Trader:
                 
         except Exception as e:
             logger.error(f"Error getting close info for ticket {ticket}: {e}")
-            # Fallback to tracked profits
-            realized = trade_info.get("realized_profit", 0)
-            return ("CLOSED", realized, trade_info.get("entry_price", 0))
+            import traceback
+            logger.error(traceback.format_exc())
+            return ("CLOSED", 0, trade_info.get("entry_price", 0))
+    
+    def _determine_tp_level(self, trade_info: Dict, close_price: float, is_buy: bool) -> str:
+        """Determine which TP level was hit based on close price"""
+        tp3 = trade_info.get("tp3", 0)
+        tp2 = trade_info.get("tp2", 0)
+        tp1 = trade_info.get("tp1", 0)
+        
+        if tp3 and close_price:
+            if (is_buy and close_price >= tp3 * 0.999) or (not is_buy and close_price <= tp3 * 1.001):
+                return "TP3"
+        if tp2 and close_price:
+            if (is_buy and close_price >= tp2 * 0.999) or (not is_buy and close_price <= tp2 * 1.001):
+                return "TP2"
+        if tp1 and close_price:
+            if (is_buy and close_price >= tp1 * 0.999) or (not is_buy and close_price <= tp1 * 1.001):
+                return "TP1"
+        
+        # Check tracked TP hits
+        tp1_hit = trade_info.get("tp1_hit", False)
+        tp2_hit = trade_info.get("tp2_hit", False)
+        if tp1_hit and tp2_hit:
+            return "TP3"
+        
+        return "CLOSED"
+    
+    def _estimate_profit_from_price(self, pair: str, is_buy: bool, entry: float, close: float, volume: float) -> float:
+        """Estimate profit from price difference when MT5 deals data is unreliable"""
+        try:
+            # Get symbol info for point value
+            symbol = pair + ("m" if not pair.endswith("m") else "")
+            info = mt5.symbol_info(symbol)
+            if not info:
+                # Try without suffix
+                info = mt5.symbol_info(pair)
+            
+            if info:
+                # Calculate using contract size and trade volume
+                price_diff = (close - entry) if is_buy else (entry - close)
+                profit = price_diff * volume * info.trade_contract_size
+                
+                # JPY pairs: profit is in JPY, convert to account currency roughly
+                if 'JPY' in pair.upper() and not pair.upper().startswith('JPY'):
+                    # Approximate USD conversion
+                    profit = profit / close if close > 0 else profit / 150.0
+                
+                return round(profit, 2)
+            else:
+                logger.warning(f"Cannot get symbol info for {pair}, using rough estimate")
+                price_diff = (close - entry) if is_buy else (entry - close)
+                return round(price_diff * volume * 100000, 2)  # Rough forex estimate
+        except Exception as e:
+            logger.error(f"Error estimating profit: {e}")
+            return 0.0
     
     def _record_trade_history(self, ticket: int, trade_info: Dict, close_reason: str, 
                               final_profit: float, close_price: float):
@@ -1063,8 +1460,8 @@ class MT5Trader:
                 "tp1": trade_info.get("tp1"),
                 "tp2": trade_info.get("tp2"),
                 "tp3": trade_info.get("tp3"),
-                "tp1_hit": trade_info.get("tp1_hit", False),
-                "tp2_hit": trade_info.get("tp2_hit", False),
+                "tp1_hit": trade_info.get("tp1_hit", False) or close_reason in ("TP1", "TP2", "TP3"),
+                "tp2_hit": trade_info.get("tp2_hit", False) or close_reason in ("TP2", "TP3"),
                 "tp3_hit": close_reason == "TP3",
                 "sl_hit": close_reason == "SL",
                 "tp1_profit": tp1_profit,
@@ -1086,6 +1483,11 @@ class MT5Trader:
                 except:
                     pass
             
+            # Dedup: skip if same ticket already recorded
+            if any(h.get("ticket") == ticket for h in history):
+                logger.warning(f"⚠️ Trade {ticket} already in history, skipping duplicate")
+                return
+            
             history.append(entry)
             
             # Keep only last 500 trades
@@ -1097,6 +1499,14 @@ class MT5Trader:
                 json.dump(history, f, indent=2)
             
             logger.info(f"📝 Recorded trade history: {entry['pair']} {close_reason} profit=${total_profit:.2f}")
+            
+            # Call trade close callback for consecutive loss tracking
+            if self._on_trade_close_callback:
+                is_loss = close_reason == "SL" or total_profit < 0
+                try:
+                    self._on_trade_close_callback(is_loss, entry)
+                except Exception as cb_e:
+                    logger.error(f"Trade close callback error: {cb_e}")
             
         except Exception as e:
             logger.error(f"Failed to record trade history: {e}")
@@ -1313,9 +1723,10 @@ class MT5Trader:
             return None
     
     async def _check_tp_levels(self, position, trade_info: Dict, is_buy: bool):
-        """Check if TP levels are hit and do partial close"""
+        """Check if TP levels are hit and do partial close (or SL trail for small lots)"""
         current_price = position.price_current
         entry_price = trade_info["entry_price"]
+        can_partial = position.volume >= 0.03  # Need >= 0.03 for 33% = 0.01
         
         # TP1 check
         if not trade_info["tp1_hit"] and trade_info["tp1"]:
@@ -1323,24 +1734,37 @@ class MT5Trader:
                       (not is_buy and current_price <= trade_info["tp1"])
             
             if tp1_hit:
-                # Close 33% of position
-                close_volume = round(position.volume * self.tp_distribution[0], 2)
-                if close_volume >= 0.01:
-                    success, profit = await self._partial_close(position.ticket, close_volume, "TP1")
+                if can_partial:
+                    # Close 33% of position
+                    close_volume = round(position.volume * self.tp_distribution[0], 2)
+                    if close_volume >= 0.01:
+                        success, profit = await self._partial_close(position.ticket, close_volume, "TP1")
+                        if success:
+                            trade_info["tp1_hit"] = True
+                            trade_info["tp1_profit"] = profit
+                            self._save_trades()
+                            logger.info(f"🎯 TP1 hit for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
+                            
+                            try:
+                                await telegram_notifier.send_tp_hit_notification(
+                                    trade_info, tp_level=1, profit=profit, close_price=current_price)
+                            except Exception as e:
+                                logger.error(f"Failed to send TP1 notification: {e}")
+                else:
+                    # Small lot: FULL CLOSE at TP1 for guaranteed profit
+                    close_volume = position.volume
+                    success, profit = await self._partial_close(position.ticket, close_volume, "TP1-FULL")
                     if success:
                         trade_info["tp1_hit"] = True
                         trade_info["tp1_profit"] = profit
-                        self._save_trades()  # Persist change
-                        logger.info(f"🎯 TP1 hit for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
+                        trade_info["tp2_hit"] = True  # Mark as done (position fully closed)
+                        trade_info["tp3_hit"] = True
+                        self._save_trades()
+                        logger.info(f"🎯 TP1 FULL CLOSE for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
                         
-                        # Send Telegram notification
                         try:
                             await telegram_notifier.send_tp_hit_notification(
-                                trade_info, 
-                                tp_level=1, 
-                                profit=profit,
-                                close_price=current_price
-                            )
+                                trade_info, tp_level=1, profit=profit, close_price=current_price)
                         except Exception as e:
                             logger.error(f"Failed to send TP1 notification: {e}")
         
@@ -1350,28 +1774,30 @@ class MT5Trader:
                       (not is_buy and current_price <= trade_info["tp2"])
             
             if tp2_hit:
-                # Close another 33%
-                remaining = mt5.positions_get(ticket=position.ticket)
-                if remaining and len(remaining) > 0:
-                    close_volume = round(remaining[0].volume * 0.5, 2)  # Half of remaining
-                    if close_volume >= 0.01:
-                        success, profit = await self._partial_close(position.ticket, close_volume, "TP2")
-                        if success:
-                            trade_info["tp2_hit"] = True
-                            trade_info["tp2_profit"] = profit
-                            self._save_trades()  # Persist change
-                            logger.info(f"🎯 TP2 hit for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
-                            
-                            # Send Telegram notification
-                            try:
-                                await telegram_notifier.send_tp_hit_notification(
-                                    trade_info, 
-                                    tp_level=2, 
-                                    profit=profit,
-                                    close_price=current_price
-                                )
-                            except Exception as e:
-                                logger.error(f"Failed to send TP2 notification: {e}")
+                if can_partial:
+                    # Close another 33%
+                    remaining = mt5.positions_get(ticket=position.ticket)
+                    if remaining and len(remaining) > 0:
+                        close_volume = round(remaining[0].volume * 0.5, 2)
+                        if close_volume >= 0.01:
+                            success, profit = await self._partial_close(position.ticket, close_volume, "TP2")
+                            if success:
+                                trade_info["tp2_hit"] = True
+                                trade_info["tp2_profit"] = profit
+                                self._save_trades()
+                                logger.info(f"🎯 TP2 hit for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
+                                
+                                try:
+                                    await telegram_notifier.send_tp_hit_notification(
+                                        trade_info, tp_level=2, profit=profit, close_price=current_price)
+                                except Exception as e:
+                                    logger.error(f"Failed to send TP2 notification: {e}")
+                else:
+                    # Small lot: should already be fully closed at TP1
+                    # This shouldn't happen, but mark as done if it does
+                    trade_info["tp2_hit"] = True
+                    self._save_trades()
+                    logger.info(f"🎯 TP2 level reached for {position.symbol} (small lot, should be already closed)")
         
         # TP3 - let it hit the TP set on position (remaining will close automatically)
     
@@ -1381,6 +1807,7 @@ class MT5Trader:
             return
         
         entry_price = trade_info["entry_price"]
+        current_price = position.price_current
         current_sl = position.sl
         
         # Add a few pips buffer for breakeven
@@ -1389,27 +1816,54 @@ class MT5Trader:
             return
         
         point = symbol_info.point
-        buffer_pips = 5  # 5 pips buffer
+        digits = symbol_info.digits
+        pip_value = point * 10  # 1 pip in price terms
+        buffer_pips = 3  # 3 pips buffer (reduced from 5)
+        buffer_price = buffer_pips * pip_value
+        
+        # Minimum distance SL must be from current price (spread + safety)
+        spread_price = symbol_info.spread * point
+        min_distance = max(spread_price * 2, 5 * point)  # At least 2x spread
         
         if is_buy:
-            new_sl = entry_price + (buffer_pips * point * 10)
+            new_sl = round(entry_price + buffer_price, digits)
+            # Ensure SL is below current price by minimum distance
+            max_allowed_sl = round(current_price - min_distance, digits)
+            if new_sl > max_allowed_sl:
+                # Not enough profit for buffered breakeven, use entry price (true breakeven)
+                new_sl = round(entry_price, digits)
+                if new_sl > max_allowed_sl:
+                    # Still too close - not enough profit yet, skip
+                    return
             if current_sl < new_sl:
                 success = await self._modify_sl(position.ticket, new_sl)
                 if success:
                     trade_info["breakeven_set"] = True
-                    self._save_trades()  # Persist change
+                    self._save_trades()
                     logger.info(f"🔒 Breakeven set for {position.symbol} @ {new_sl}")
         else:
-            new_sl = entry_price - (buffer_pips * point * 10)
+            new_sl = round(entry_price - buffer_price, digits)
+            # Ensure SL is above current price by minimum distance
+            min_allowed_sl = round(current_price + min_distance, digits)
+            if new_sl < min_allowed_sl:
+                new_sl = round(entry_price, digits)
+                if new_sl < min_allowed_sl:
+                    return
             if current_sl > new_sl or current_sl == 0:
                 success = await self._modify_sl(position.ticket, new_sl)
                 if success:
                     trade_info["breakeven_set"] = True
-                    self._save_trades()  # Persist change
+                    self._save_trades()
                     logger.info(f"🔒 Breakeven set for {position.symbol} @ {new_sl}")
     
     async def _apply_trailing_stop(self, position, trade_info: Dict, is_buy: bool):
-        """Apply trailing stop after breakeven is set"""
+        """Apply trailing stop after breakeven is set
+        
+        Trailing distance is adaptive per timeframe:
+        - H1: tighter trailing (intraday, quick moves)
+        - H4: medium trailing (swing)
+        - D1: wider trailing (avoid noise, let winners run)
+        """
         # Only trail after breakeven is set
         if not trade_info["breakeven_set"]:
             return
@@ -1428,24 +1882,29 @@ class MT5Trader:
             return
         
         point = symbol_info.point
-        trailing_pips = self.settings.MT5_TRAILING_STOP_PIPS
+        digits = symbol_info.digits
+        
+        # Adaptive trailing pips based on timeframe
+        timeframe = trade_info.get("timeframe", "H1")
+        if timeframe == 'D1':
+            trailing_pips = getattr(self.settings, 'MT5_TRAILING_STOP_PIPS_D1', 70)
+        elif timeframe == 'H4':
+            trailing_pips = getattr(self.settings, 'MT5_TRAILING_STOP_PIPS_H4', 40)
+        else:
+            trailing_pips = self.settings.MT5_TRAILING_STOP_PIPS  # H1 default
         
         # Calculate trailing distance in price
-        # For JPY pairs and XAUUSD/XAGUSD, pip calculation is different
-        symbol_name = position.symbol.upper()
-        if "JPY" in symbol_name:
-            pip_value = point * 100  # JPY pairs: 1 pip = 0.01
-        elif "XAU" in symbol_name or "XAG" in symbol_name:
-            pip_value = point * 10  # Gold/Silver: 1 pip = 0.1
-        else:
-            pip_value = point * 10  # Standard pairs: 1 pip = 0.0001
+        # pip_value = point * 10 works universally:
+        # Standard (digits=5): point=0.00001, pip=0.0001
+        # JPY (digits=3): point=0.001, pip=0.01  
+        # Gold (digits=2): point=0.01, pip=0.1
+        pip_value = point * 10
         
         trailing_distance = trailing_pips * pip_value
         
         if is_buy:
             # For buy: trail SL up as price goes up
-            # New SL = current_price - trailing_distance
-            new_sl = current_price - trailing_distance
+            new_sl = round(current_price - trailing_distance, digits)
             
             # Only move SL if:
             # 1. New SL is higher than current SL (tightening the stop)
@@ -1458,8 +1917,7 @@ class MT5Trader:
                     logger.info(f"📈 Trailing stop updated for {position.symbol}: SL {current_sl:.5f} → {new_sl:.5f}")
         else:
             # For sell: trail SL down as price goes down
-            # New SL = current_price + trailing_distance
-            new_sl = current_price + trailing_distance
+            new_sl = round(current_price + trailing_distance, digits)
             
             # Only move SL if:
             # 1. New SL is lower than current SL (tightening the stop)
@@ -1571,6 +2029,24 @@ class MT5Trader:
         
         pos = position[0]
         
+        # Round SL to symbol's digit precision
+        symbol_info = mt5.symbol_info(pos.symbol)
+        if symbol_info:
+            new_sl = round(new_sl, symbol_info.digits)
+            
+            # Validate SL is on correct side of current price
+            tick = mt5.symbol_info_tick(pos.symbol)
+            if tick:
+                min_distance = max(symbol_info.spread * symbol_info.point * 2, 5 * symbol_info.point)
+                if pos.type == 0:  # BUY - SL must be below bid
+                    if new_sl >= tick.bid - min_distance:
+                        logger.debug(f"SL {new_sl} too close to bid {tick.bid} for BUY (min_dist={min_distance})")
+                        return False
+                else:  # SELL - SL must be above ask
+                    if new_sl <= tick.ask + min_distance:
+                        logger.debug(f"SL {new_sl} too close to ask {tick.ask} for SELL (min_dist={min_distance})")
+                        return False
+        
         request = {
             "action": mt5.TRADE_ACTION_SLTP,
             "symbol": pos.symbol,
@@ -1583,7 +2059,8 @@ class MT5Trader:
         result = mt5.order_send(request)
         
         if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
-            logger.error(f"Modify SL failed: {result.comment if result else 'Unknown error'}")
+            logger.error(f"Modify SL failed for {pos.symbol}: {result.comment if result else 'Unknown'} "
+                        f"(SL={new_sl}, price={pos.price_current})")
             return False
         
         return True

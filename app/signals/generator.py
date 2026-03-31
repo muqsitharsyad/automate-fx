@@ -3,7 +3,7 @@ Signal Generator Module - Generate trading signals with confidence scoring
 """
 import pandas as pd
 import numpy as np
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 from datetime import datetime, timedelta
 import uuid
 from loguru import logger
@@ -16,6 +16,15 @@ from ..schemas import (
 from ..data.fetcher import data_fetcher
 from ..indicators.technical import compute_all_indicators, TechnicalIndicators
 from ..ml.trainer import get_trainer
+
+# Lazy import to avoid circular dependency
+def _get_mt5_trader():
+    """Get MT5 trader instance (lazy import to avoid circular imports)"""
+    try:
+        from ..trading.mt5_trader import mt5_trader
+        return mt5_trader
+    except ImportError:
+        return None
 
 
 # Candlestick pattern descriptions
@@ -38,6 +47,120 @@ class SignalGenerator:
     
     def __init__(self):
         self.settings = get_settings()
+        self._mtf_cache: Dict[str, Dict[str, int]] = {}  # Cache for MTF bias
+        self._mtf_cache_time: Dict[str, datetime] = {}
+    
+    def _get_higher_timeframe_bias(self, pair: str, timeframe: str) -> Dict[str, int]:
+        """Get directional bias from higher timeframes
+        
+        Returns dict with direction bias for each timeframe:
+        - 1 = bullish
+        - -1 = bearish  
+        - 0 = neutral/ranging
+        
+        Uses EMA alignment + ADX for trend detection
+        """
+        cache_key = pair
+        cache_duration = timedelta(minutes=30)  # Cache for 30 minutes
+        
+        # Check cache
+        if cache_key in self._mtf_cache and cache_key in self._mtf_cache_time:
+            if datetime.now() - self._mtf_cache_time[cache_key] < cache_duration:
+                return self._mtf_cache[cache_key]
+        
+        bias = {}
+        
+        for tf in ['H1', 'H4', 'D1']:
+            try:
+                # Fetch data
+                df = data_fetcher.fetch_ohlcv(pair, tf, limit=200)
+                if df.empty or len(df) < 100:
+                    bias[tf] = 0
+                    continue
+                
+                indicators = compute_all_indicators(df)
+                close = float(df['close'].iloc[-1])
+                
+                # Check EMA alignment
+                ema_bias = 0
+                if 'ema21' in indicators and 'ema50' in indicators:
+                    ema21 = float(indicators['ema21'].iloc[-1])
+                    ema50 = float(indicators['ema50'].iloc[-1])
+                    ema200 = float(indicators['ema200'].iloc[-1]) if 'ema200' in indicators else ema50
+                    
+                    # Bullish: price > ema21 > ema50
+                    if close > ema21 > ema50:
+                        ema_bias = 1
+                    # Bearish: price < ema21 < ema50
+                    elif close < ema21 < ema50:
+                        ema_bias = -1
+                
+                # Check ADX for trend strength
+                adx = float(indicators['adx'].iloc[-1]) if 'adx' in indicators else 20
+                is_trending = adx > 20
+                
+                # Only confirm bias if trending
+                if is_trending:
+                    bias[tf] = ema_bias
+                else:
+                    bias[tf] = 0  # Ranging market = no bias
+                    
+            except Exception as e:
+                logger.debug(f"Error getting {tf} bias for {pair}: {e}")
+                bias[tf] = 0
+        
+        # Cache result
+        self._mtf_cache[cache_key] = bias
+        self._mtf_cache_time[cache_key] = datetime.now()
+        
+        return bias
+    
+    def _check_mtf_confluence(self, pair: str, current_tf: str, direction: int) -> Tuple[bool, str]:
+        """Check if current signal agrees with higher timeframes
+        
+        Args:
+            pair: Trading pair
+            current_tf: Current timeframe of signal  
+            direction: Signal direction (1=LONG, -1=SHORT)
+        
+        Returns:
+            Tuple of (is_confirmed, reason_string)
+        """
+        if not getattr(self.settings, 'ENABLE_MTF_CONFLUENCE', True):
+            return True, "MTF confluence disabled"
+        
+        min_agreement = getattr(self.settings, 'MTF_MIN_AGREEMENT', 2)
+        bias = self._get_higher_timeframe_bias(pair, current_tf)
+        
+        # Count agreements - ignore neutral/none (they have no opinion)
+        agreements = 0
+        total_with_opinion = 0
+        tf_details = []
+        
+        for tf, tf_bias in bias.items():
+            if tf_bias == direction:
+                agreements += 1
+                total_with_opinion += 1
+                tf_details.append(f"{tf}:✓")
+            elif tf_bias == 0:
+                tf_details.append(f"{tf}:—")  # Neutral - excluded from count
+            else:
+                total_with_opinion += 1
+                tf_details.append(f"{tf}:✗")
+        
+        detail_str = " ".join(tf_details)
+        
+        # If no TF has opinion, pass (no conflicting info)
+        if total_with_opinion == 0:
+            return True, f"MTF OK (no conflicting TFs): {detail_str}"
+        
+        # Need majority of TFs with opinion to agree
+        needed = max(1, (total_with_opinion + 1) // 2)
+        
+        if agreements >= needed:
+            return True, f"MTF OK ({agreements}/{total_with_opinion} agree): {detail_str}"
+        else:
+            return False, f"MTF FAIL ({agreements}/{total_with_opinion} need {needed}): {detail_str}"
     
     def _get_timeframe_params(self, timeframe: str) -> Dict[str, Any]:
         """Get timeframe-specific parameters for signal generation
@@ -53,21 +176,21 @@ class SignalGenerator:
         params = {
             'H1': {
                 'min_confidence': base_confidence,  # From .env
-                'min_adx': 15,           # Lowered from 20 - catch early trends
+                'min_adx': 12,           # Lowered from 15 - many pairs consolidating
                 'min_market_health': 35, # Lowered - use as soft filter
                 'max_hold_candles': 24,  # 24 hours
                 'min_realistic_wr': 45,  # Trust model if > 45% WR
             },
             'H4': {
                 'min_confidence': base_confidence,  # From .env
-                'min_adx': 15,           # Lowered from 20
+                'min_adx': 12,           # Lowered from 15 - catch semi-ranging
                 'min_market_health': 35, # Lowered from 45
                 'max_hold_candles': 18,  # 72 hours (18 x 4h)
                 'min_realistic_wr': 45,
             },
             'D1': {
                 'min_confidence': max(base_confidence - 0.05, 0.60),  # Slightly lower for D1
-                'min_adx': 12,           # Lowered from 15 - daily often ranges
+                'min_adx': 10,           # Lowered from 12 - daily often ranges
                 'min_market_health': 30, # Lowered - D1 more reliable
                 'max_hold_candles': 5,   # 5 days
                 'min_realistic_wr': 45,
@@ -209,13 +332,13 @@ class SignalGenerator:
         # PRO_TRADER: wider SL for swing trading
         
         if is_jpy_pair:
-            # JPY pairs: 0.01 = 1 pip
+            # JPY pairs: 0.01 = 1 pip - tightened SL caps for better RR
             if strategy_mode == 'AGGRESSIVE':
-                max_sl_distance = {'M15': 0.20, 'M30': 0.35, 'H1': 0.50, 'H4': 0.80, 'D1': 1.20}.get(timeframe, 0.50)
+                max_sl_distance = {'M15': 0.15, 'M30': 0.25, 'H1': 0.40, 'H4': 0.60, 'D1': 0.90}.get(timeframe, 0.40)
             elif strategy_mode == 'HYBRID':
-                max_sl_distance = {'M15': 0.25, 'M30': 0.40, 'H1': 0.60, 'H4': 1.00, 'D1': 1.50}.get(timeframe, 0.60)
+                max_sl_distance = {'M15': 0.20, 'M30': 0.30, 'H1': 0.50, 'H4': 0.80, 'D1': 1.10}.get(timeframe, 0.50)
             else:  # PRO_TRADER
-                max_sl_distance = {'M15': 0.30, 'M30': 0.50, 'H1': 0.80, 'H4': 1.20, 'D1': 2.00}.get(timeframe, 0.80)
+                max_sl_distance = {'M15': 0.25, 'M30': 0.40, 'H1': 0.60, 'H4': 1.00, 'D1': 1.40}.get(timeframe, 0.60)
                 
         elif is_gold:
             # Gold: $1 = 1 point
@@ -235,13 +358,13 @@ class SignalGenerator:
                 max_sl_distance = {'H1': 0.25, 'H4': 0.40, 'D1': 0.60}.get(timeframe, 0.25)
                 
         else:
-            # Regular pairs (EURUSD, GBPUSD, etc): 0.0001 = 1 pip
+            # Regular pairs (EURUSD, GBPUSD, etc): 0.0001 = 1 pip - tightened SL caps
             if strategy_mode == 'AGGRESSIVE':
-                max_sl_distance = {'M15': 0.0015, 'M30': 0.0020, 'H1': 0.0030, 'H4': 0.0050, 'D1': 0.0080}.get(timeframe, 0.0030)
+                max_sl_distance = {'M15': 0.0012, 'M30': 0.0018, 'H1': 0.0025, 'H4': 0.0040, 'D1': 0.0065}.get(timeframe, 0.0025)
             elif strategy_mode == 'HYBRID':
-                max_sl_distance = {'M15': 0.0018, 'M30': 0.0025, 'H1': 0.0040, 'H4': 0.0065, 'D1': 0.0100}.get(timeframe, 0.0040)
+                max_sl_distance = {'M15': 0.0015, 'M30': 0.0022, 'H1': 0.0032, 'H4': 0.0050, 'D1': 0.0080}.get(timeframe, 0.0032)
             else:  # PRO_TRADER
-                max_sl_distance = {'M15': 0.0020, 'M30': 0.0030, 'H1': 0.0050, 'H4': 0.0080, 'D1': 0.0120}.get(timeframe, 0.0050)
+                max_sl_distance = {'M15': 0.0018, 'M30': 0.0025, 'H1': 0.0040, 'H4': 0.0065, 'D1': 0.0095}.get(timeframe, 0.0040)
         
         # ====== PAIR-SPECIFIC ATR MULTIPLIERS & RR RATIOS ======
         if is_gold:
@@ -280,7 +403,7 @@ class SignalGenerator:
                     'H4': 1.2,
                     'D1': 1.5
                 }.get(timeframe, 1.0)
-                rr_ratio = {'M15': 1.2, 'M30': 1.3, 'H1': 1.5, 'H4': 1.5, 'D1': 1.8}.get(timeframe, 1.5)
+                rr_ratio = {'M15': 1.0, 'M30': 1.0, 'H1': 1.3, 'H4': 1.3, 'D1': 1.3}.get(timeframe, 1.3)
             elif strategy_mode == 'HYBRID':
                 atr_mult = {
                     'M15': 0.7,
@@ -289,7 +412,7 @@ class SignalGenerator:
                     'H4': 1.4,
                     'D1': 1.8
                 }.get(timeframe, 1.1)
-                rr_ratio = {'M15': 1.5, 'M30': 1.6, 'H1': 1.8, 'H4': 1.8, 'D1': 2.0}.get(timeframe, 1.8)
+                rr_ratio = {'M15': 1.2, 'M30': 1.3, 'H1': 1.6, 'H4': 1.6, 'D1': 1.6}.get(timeframe, 1.6)
             else:  # PRO_TRADER
                 atr_mult = {
                     'M15': 0.8,
@@ -298,7 +421,7 @@ class SignalGenerator:
                     'H4': 1.5,
                     'D1': 2.0
                 }.get(timeframe, 1.2)
-                rr_ratio = {'M15': 1.8, 'M30': 1.8, 'H1': 2.0, 'H4': 2.5, 'D1': 3.0}.get(timeframe, 2.0)
+                rr_ratio = {'M15': 1.5, 'M30': 1.5, 'H1': 2.0, 'H4': 2.0, 'D1': 2.0}.get(timeframe, 2.0)
             
             lookback = {'M15': 10, 'M30': 12, 'H1': 15, 'H4': 18, 'D1': 20}.get(timeframe, 15)
             
@@ -314,12 +437,12 @@ class SignalGenerator:
             }.get(timeframe, 1.4)
             
             rr_ratio = {
-                'M15': 1.2,
-                'M30': 1.3,
-                'H1': 1.5,
-                'H4': 1.5,
-                'D1': 1.8
-            }.get(timeframe, 1.5)
+                'M15': 1.0,
+                'M30': 1.0,
+                'H1': 1.3,
+                'H4': 1.3,
+                'D1': 1.3
+            }.get(timeframe, 1.3)
             
             lookback = {
                 'M15': 10,
@@ -332,8 +455,7 @@ class SignalGenerator:
         elif strategy_mode == 'HYBRID':
             # ====== HYBRID MODE: Balanced approach ======
             # Best for: $500-$1000, balance between growth and protection
-            # Medium ATR = medium SL distance
-            # Medium RR = decent profit with reasonable win rate
+            # Tighter RR for higher TP hit rate
             atr_mult = {
                 'M15': 1.1,
                 'M30': 1.3,
@@ -343,12 +465,12 @@ class SignalGenerator:
             }.get(timeframe, 1.6)
             
             rr_ratio = {
-                'M15': 1.5,
-                'M30': 1.6,
-                'H1': 1.8,   # Between 1.5 (aggressive) and 2.0 (pro)
-                'H4': 1.8,
-                'D1': 2.0
-            }.get(timeframe, 1.8)
+                'M15': 1.2,
+                'M30': 1.3,
+                'H1': 1.6,
+                'H4': 1.6,
+                'D1': 1.6
+            }.get(timeframe, 1.6)
             
             lookback = {
                 'M15': 12,
@@ -359,8 +481,9 @@ class SignalGenerator:
             }.get(timeframe, 18)
             
         else:
-            # ====== PRO TRADER MODE: Wide TP ======
+            # ====== PRO TRADER MODE: Balanced TP ======
             # Best for: > $1000 accounts, patient swing trading
+            # Tighter RR for higher TP hit rate while still capturing swings
             atr_mult = {
                 'M15': 1.2,
                 'M30': 1.5,
@@ -369,13 +492,12 @@ class SignalGenerator:
                 'D1': 3.0
             }.get(timeframe, 1.5)
             
-            # Wide RR per timeframe - consistent with other modes
             rr_ratio = {
-                'M15': 1.8,
-                'M30': 1.8,
+                'M15': 1.5,
+                'M30': 1.5,
                 'H1': 2.0,
-                'H4': 2.5,
-                'D1': 3.0
+                'H4': 2.0,
+                'D1': 2.0
             }.get(timeframe, 2.0)
             
             lookback = {
@@ -408,10 +530,19 @@ class SignalGenerator:
             risk = close - stop_loss
             take_profit = close + (risk * rr_ratio)
             
+            # Adaptive TP R-multiples based on strategy mode
+            # Tighter TPs = higher hit rate, more consistent profits
+            if strategy_mode == 'AGGRESSIVE':
+                tp_r = [0.5, 0.8, 1.3]  # Very tight TPs for quick scalp-like profit
+            elif strategy_mode == 'HYBRID':
+                tp_r = [0.6, 1.0, 1.6]
+            else:  # PRO_TRADER
+                tp_r = [0.7, 1.2, 2.0]
+            
             tp_levels = [
-                {'r': 1.0, 'price': close + risk, 'size': 0.33},
-                {'r': 2.0, 'price': close + (risk * 2), 'size': 0.33},
-                {'r': 3.0, 'price': close + (risk * 3), 'size': 0.34}
+                {'r': tp_r[0], 'price': close + (risk * tp_r[0]), 'size': 0.33},
+                {'r': tp_r[1], 'price': close + (risk * tp_r[1]), 'size': 0.33},
+                {'r': tp_r[2], 'price': close + (risk * tp_r[2]), 'size': 0.34}
             ]
         else:  # SHORT
             sl_atr = close + (atr * atr_mult)
@@ -429,10 +560,19 @@ class SignalGenerator:
             risk = stop_loss - close
             take_profit = close - (risk * rr_ratio)
             
+            # Adaptive TP R-multiples based on strategy mode
+            # Tighter TPs = higher hit rate, more consistent profits
+            if strategy_mode == 'AGGRESSIVE':
+                tp_r = [0.5, 0.8, 1.3]  # Very tight TPs for quick scalp-like profit
+            elif strategy_mode == 'HYBRID':
+                tp_r = [0.6, 1.0, 1.6]
+            else:  # PRO_TRADER
+                tp_r = [0.7, 1.2, 2.0]
+            
             tp_levels = [
-                {'r': 1.0, 'price': close - risk, 'size': 0.33},
-                {'r': 2.0, 'price': close - (risk * 2), 'size': 0.33},
-                {'r': 3.0, 'price': close - (risk * 3), 'size': 0.34}
+                {'r': tp_r[0], 'price': close - (risk * tp_r[0]), 'size': 0.33},
+                {'r': tp_r[1], 'price': close - (risk * tp_r[1]), 'size': 0.33},
+                {'r': tp_r[2], 'price': close - (risk * tp_r[2]), 'size': 0.34}
             ]
         
         # Log SL/TP calculation for debugging
@@ -463,11 +603,31 @@ class SignalGenerator:
         - AGGRESSIVE: Higher risk (1.5-2%) for faster compounding
         - HYBRID: Medium risk (1.2-1.5%) balanced
         - PRO_TRADER: Lower risk (1%) to protect capital
+        
+        Supports Standard Cent accounts:
+        - Cent lot = 1,000 units (vs 100,000 on Standard)
+        - pip_usd_per_lot is 1/100 of Standard for forex pairs
+        - Produces larger lot numbers → enables partial close!
+        
+        Uses MT5 actual balance if connected, otherwise falls back to ACCOUNT_SIZE from .env
+        Final lot size will be validated against margin at execution time.
         """
         if stop_loss is None:
-            return 0.0
+            return 0.01  # Return minimum lot if no SL
         
+        is_cent = getattr(self.settings, 'MT5_CENT_ACCOUNT', False)
+        
+        # Use MT5 actual balance if connected, otherwise fall back to configured value
         account_size = self.settings.ACCOUNT_SIZE
+        mt5_trader = _get_mt5_trader()
+        if mt5_trader and mt5_trader.connected:
+            mt5_balance = mt5_trader.get_account_balance()
+            if mt5_balance and mt5_balance > 0:
+                # Cent account: MT5 reports in cents, convert to USD
+                account_size = mt5_balance / 100.0 if is_cent else mt5_balance
+        
+        logger.info(f"[{pair}] Position sizing with account: ${account_size:.2f}{' (cent)' if is_cent else ''}")
+        
         base_risk = self.settings.RISK_PER_TRADE
         
         # Get strategy mode for adaptive risk
@@ -507,24 +667,68 @@ class SignalGenerator:
         if distance <= 0:
             return 0.0
         
-        # Pip value and pip USD value per lot varies by pair
+        # Pip value and pip USD value per lot varies by pair AND account type
+        # Standard: 1 lot = 100,000 units
+        # Cent:     1 lot = 1,000 units (forex pip values are 1/100 of standard)
+        # Gold/Silver contract size is typically SAME on both account types
+        cent_forex_divisor = 100.0 if is_cent else 1.0
+        
         if pair == 'XAUUSD':
-            pip_value = 0.01  # 1 pip = $0.01 movement
-            pip_usd_per_lot = 1  # $1 per pip per lot for gold
+            pip_value = 0.01  # 1 point = $0.01 movement
+            pip_usd_per_lot = 1  # Gold contract same on cent (100 oz per lot)
         elif pair == 'XAGUSD':
-            pip_value = 0.01  # 1 pip = $0.01 movement
-            pip_usd_per_lot = 5  # $5 per pip per lot for silver
+            pip_value = 0.001  # 1 point = $0.001 movement
+            pip_usd_per_lot = 0.5  # Silver contract same on cent
         elif 'JPY' in pair:
-            pip_value = 0.01
-            pip_usd_per_lot = 10  # ~$10 per pip per lot
+            pip_value = 0.01  # 1 pip = 0.01 for JPY pairs
+            pip_usd_per_lot = (1000 / cent_forex_divisor) / entry  # Cent: 10/entry
         else:
-            pip_value = 0.0001
-            pip_usd_per_lot = 10  # $10 per pip per lot
+            pip_value = 0.0001  # 1 pip = 0.0001 for most forex
+            pip_usd_per_lot = 10 / cent_forex_divisor  # Cent: $0.10 per pip per lot
         
         pips = distance / pip_value
         
+        logger.debug(f"[{pair}] Position calc: account=${account_size:.2f}, risk={risk_per_trade*100:.1f}%, "
+                    f"risk_amt=${risk_amount:.2f}, distance={distance:.5f}, pips={pips:.1f}, pip_usd={pip_usd_per_lot}"
+                    f"{' (CENT)' if is_cent else ''}")
+        
         # Position size = Risk Amount / (Pips * $ per pip per lot)
         position_size = risk_amount / (pips * pip_usd_per_lot) if pips > 0 else 0
+        
+        # Safety caps - different for Standard vs Cent
+        min_lot = 0.01
+        
+        if is_cent:
+            # Cent account: lot numbers are ~100x larger, adjust caps accordingly
+            # 1.0 cent lot ≈ 0.01 standard lot
+            if account_size < 500:
+                max_lot = 10.0   # ~0.10 standard lot equivalent
+            elif account_size < 1000:
+                max_lot = 50.0   # ~0.50 standard lot equivalent
+            elif account_size < 5000:
+                max_lot = 100.0  # ~1.0 standard lot equivalent
+            else:
+                max_lot = 200.0  # Cent account max is typically 200
+        else:
+            # Standard account: original caps
+            if account_size < 500:
+                max_lot = 0.1  # Max 0.1 lot for accounts < $500
+            elif account_size < 1000:
+                max_lot = 0.5  # Max 0.5 lot for accounts < $1000
+            elif account_size < 5000:
+                max_lot = 1.0  # Max 1 lot for accounts < $5000
+            else:
+                max_lot = 5.0  # Max 5 lots for larger accounts
+        
+        # Apply caps
+        if position_size < min_lot:
+            position_size = min_lot
+        if position_size > max_lot:
+            logger.info(f"⚠️ Position size {position_size:.2f} capped to {max_lot} (account: ${account_size:.2f})")
+            position_size = max_lot
+        
+        logger.info(f"[{pair}] Position size: {position_size:.2f} {'cent ' if is_cent else ''}lots "
+                    f"(risk ${risk_amount:.2f}, {pips:.0f} pips)")
         
         return round(position_size, 2)
     
@@ -828,6 +1032,14 @@ class SignalGenerator:
             logger.info(f"Training model for {pair} {timeframe}")
             trainer.train(df, pair, timeframe)
         
+        # ========== MODEL RELIABILITY CHECK ==========
+        # Block signals from unreliable models (low CV accuracy or no backtest)
+        if not trainer.is_model_reliable():
+            avg_cv = trainer.get_average_cv_accuracy()
+            has_bt = bool(trainer.backtest_results)
+            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - Model UNRELIABLE (CV acc: {avg_cv:.1%}, backtest: {'yes' if has_bt else 'NO'})")
+            return None
+        
         # Check model reliability before generating signal
         model_reliability = trainer.get_reliability_score()
         realistic_wr = model_reliability.get('realistic_win_rate') or 0
@@ -849,6 +1061,100 @@ class SignalGenerator:
         min_adx = tf_params['min_adx']
         min_confidence = tf_params['min_confidence']
         min_market_health = tf_params['min_market_health']
+        
+        # ========== TREND ALIGNMENT CHECK ==========
+        # Determine major trend direction from EMA alignment
+        require_trend_alignment = getattr(self.settings, 'REQUIRE_TREND_ALIGNMENT', True)
+        major_trend = 'neutral'
+        
+        if 'ema21' in indicators and 'ema50' in indicators and 'ema200' in indicators:
+            close = float(df['close'].iloc[-1])
+            ema21 = float(indicators['ema21'].iloc[-1])
+            ema50 = float(indicators['ema50'].iloc[-1])
+            ema200 = float(indicators['ema200'].iloc[-1])
+            
+            # Strong bullish: price > ema21 > ema50 > ema200
+            if close > ema21 > ema50 > ema200:
+                major_trend = 'bullish'
+            # Strong bearish: price < ema21 < ema50 < ema200
+            elif close < ema21 < ema50 < ema200:
+                major_trend = 'bearish'
+            # Weak bullish: price > ema50
+            elif close > ema50:
+                major_trend = 'weak_bullish'
+            # Weak bearish: price < ema50
+            elif close < ema50:
+                major_trend = 'weak_bearish'
+        
+        # Block counter-trend signals if trend alignment is required
+        # D1 & H4: Only block against STRONG trends (allow weak trend reversals for swing trading)
+        # H1: Block against both strong and weak trends (short-term needs trend alignment)
+        if require_trend_alignment:
+            if timeframe in ['D1', 'H4']:
+                # D1/H4 RELAXED: Only block against strong trends (allow weak trend reversals)
+                if prediction == 1 and major_trend == 'bearish':
+                    logger.warning(f"🚫 {pair} {timeframe} BLOCKED - LONG signal against strong bearish trend")
+                    return None
+                if prediction == -1 and major_trend == 'bullish':
+                    logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT signal against strong bullish trend")
+                    return None
+                # Log when trading against weak trend (potential reversal)
+                if prediction == 1 and major_trend == 'weak_bearish':
+                    logger.info(f"⚠️ {pair} {timeframe} LONG against weak bearish - potential reversal entry")
+                if prediction == -1 and major_trend == 'weak_bullish':
+                    logger.info(f"⚠️ {pair} {timeframe} SHORT against weak bullish - potential reversal entry")
+            else:
+                # H1 STRICT: Block against both strong and weak counter-trends
+                if prediction == 1 and major_trend in ['bearish', 'weak_bearish']:
+                    logger.warning(f"🚫 {pair} {timeframe} BLOCKED - LONG signal against bearish trend")
+                    return None
+                if prediction == -1 and major_trend in ['bullish', 'weak_bullish']:
+                    logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT signal against bullish trend")
+                    return None
+        
+        # ========== MULTI-TIMEFRAME CONFLUENCE CHECK ==========
+        # Only trade when multiple timeframes agree on direction
+        if prediction in [1, -1] and confidence >= min_confidence:
+            mtf_confirmed, mtf_reason = self._check_mtf_confluence(pair, timeframe, prediction)
+            if not mtf_confirmed:
+                logger.warning(f"🚫 {pair} {timeframe} BLOCKED - {mtf_reason}")
+                return None
+            else:
+                logger.info(f"✅ {pair} {timeframe} {mtf_reason}")
+        
+        # ========== TRENDING MARKET CHECK ==========
+        # Only trade in trending markets (ADX > threshold per timeframe)
+        # H1: 15, H4: 15, D1: 12 (swing trades can work in semi-ranging)
+        only_trade_trending = getattr(self.settings, 'ONLY_TRADE_TRENDING', True)
+        if only_trade_trending and adx < min_adx:
+            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - Ranging market (ADX={adx:.1f} < {min_adx})")
+            return None
+        
+        # ========== RSI EXTREME FILTER ==========
+        # Block entries at RSI extremes (buying overbought / selling oversold)
+        rsi = float(indicators['rsi14'].iloc[-1]) if 'rsi14' in indicators else 50
+        if prediction == 1 and rsi > 75:
+            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - LONG at RSI overbought ({rsi:.1f} > 75)")
+            return None
+        if prediction == -1 and rsi < 25:
+            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT at RSI oversold ({rsi:.1f} < 25)")
+            return None
+        
+        # ========== BOLLINGER BAND EXTREME FILTER ==========
+        # Block entries when price is at the extreme of Bollinger Bands
+        if 'bb_upper' in indicators and 'bb_lower' in indicators:
+            close_val = float(df['close'].iloc[-1])
+            bb_upper = float(indicators['bb_upper'].iloc[-1])
+            bb_lower = float(indicators['bb_lower'].iloc[-1])
+            bb_range = bb_upper - bb_lower
+            if bb_range > 0:
+                bb_pos = (close_val - bb_lower) / bb_range
+                if prediction == 1 and bb_pos > 0.95:
+                    logger.warning(f"🚫 {pair} {timeframe} BLOCKED - LONG at upper BB ({bb_pos:.2f})")
+                    return None
+                if prediction == -1 and bb_pos < 0.05:
+                    logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT at lower BB ({bb_pos:.2f})")
+                    return None
         
         # Determine side with timeframe-specific rules
         side = SignalSide.NONE
@@ -913,7 +1219,46 @@ class SignalGenerator:
         # Calculate SL/TP (pair-specific settings for XAU/XAG)
         sl_tp = self._calculate_sl_tp(df, side, timeframe, pair)
         
-        entry_price = float(df['close'].iloc[-1])
+        # Get entry price - prefer MT5 real-time price over yfinance (can be delayed)
+        yfinance_price = float(df['close'].iloc[-1])
+        entry_price = yfinance_price
+        
+        mt5_trader = _get_mt5_trader()
+        if mt5_trader and mt5_trader.connected:
+            is_buy = side == SignalSide.LONG
+            mt5_price = mt5_trader.get_current_price(pair, is_buy)
+            if mt5_price:
+                price_diff = abs(mt5_price - yfinance_price)
+                price_diff_pct = (price_diff / yfinance_price) * 100
+                
+                # If price differs significantly (> 0.1%), use MT5 price and adjust SL/TP
+                if price_diff_pct > 0.1:
+                    logger.info(f"📊 {pair} Price diff: yfinance={yfinance_price:.5f} vs MT5={mt5_price:.5f} ({price_diff_pct:.2f}%)")
+                    
+                    # Adjust SL/TP by the price difference
+                    if sl_tp['stop_loss']:
+                        if side == SignalSide.LONG:
+                            # For BUY: if MT5 price is lower, SL should also be lower
+                            sl_tp['stop_loss'] = sl_tp['stop_loss'] - (yfinance_price - mt5_price)
+                        else:
+                            # For SELL: if MT5 price is higher, SL should also be higher
+                            sl_tp['stop_loss'] = sl_tp['stop_loss'] + (mt5_price - yfinance_price)
+                    
+                    if sl_tp['take_profit']:
+                        if side == SignalSide.LONG:
+                            sl_tp['take_profit'] = sl_tp['take_profit'] - (yfinance_price - mt5_price)
+                        else:
+                            sl_tp['take_profit'] = sl_tp['take_profit'] + (mt5_price - yfinance_price)
+                    
+                    # Adjust TP levels
+                    for tp_level in sl_tp['tp_levels']:
+                        if side == SignalSide.LONG:
+                            tp_level['price'] = tp_level['price'] - (yfinance_price - mt5_price)
+                        else:
+                            tp_level['price'] = tp_level['price'] + (mt5_price - yfinance_price)
+                    
+                    entry_price = mt5_price
+                    logger.info(f"📊 {pair} Using MT5 real-time price: {mt5_price:.5f} (adjusted SL/TP)")
         
         # Pip value calculation
         pip_value = 0.01 if 'JPY' in pair else 0.0001

@@ -62,6 +62,10 @@ class TelegramNotifier:
                         error_msg = data.get("description", "Unknown error")
                         logger.error(f"Telegram API error: {error_msg}")
                         return False
+        except asyncio.CancelledError:
+            logger.warning("Telegram connection was cancelled")
+            self._connected = False
+            return False
         except aiohttp.ClientConnectorError as e:
             logger.error(f"Failed to connect to Telegram (network issue): {type(e).__name__}: {e}")
             self._connected = False
@@ -123,6 +127,12 @@ class TelegramNotifier:
         if signal.valid_until:
             validity = signal.valid_until.strftime("%I:%M %p")
         
+        # SL pips with fallback
+        sl_pips = signal.sl_pips if signal.sl_pips else 0
+        risk_reward = signal.risk_reward_ratio if signal.risk_reward_ratio else 0
+        position_size = signal.position_size if signal.position_size else 0
+        potential_loss = signal.potential_loss if signal.potential_loss else 0
+        
         # Build clean message
         message = f"""
 {direction} *{pair_name}* | {signal.timeframe} | {tf_type}
@@ -130,15 +140,15 @@ class TelegramNotifier:
 
 📍 *Entry:* `{entry}`
    └ Zone: `{entry_min}` - `{entry_max}`
-🛑 *SL:* `{sl}` ({signal.sl_pips:.0f} pips)
+🛑 *SL:* `{sl}` ({sl_pips:.0f} pips)
 
 🎯 *TP1:* `{tp1}` (+{tp1_pips:.0f} pips) → 33%
 🎯 *TP2:* `{tp2}` (+{tp2_pips:.0f} pips) → 33%
 🎯 *TP3:* `{tp3}` (+{tp3_pips:.0f} pips) → 34%
 
 ━━━━━━━━━━━━━━━━━━━━
-📊 *R:R* 1:{signal.risk_reward_ratio:.1f} | *Conf:* {signal.confidence:.0%} {stars}
-💰 *Lot:* {signal.position_size:.2f} | *Risk:* ${signal.potential_loss:.0f}
+📊 *R:R* 1:{risk_reward:.1f} | *Conf:* {signal.confidence:.0%} {stars}
+💰 *Lot:* {position_size:.2f} | *Risk:* ${potential_loss:.0f}
 """
 
         # Add trend info if available
