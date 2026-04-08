@@ -216,12 +216,13 @@ class EnsembleTrainer:
                 use_label_encoder=False,
                 random_state=42,
                 n_jobs=xgb_threads,
-                # Regularization to prevent overfitting
-                reg_alpha=0.1,  # L1 regularization
-                reg_lambda=1.0,  # L2 regularization
-                min_child_weight=3,  # Minimum sum of instance weight
-                subsample=0.8,  # Use 80% of data per tree
-                colsample_bytree=0.8,  # Use 80% of features per tree
+                # Stronger regularization to prevent overfitting
+                reg_alpha=0.3,  # L1 regularization (was 0.1)
+                reg_lambda=2.0,  # L2 regularization (was 1.0)
+                min_child_weight=5,  # Minimum sum of instance weight (was 3)
+                subsample=0.75,  # Use 75% of data per tree (was 0.8)
+                colsample_bytree=0.75,  # Use 75% of features per tree (was 0.8)
+                gamma=0.1,  # Min loss reduction for split
             ),
             'rf': RandomForestClassifier(
                 n_estimators=n_estimators,
@@ -229,8 +230,8 @@ class EnsembleTrainer:
                 class_weight='balanced',
                 random_state=42,
                 n_jobs=n_jobs,
-                min_samples_split=5,  # Require more samples to split
-                min_samples_leaf=3,   # Require more samples per leaf
+                min_samples_split=8,  # Require more samples to split (was 5)
+                min_samples_leaf=5,   # Require more samples per leaf (was 3)
                 max_features='sqrt',  # Use sqrt of features
             )
         }
@@ -244,12 +245,12 @@ class EnsembleTrainer:
                 random_state=42,
                 n_jobs=n_jobs,
                 verbose=-1,
-                # Regularization
-                reg_alpha=0.1,
-                reg_lambda=1.0,
-                min_child_samples=10,
-                subsample=0.8,
-                colsample_bytree=0.8,
+                # Stronger regularization to prevent overfitting
+                reg_alpha=0.3,  # Was 0.1
+                reg_lambda=2.0,  # Was 1.0
+                min_child_samples=15,  # Was 10
+                subsample=0.75,  # Was 0.8
+                colsample_bytree=0.75,  # Was 0.8
             )
         
         if HAS_CATBOOST:
@@ -264,10 +265,10 @@ class EnsembleTrainer:
                 logging_level='Silent',
                 allow_writing_files=False,
                 thread_count=cat_threads,
-                # Regularization (use bootstrap_type instead of subsample)
-                l2_leaf_reg=3.0,
+                # Stronger regularization
+                l2_leaf_reg=5.0,  # Was 3.0
                 bootstrap_type='Bernoulli',
-                subsample=0.8,
+                subsample=0.75,  # Was 0.8
             )
         
         return models
@@ -372,11 +373,21 @@ class EnsembleTrainer:
         
         logger.info(f"Using n_bars={n_bars}, threshold={optimal_threshold} for {timeframe}")
         
-        # Prepare data with timeframe-appropriate threshold
-        X, y = prepare_training_data(df, n_bars=n_bars, threshold=optimal_threshold)
+        # Prepare data with timeframe-appropriate threshold + pair/timeframe for label alignment
+        X, y = prepare_training_data(df, n_bars=n_bars, threshold=optimal_threshold,
+                                     pair=pair, timeframe=timeframe)
         
-        if len(X) < 200:
-            logger.warning(f"Insufficient data for training: {len(X)} samples")
+        # Minimum samples varies by timeframe (D1 has much less data than H1)
+        min_samples = {
+            'M15': 300,
+            'M30': 250,
+            'H1': 200,
+            'H4': 150,
+            'D1': 100,
+        }.get(timeframe, 200)
+        
+        if len(X) < min_samples:
+            logger.warning(f"Insufficient data for training: {len(X)} samples (need {min_samples} for {timeframe})")
             return {'error': 'Insufficient data'}
         
         # Convert labels to int for sklearn BEFORE feature selection
@@ -384,7 +395,8 @@ class EnsembleTrainer:
         
         # ========== FEATURE SELECTION ==========
         # Select most important features to reduce noise and improve generalization
-        max_features = min(60, len(X.columns))  # Keep at most 60 features
+        # Reduced from 60 to 40 to further prevent overfitting on small datasets
+        max_features = min(40, len(X.columns))  # Keep at most 40 features
         selected_features = self._select_features(X, y_mapped, max_features=max_features)
         X = X[selected_features]
         
@@ -395,8 +407,16 @@ class EnsembleTrainer:
         X_scaled = self.scaler.fit_transform(X)
         
         # ========== STRATIFIED TIME SERIES CV ==========
-        # More CV splits for better estimate, with gap to prevent leakage
-        tscv = TimeSeriesSplit(n_splits=7, gap=2)  # 7 folds with 2-bar gap
+        # Gap sized per timeframe to prevent data leakage between folds
+        # H1: 24 bars = 1 day gap, H4: 6 bars = 1 day gap, D1: 3 bars = 3 day gap
+        cv_gap = {'H1': 24, 'H4': 6, 'D1': 3, 'M15': 48, 'M30': 24}.get(timeframe, 12)
+        # Adapt gap to data size: if gap is too large for the dataset, reduce it
+        max_gap = max(1, len(X) // 15)  # Gap should be at most ~6.7% of data
+        cv_gap = min(cv_gap, max_gap)
+        tscv = TimeSeriesSplit(n_splits=5, gap=cv_gap)  # 5 folds with proper gap
+        
+        # All expected classes for multi-class classification
+        all_classes = np.array([0, 1, 2])  # SELL=0, HOLD=1, BUY=2
         
         # Create and train base models
         base_models = self._create_base_models()
@@ -414,31 +434,59 @@ class EnsembleTrainer:
                 X_train, X_val = X_scaled[train_idx], X_scaled[val_idx]
                 y_train, y_val = y_mapped[train_idx], y_mapped[val_idx]
                 
-                model.fit(X_train, y_train)
-                val_pred = model.predict(X_val)
+                # Skip fold if training set doesn't have all classes
+                # (can happen with large gap on small datasets)
+                unique_classes = np.unique(y_train)
+                if len(unique_classes) < 2:
+                    continue
+                # LGBM multiclass requires all 3 classes present
+                if name == 'lgbm' and len(unique_classes) < 3:
+                    continue
                 
-                cv_scores.append(accuracy_score(y_val, val_pred))
-                cv_precisions.append(precision_score(y_val, val_pred, average='weighted', zero_division=0))
-                cv_f1s.append(f1_score(y_val, val_pred, average='weighted', zero_division=0))
+                try:
+                    model.fit(X_train, y_train)
+                    val_pred = model.predict(X_val)
+                    
+                    cv_scores.append(accuracy_score(y_val, val_pred))
+                    cv_precisions.append(precision_score(y_val, val_pred, average='weighted', zero_division=0))
+                    cv_f1s.append(f1_score(y_val, val_pred, average='weighted', zero_division=0))
+                except Exception as e:
+                    logger.debug(f"CV fold skipped for {name}: {e}")
+                    continue
             
             # Train on full data
-            model.fit(X_scaled, y_mapped)
+            # Pre-check: skip LGBM if data has fewer classes than expected
+            # (LGBM multiclass crashes if num_class doesn't match actual classes)
+            n_classes = len(np.unique(y_mapped))
+            if name == 'lgbm' and n_classes < 3:
+                logger.warning(f"Skipping {name}: only {n_classes} classes in data (need 3 for multiclass). "
+                              f"Ensemble will use remaining models.")
+                continue
+            
+            try:
+                model.fit(X_scaled, y_mapped)
+            except Exception as e:
+                logger.warning(f"Full training failed for {name}: {e}. Skipping model.")
+                continue
             self.models[name] = model
             
-            # Calculate metrics
+            # Calculate metrics (handle empty CV scores gracefully)
             preds = model.predict(X_scaled)
             all_metrics[name] = {
-                'cv_accuracy': np.mean(cv_scores),
-                'cv_std': np.std(cv_scores),
-                'cv_precision': np.mean(cv_precisions),
-                'cv_f1': np.mean(cv_f1s),
+                'cv_accuracy': np.mean(cv_scores) if cv_scores else 0.0,
+                'cv_std': np.std(cv_scores) if cv_scores else 0.0,
+                'cv_precision': np.mean(cv_precisions) if cv_precisions else 0.0,
+                'cv_f1': np.mean(cv_f1s) if cv_f1s else 0.0,
                 'train_accuracy': accuracy_score(y_mapped, preds),
                 'precision': precision_score(y_mapped, preds, average='weighted', zero_division=0),
                 'recall': recall_score(y_mapped, preds, average='weighted', zero_division=0),
                 'f1': f1_score(y_mapped, preds, average='weighted', zero_division=0)
             }
             
-            logger.info(f"{name} CV Accuracy: {all_metrics[name]['cv_accuracy']:.4f} (+/- {all_metrics[name]['cv_std']:.4f}), CV F1: {all_metrics[name]['cv_f1']:.4f}")
+            cv_acc = all_metrics[name]['cv_accuracy']
+            cv_std = all_metrics[name]['cv_std']
+            cv_f1_val = all_metrics[name]['cv_f1']
+            logger.info(f"{name} CV Accuracy: {cv_acc:.4f} (+/- {cv_std:.4f}), CV F1: {cv_f1_val:.4f}, folds: {len(cv_scores)}")
         
         # Create voting ensemble
         # Note: Use n_jobs=1 for VotingClassifier to avoid joblib worker issues on Windows
@@ -887,8 +935,9 @@ class EnsembleTrainer:
         df_original = df.copy()
         df = df_with_indicators
         
-        # Prepare data with SAME parameters as training
-        X, y = prepare_training_data(df_original, n_bars=n_bars, threshold=threshold)
+        # Prepare data with SAME parameters as training (including pair/timeframe for label alignment)
+        X, y = prepare_training_data(df_original, n_bars=n_bars, threshold=threshold,
+                                     pair=pair, timeframe=timeframe)
         
         if len(X) < 100:
             return {'error': 'Insufficient data for backtesting'}
@@ -1009,15 +1058,15 @@ class EnsembleTrainer:
         
         # ATR multiplier per strategy mode, timeframe, and pair type (matching generator.py exactly)
         if is_gold:
-            # Gold: reduced ATR multipliers
+            # Gold: widened H1 ATR multipliers to match generator.py
             if strategy_mode == 'AGGRESSIVE':
-                atr_mult = {'M15': 0.6, 'M30': 0.8, 'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(timeframe, 1.0)
+                atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.3, 'H4': 1.4, 'D1': 1.7}.get(timeframe, 1.3)
                 rr_ratio = 1.3
             elif strategy_mode == 'HYBRID':
-                atr_mult = {'M15': 0.7, 'M30': 0.9, 'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(timeframe, 1.1)
+                atr_mult = {'M15': 0.9, 'M30': 1.1, 'H1': 1.4, 'H4': 1.6, 'D1': 2.0}.get(timeframe, 1.4)
                 rr_ratio = 1.5
             else:  # PRO_TRADER
-                atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(timeframe, 1.2)
+                atr_mult = {'M15': 1.0, 'M30': 1.2, 'H1': 1.5, 'H4': 1.8, 'D1': 2.2}.get(timeframe, 1.5)
                 rr_ratio = 1.8
         elif is_silver:
             if strategy_mode == 'AGGRESSIVE':

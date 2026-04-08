@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     MIN_CONFIDENCE: float = 0.70
     MONITOR_INTERVAL_SECONDS: int = 60  # Legacy - kept for compatibility
     POSITION_CHECK_INTERVAL: int = 30   # How often to check positions (trailing, breakeven, partial close)
-    SIGNAL_CHECK_INTERVAL: int = 300    # How often to generate new signals (5 min default)
+    SIGNAL_CHECK_INTERVAL: int = 180    # How often to generate new signals (3 min for faster entry)
     ACCOUNT_SIZE: float = 10000.0
     RISK_PER_TRADE: float = 0.01
     
@@ -46,13 +46,13 @@ class Settings(BaseSettings):
     
     # Multi-Timeframe Confluence Settings
     ENABLE_MTF_CONFLUENCE: bool = True  # Require multiple timeframes to agree before signal
-    MTF_MIN_AGREEMENT: int = 2  # Minimum number of timeframes that must agree (out of 3: H1, H4, D1)
+    MTF_MIN_AGREEMENT: int = 1  # Min 1 TF agreement (more signals for small account growth)
     ONLY_TRADE_TRENDING: bool = True  # Only trade when ADX indicates trending market
     
     # Trading Session Filter (UTC hours)
     # Best trading hours for major pairs
-    TRADING_SESSION_START: int = 7   # 7 AM UTC (London open)
-    TRADING_SESSION_END: int = 20    # 8 PM UTC (NY close)
+    TRADING_SESSION_START: int = 2   # 2 AM UTC (Asian session start)
+    TRADING_SESSION_END: int = 21    # 9 PM UTC (NY close + buffer)
     ENABLE_SESSION_FILTER: bool = True  # Enable/disable session filter
     
     # Model Settings
@@ -81,10 +81,10 @@ class Settings(BaseSettings):
     MT5_AUTO_BREAKEVEN: bool = True  # Auto move SL to breakeven after TP1
     MT5_PARTIAL_CLOSE: bool = True  # Enable partial close at TP levels
     MT5_TRAILING_STOP: bool = True  # Enable trailing stop
-    MT5_TRAILING_STOP_PIPS: int = 20  # Trailing stop distance in pips (H1 default, adaptive per TF)
-    MT5_TRAILING_STOP_PIPS_H4: int = 40  # H4: wider trailing for swing trades
-    MT5_TRAILING_STOP_PIPS_D1: int = 70  # D1: much wider trailing for daily trades
-    MT5_TRAILING_STEP_PIPS: int = 10  # Move trailing stop every X pips of profit
+    MT5_TRAILING_STOP_PIPS: int = 15  # Trailing stop distance in pips (H1 default, adaptive per TF)
+    MT5_TRAILING_STOP_PIPS_H4: int = 25  # H4: wider trailing for swing trades
+    MT5_TRAILING_STOP_PIPS_D1: int = 50  # D1: much wider trailing for daily trades
+    MT5_TRAILING_STEP_PIPS: int = 5  # Move trailing stop every X pips of profit
     MT5_TRAILING_AFTER_TP1: bool = True  # Only start trailing after TP1 hit
     MT5_LOT_SIZE: float = 0.01  # Default lot size for trades
     MT5_CENT_ACCOUNT: bool = False  # True jika menggunakan akun Standard Cent (lot 1,000 units)

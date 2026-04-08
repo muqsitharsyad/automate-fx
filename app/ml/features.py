@@ -224,20 +224,96 @@ def create_features(df: pd.DataFrame, normalize: bool = True) -> pd.DataFrame:
     return features
 
 
+def _get_label_sl_tp_params(pair: str = None, timeframe: str = None) -> Dict:
+    """Get SL/TP ATR multipliers matching live trading parameters.
+    
+    This ensures labels are created with the SAME SL/TP logic as live signal generation,
+    preventing label-signal mismatch that causes false confidence in entries.
+    
+    Returns:
+        Dict with 'atr_mult' (SL multiplier) and 'tp1_r' (TP1 as R-multiple)
+    """
+    from app.config import get_settings
+    settings = get_settings()
+    
+    # Determine strategy mode (matching generator.py logic)
+    tp_strategy = getattr(settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
+    account_size = settings.ACCOUNT_SIZE
+    
+    if tp_strategy == 'AUTO':
+        aggressive_threshold = getattr(settings, 'AGGRESSIVE_THRESHOLD', 500)
+        pro_trader_threshold = getattr(settings, 'PRO_TRADER_THRESHOLD', 1000)
+        if account_size < aggressive_threshold:
+            strategy_mode = 'AGGRESSIVE'
+        elif account_size >= pro_trader_threshold:
+            strategy_mode = 'PRO_TRADER'
+        else:
+            strategy_mode = 'HYBRID'
+    elif tp_strategy == 'AGGRESSIVE':
+        strategy_mode = 'AGGRESSIVE'
+    elif tp_strategy == 'HYBRID':
+        strategy_mode = 'HYBRID'
+    else:
+        strategy_mode = 'PRO_TRADER'
+    
+    # Detect pair type
+    is_gold = pair and 'XAU' in pair.upper()
+    is_jpy = pair and 'JPY' in pair.upper()
+    tf = (timeframe or 'H1').upper()
+    
+    # ATR multipliers matching generator.py _calculate_sl_tp exactly
+    if is_gold:
+        if strategy_mode == 'AGGRESSIVE':
+            atr_mult = {'M15': 0.6, 'M30': 0.8, 'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(tf, 1.0)
+            tp1_r = 0.5
+        elif strategy_mode == 'HYBRID':
+            atr_mult = {'M15': 0.7, 'M30': 0.9, 'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(tf, 1.1)
+            tp1_r = 0.6
+        else:
+            atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.3, 'H4': 1.5, 'D1': 2.0}.get(tf, 1.3)
+            tp1_r = 0.7
+    elif is_jpy:
+        if strategy_mode == 'AGGRESSIVE':
+            atr_mult = {'M15': 0.6, 'M30': 0.8, 'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(tf, 1.0)
+            tp1_r = 0.5
+        elif strategy_mode == 'HYBRID':
+            atr_mult = {'M15': 0.7, 'M30': 0.9, 'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(tf, 1.1)
+            tp1_r = 0.6
+        else:
+            atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(tf, 1.2)
+            tp1_r = 0.7
+    else:
+        # Regular forex pairs
+        if strategy_mode == 'AGGRESSIVE':
+            atr_mult = {'M15': 1.0, 'M30': 1.2, 'H1': 1.4, 'H4': 1.8, 'D1': 2.2}.get(tf, 1.4)
+            tp1_r = 0.5
+        elif strategy_mode == 'HYBRID':
+            atr_mult = {'M15': 1.1, 'M30': 1.3, 'H1': 1.6, 'H4': 2.0, 'D1': 2.6}.get(tf, 1.6)
+            tp1_r = 0.6
+        else:
+            atr_mult = {'M15': 1.2, 'M30': 1.5, 'H1': 1.8, 'H4': 2.2, 'D1': 3.0}.get(tf, 1.8)
+            tp1_r = 0.7
+    
+    return {'atr_mult': atr_mult, 'tp1_r': tp1_r}
+
+
 def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001, 
-                  use_trend_labels: bool = True) -> pd.Series:
+                  use_trend_labels: bool = True, pair: str = None, 
+                  timeframe: str = None) -> pd.Series:
     """
     Create labels for ML training
     
     Enhanced with trend-following labels:
     - Instead of just future return, considers trend continuation
-    - Uses SL/TP-like logic for more realistic labels
+    - Uses SL/TP-like logic matching LIVE TRADING parameters per pair/timeframe
     
     Args:
         df: DataFrame with OHLCV data
         n_bars: Number of bars to look ahead
         threshold: Minimum return threshold
         use_trend_labels: Use enhanced trend-following labels
+        pair: Trading pair (for strategy-aware SL/TP matching)
+        timeframe: Timeframe (for strategy-aware SL/TP matching)
         
     Returns:
         Series with labels: 1 (long), -1 (short), 0 (neutral)
@@ -259,6 +335,7 @@ def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
     # ========== ENHANCED TREND-FOLLOWING LABELS ==========
     # Instead of just looking at close price after n_bars,
     # we simulate: did price hit TP before SL within n_bars?
+    # SL/TP now matches LIVE trading parameters per pair/timeframe/strategy!
     
     labels = pd.Series(0, index=df.index)
     
@@ -267,17 +344,20 @@ def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
     ti = TechnicalIndicators()
     atr = ti.atr(df, 14)
     
+    # Get strategy-aware SL/TP parameters matching live trading
+    sl_tp_params = _get_label_sl_tp_params(pair=pair, timeframe=timeframe)
+    atr_mult = sl_tp_params['atr_mult']
+    tp1_r = sl_tp_params['tp1_r']
+    
     for i in range(len(df) - n_bars):
         entry = close.iloc[i]
         current_atr = atr.iloc[i] if not pd.isna(atr.iloc[i]) else entry * 0.001
         
-        # Dynamic SL/TP based on ATR
-        # MUST MATCH live trading RR to avoid label-signal mismatch!
-        # Live trading uses ATR × 1.2~1.8 for SL, and TP1 = 0.5~0.7R
-        # So: SL = 1.5 ATR, TP = ~0.75 ATR (≈ TP1 at 0.5R of 1.5 ATR SL)
-        # This trains the model to find entries where TP1 is reachable
-        sl_distance = current_atr * 1.5
-        tp_distance = current_atr * 0.8  # ~0.53R - matches TP1 target in live trading
+        # Dynamic SL/TP based on ATR — NOW MATCHES LIVE TRADING!
+        # SL = ATR × atr_mult (same multiplier as generator.py)
+        # TP = SL × tp1_r (TP1 R-multiple from live strategy)
+        sl_distance = current_atr * atr_mult
+        tp_distance = sl_distance * tp1_r  # TP1 target matching live trading
         
         # For LONG: check if high hits TP before low hits SL
         long_tp = entry + tp_distance
@@ -329,7 +409,8 @@ def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
     return labels
 
 
-def prepare_training_data(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001) -> Tuple[pd.DataFrame, pd.Series]:
+def prepare_training_data(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
+                          pair: str = None, timeframe: str = None) -> Tuple[pd.DataFrame, pd.Series]:
     """
     Prepare features and labels for training
     
@@ -337,12 +418,14 @@ def prepare_training_data(df: pd.DataFrame, n_bars: int = 4, threshold: float = 
         df: DataFrame with OHLCV data
         n_bars: Bars to look ahead for labels
         threshold: Return threshold for label classification
+        pair: Trading pair (passed to create_labels for strategy-aware SL/TP)
+        timeframe: Timeframe (passed to create_labels for strategy-aware SL/TP)
         
     Returns:
         Tuple of (features DataFrame, labels Series)
     """
     features = create_features(df)
-    labels = create_labels(df, n_bars, threshold)
+    labels = create_labels(df, n_bars, threshold, pair=pair, timeframe=timeframe)
     
     # Remove last n_bars rows (no future data for labels)
     features = features.iloc[:-n_bars]

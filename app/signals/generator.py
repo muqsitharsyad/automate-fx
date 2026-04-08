@@ -50,6 +50,36 @@ class SignalGenerator:
         self._mtf_cache: Dict[str, Dict[str, int]] = {}  # Cache for MTF bias
         self._mtf_cache_time: Dict[str, datetime] = {}
     
+    def _get_candle_maturity(self, timeframe: str, now: datetime) -> float:
+        """Calculate how much of the current candle has elapsed (0.0 to 1.0).
+        
+        Used to avoid entering trades on newly opened candles where price
+        action is still noisy and unreliable, especially for volatile instruments.
+        
+        Returns:
+            Float between 0.0 (candle just opened) and 1.0 (candle about to close)
+        """
+        minute = now.minute
+        hour = now.hour
+        
+        if timeframe == 'M15':
+            elapsed = minute % 15
+            return elapsed / 15.0
+        elif timeframe == 'M30':
+            elapsed = minute % 30
+            return elapsed / 30.0
+        elif timeframe == 'H1':
+            return minute / 60.0
+        elif timeframe == 'H4':
+            elapsed_hours = hour % 4
+            elapsed_minutes = elapsed_hours * 60 + minute
+            return elapsed_minutes / 240.0
+        elif timeframe == 'D1':
+            elapsed_minutes = hour * 60 + minute
+            return elapsed_minutes / 1440.0
+        else:
+            return 1.0  # Unknown timeframe, don't filter
+    
     def _get_higher_timeframe_bias(self, pair: str, timeframe: str) -> Dict[str, int]:
         """Get directional bias from higher timeframes
         
@@ -341,13 +371,13 @@ class SignalGenerator:
                 max_sl_distance = {'M15': 0.25, 'M30': 0.40, 'H1': 0.60, 'H4': 1.00, 'D1': 1.40}.get(timeframe, 0.60)
                 
         elif is_gold:
-            # Gold: $1 = 1 point
+            # Gold: $1 = 1 point — H1 caps widened to match increased atr_mult
             if strategy_mode == 'AGGRESSIVE':
-                max_sl_distance = {'M15': 3.0, 'M30': 5.0, 'H1': 8.0, 'H4': 12.0, 'D1': 20.0}.get(timeframe, 8.0)
+                max_sl_distance = {'M15': 4.0, 'M30': 6.0, 'H1': 12.0, 'H4': 15.0, 'D1': 22.0}.get(timeframe, 12.0)
             elif strategy_mode == 'HYBRID':
-                max_sl_distance = {'M15': 4.0, 'M30': 6.0, 'H1': 10.0, 'H4': 16.0, 'D1': 28.0}.get(timeframe, 10.0)
+                max_sl_distance = {'M15': 5.0, 'M30': 7.0, 'H1': 14.0, 'H4': 18.0, 'D1': 30.0}.get(timeframe, 14.0)
             else:  # PRO_TRADER
-                max_sl_distance = {'M15': 5.0, 'M30': 8.0, 'H1': 12.0, 'H4': 20.0, 'D1': 35.0}.get(timeframe, 12.0)
+                max_sl_distance = {'M15': 6.0, 'M30': 9.0, 'H1': 16.0, 'H4': 22.0, 'D1': 38.0}.get(timeframe, 16.0)
                 
         elif is_silver:
             if strategy_mode == 'AGGRESSIVE':
@@ -369,16 +399,17 @@ class SignalGenerator:
         # ====== PAIR-SPECIFIC ATR MULTIPLIERS & RR RATIOS ======
         if is_gold:
             # Gold: ATR multipliers based on strategy mode
+            # H1 widened (was 1.0/1.1/1.2) to prevent premature SL sweep from intraday spikes
             if strategy_mode == 'AGGRESSIVE':
-                atr_mult = {'M15': 0.6, 'M30': 0.8, 'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(timeframe, 1.0)
+                atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.3, 'H4': 1.4, 'D1': 1.7}.get(timeframe, 1.3)
                 rr_ratio = 1.3
             elif strategy_mode == 'HYBRID':
-                atr_mult = {'M15': 0.7, 'M30': 0.9, 'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(timeframe, 1.1)
+                atr_mult = {'M15': 0.9, 'M30': 1.1, 'H1': 1.4, 'H4': 1.6, 'D1': 2.0}.get(timeframe, 1.4)
                 rr_ratio = 1.5
             else:  # PRO_TRADER
-                atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(timeframe, 1.2)
+                atr_mult = {'M15': 1.0, 'M30': 1.2, 'H1': 1.5, 'H4': 1.8, 'D1': 2.2}.get(timeframe, 1.5)
                 rr_ratio = 1.8
-            lookback = {'M15': 10, 'M30': 12, 'H1': 15, 'H4': 20, 'D1': 25}.get(timeframe, 15)
+            lookback = {'M15': 10, 'M30': 12, 'H1': 18, 'H4': 22, 'D1': 28}.get(timeframe, 18)
             
         elif is_silver:
             if strategy_mode == 'AGGRESSIVE':
@@ -533,16 +564,16 @@ class SignalGenerator:
             # Adaptive TP R-multiples based on strategy mode
             # Tighter TPs = higher hit rate, more consistent profits
             if strategy_mode == 'AGGRESSIVE':
-                tp_r = [0.5, 0.8, 1.3]  # Very tight TPs for quick scalp-like profit
+                tp_r = [0.5, 1.0, 1.8]  # Tight TP1 (high hit rate) + wider runners
             elif strategy_mode == 'HYBRID':
                 tp_r = [0.6, 1.0, 1.6]
             else:  # PRO_TRADER
                 tp_r = [0.7, 1.2, 2.0]
             
             tp_levels = [
-                {'r': tp_r[0], 'price': close + (risk * tp_r[0]), 'size': 0.33},
-                {'r': tp_r[1], 'price': close + (risk * tp_r[1]), 'size': 0.33},
-                {'r': tp_r[2], 'price': close + (risk * tp_r[2]), 'size': 0.34}
+                {'r': tp_r[0], 'price': close + (risk * tp_r[0]), 'size': 0.40},
+                {'r': tp_r[1], 'price': close + (risk * tp_r[1]), 'size': 0.35},
+                {'r': tp_r[2], 'price': close + (risk * tp_r[2]), 'size': 0.25}
             ]
         else:  # SHORT
             sl_atr = close + (atr * atr_mult)
@@ -561,18 +592,18 @@ class SignalGenerator:
             take_profit = close - (risk * rr_ratio)
             
             # Adaptive TP R-multiples based on strategy mode
-            # Tighter TPs = higher hit rate, more consistent profits
+            # Tight TP1 = high hit rate, TP2/TP3 as bonus runners
             if strategy_mode == 'AGGRESSIVE':
-                tp_r = [0.5, 0.8, 1.3]  # Very tight TPs for quick scalp-like profit
+                tp_r = [0.5, 1.0, 1.8]  # Tight TP1 (high hit rate) + wider runners
             elif strategy_mode == 'HYBRID':
                 tp_r = [0.6, 1.0, 1.6]
             else:  # PRO_TRADER
                 tp_r = [0.7, 1.2, 2.0]
             
             tp_levels = [
-                {'r': tp_r[0], 'price': close - (risk * tp_r[0]), 'size': 0.33},
-                {'r': tp_r[1], 'price': close - (risk * tp_r[1]), 'size': 0.33},
-                {'r': tp_r[2], 'price': close - (risk * tp_r[2]), 'size': 0.34}
+                {'r': tp_r[0], 'price': close - (risk * tp_r[0]), 'size': 0.40},
+                {'r': tp_r[1], 'price': close - (risk * tp_r[1]), 'size': 0.35},
+                {'r': tp_r[2], 'price': close - (risk * tp_r[2]), 'size': 0.25}
             ]
         
         # Log SL/TP calculation for debugging
@@ -653,7 +684,7 @@ class SignalGenerator:
         # Adaptive risk per trade based on strategy mode
         if strategy_mode == 'AGGRESSIVE':
             # Higher risk for small accounts to compound faster
-            risk_per_trade = max(base_risk, 0.02)  # At least 2%
+            risk_per_trade = max(base_risk, 0.03)  # At least 3%
         elif strategy_mode == 'HYBRID':
             # Medium risk for balanced growth
             risk_per_trade = max(base_risk, 0.015)  # At least 1.5%
@@ -1056,6 +1087,20 @@ class SignalGenerator:
             logger.error(f"Prediction error: {e}")
             return None
         
+        # ========== CANDLE MATURITY FILTER ==========
+        # Prevent entry on newly opened candles where price is still noisy
+        # Especially important for volatile instruments like Gold on H1
+        # Require at least 40% of candle to have formed before trading
+        now = datetime.now()
+        candle_maturity_pct = self._get_candle_maturity(timeframe, now)
+        
+        is_volatile_pair = pair and ('XAU' in pair.upper() or 'XAG' in pair.upper())
+        min_maturity = 0.40 if is_volatile_pair else 0.25  # Stricter for Gold/Silver
+        
+        if candle_maturity_pct < min_maturity and prediction in [1, -1]:
+            logger.info(f"⏳ {pair} {timeframe} WAIT - Candle only {candle_maturity_pct:.0%} formed (need {min_maturity:.0%})")
+            return None
+        
         # Get ADX for trend strength validation
         adx = float(indicators['adx'].iloc[-1]) if 'adx' in indicators else 25
         min_adx = tf_params['min_adx']
@@ -1111,6 +1156,26 @@ class SignalGenerator:
                 if prediction == -1 and major_trend in ['bullish', 'weak_bullish']:
                     logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT signal against bullish trend")
                     return None
+        
+        # ========== VOLATILITY SPIKE FILTER ==========
+        # Block signals when current volatility is extremely high (spike)
+        # Especially important for Gold/Silver where spikes cause instant SL hits
+        if 'atr14' in indicators and prediction in [1, -1]:
+            current_atr = float(indicators['atr14'].iloc[-1])
+            atr_sma50 = float(indicators['atr14'].rolling(50).mean().iloc[-1]) if len(df) > 50 else current_atr
+            
+            if atr_sma50 > 0:
+                volatility_ratio = current_atr / atr_sma50
+                
+                # Stricter threshold for volatile instruments
+                is_volatile_instrument = pair and ('XAU' in pair.upper() or 'XAG' in pair.upper() or 'JPY' in pair.upper())
+                max_vol_ratio = 1.8 if is_volatile_instrument else 2.0
+                
+                if volatility_ratio > max_vol_ratio:
+                    logger.warning(f"🚫 {pair} {timeframe} BLOCKED - Volatility spike! ATR ratio: {volatility_ratio:.2f}x (max {max_vol_ratio}x)")
+                    return None
+                elif volatility_ratio > 1.5:
+                    logger.info(f"⚠️ {pair} {timeframe} High volatility: ATR ratio {volatility_ratio:.2f}x — proceed with caution")
         
         # ========== MULTI-TIMEFRAME CONFLUENCE CHECK ==========
         # Only trade when multiple timeframes agree on direction

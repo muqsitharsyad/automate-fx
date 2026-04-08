@@ -1669,6 +1669,23 @@ async def get_signal_statistics():
     return stats
 
 
+@app.post("/api/trades/rebuild-history")
+async def rebuild_trade_history():
+    """Rebuild trade history from actual MT5 deal data.
+    
+    Re-reads each trade's deals from MT5 to fix incorrect profit values 
+    and close reasons. Creates a backup before modifying.
+    """
+    from .trading.mt5_trader import mt5_trader
+    
+    if not mt5_trader or not mt5_trader.connected:
+        return {"error": "MT5 not connected", "success": False}
+    
+    result = await mt5_trader.rebuild_trade_history_from_mt5()
+    result["success"] = "error" not in result
+    return result
+
+
 @app.get("/api/trades/history")
 async def get_trade_history(
     pair: str = None, 

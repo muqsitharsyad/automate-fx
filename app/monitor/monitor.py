@@ -253,6 +253,29 @@ class MarketMonitor:
             if signal.side in [SignalSide.NONE, SignalSide.WAIT]:
                 continue
             
+            # Skip if signal is too old (created more than max_age ago)
+            # Stale signals are dangerous - price has moved since generation
+            signal_age_minutes = 0
+            if hasattr(signal, 'created_at') and signal.created_at:
+                created = signal.created_at if isinstance(signal.created_at, datetime) else datetime.fromisoformat(str(signal.created_at))
+                signal_age_minutes = (now - created).total_seconds() / 60
+                # Max retry age per timeframe
+                max_retry_age = {'H1': 30, 'H4': 60, 'D1': 120}.get(
+                    getattr(signal, 'timeframe', 'H1'), 45)
+                if signal_age_minutes > max_retry_age:
+                    logger.warning(f"⏭️ Skip retry {key}: signal too old ({signal_age_minutes:.0f}min > {max_retry_age}min)")
+                    continue
+            
+            # Skip during early Monday open (first 2 hours) - spreads are wide
+            from datetime import timezone
+            now_utc = datetime.now(timezone.utc)
+            if now_utc.weekday() == 0 and now_utc.hour < 1:  # Monday before 01:00 UTC
+                logger.warning(f"⏭️ Skip retry {key}: Monday open - spreads may be wide")
+                continue
+            if now_utc.weekday() == 6 and now_utc.hour >= 22:  # Sunday after 22:00 UTC (just opened)
+                logger.warning(f"⏭️ Skip retry {key}: Market just opened - spreads may be wide")
+                continue
+            
             # Check if there's already an open position (anti-hedge)
             existing = mt5_trader.get_existing_position_for_symbol(signal.pair)
             if existing:
@@ -271,6 +294,8 @@ class MarketMonitor:
                     self._set_signal_cooldown(signal.pair, signal.timeframe)
                     success_count += 1
                     logger.info(f"✅ Retry successful: {key} - Ticket: {trade_result.get('ticket')}")
+                    # Update signal_history.json to reflect trade execution
+                    self._update_signal_history_traded(signal, trade_result.get('ticket'))
                 else:
                     error_msg = trade_result.get('error', 'Unknown error')
                     # If signal is stale (price moved too much), mark as expired
@@ -363,6 +388,34 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Error saving signal history: {e}")
     
+    def _update_signal_history_traded(self, signal: Signal, trade_ticket: int):
+        """Update an existing signal in signal_history.json to mark it as traded"""
+        try:
+            if not SIGNAL_HISTORY_FILE.exists():
+                return
+            
+            with open(SIGNAL_HISTORY_FILE, 'r') as f:
+                history = json.load(f)
+            
+            # Find matching signal by pair + timeframe (most recent untraded)
+            updated = False
+            for entry in reversed(history):
+                if (entry.get("pair") == signal.pair and 
+                    entry.get("timeframe") == signal.timeframe and
+                    not entry.get("trade_executed")):
+                    entry["trade_executed"] = True
+                    entry["trade_ticket"] = trade_ticket
+                    entry["status"] = "traded"
+                    updated = True
+                    break
+            
+            if updated:
+                with open(SIGNAL_HISTORY_FILE, 'w') as f:
+                    json.dump(history, f, indent=2, default=str)
+                logger.info(f"📝 Updated signal history: {signal.pair} {signal.timeframe} → traded (ticket: {trade_ticket})")
+        except Exception as e:
+            logger.error(f"Error updating signal history: {e}")
+    
     def _reset_daily_counter(self):
         """Reset daily signal counter"""
         today = datetime.now().date()
@@ -416,11 +469,11 @@ class MarketMonitor:
         
         if strategy_mode == 'AGGRESSIVE':
             # AGGRESSIVE: More trades to compound faster
-            # Trades close quickly with tight TP, so allow more
+            # Small account needs volume - tight SL keeps risk per trade low
             return {
-                'max_signals_per_day': max(base_signals, 15),      # At least 15 signals
-                'max_open_positions': max(base_positions, 5),       # At least 5 positions
-                'max_daily_risk_percent': max(base_risk, 10.0),     # At least 10% daily risk
+                'max_signals_per_day': max(base_signals, 20),      # At least 20 signals
+                'max_open_positions': max(base_positions, 6),       # At least 6 positions
+                'max_daily_risk_percent': max(base_risk, 12.0),     # At least 12% daily risk
                 'strategy_mode': 'AGGRESSIVE'
             }
         elif strategy_mode == 'HYBRID':
@@ -1094,7 +1147,8 @@ class MarketMonitor:
             and datetime.now() < existing_signal.valid_until
         )
         
-        # If existing signal is notified but NOT traded, retry the trade execution
+        # If existing signal is notified but NOT traded, retry with FRESH signal data
+        # The new signal has updated entry/SL/TP from current price, solving stale-entry issues
         if existing_still_valid and not existing_signal.traded and existing_signal.side == signal.side:
             if self.settings.MT5_AUTO_TRADE and mt5_trader.connected:
                 # Check if position already exists (maybe manually opened)
@@ -1103,25 +1157,34 @@ class MarketMonitor:
                     logger.debug(f"⏭️ {signal.pair} position already exists, skip retry")
                     return
                 
-                logger.info(f"🔄 Retrying untraded signal: {signal.pair} {signal.timeframe} {signal.side.value}")
+                logger.info(f"🔄 Retrying untraded signal: {signal.pair} {signal.timeframe} {signal.side.value} "
+                           f"(using fresh entry={signal.entry_price:.5f})")
                 try:
-                    trade_result = await mt5_trader.execute_signal(existing_signal)
+                    # Use the NEW signal (fresh entry/SL/TP) but preserve notification state
+                    signal.notified = True
+                    signal.id = existing_signal.id
+                    signal.valid_until = existing_signal.valid_until
+                    
+                    trade_result = await mt5_trader.execute_signal(signal)
                     if trade_result.get('success'):
-                        existing_signal.traded = True
-                        existing_signal.trade_ticket = trade_result.get('ticket')
-                        self.last_signals[key] = existing_signal
+                        signal.traded = True
+                        signal.trade_ticket = trade_result.get('ticket')
+                        self.last_signals[key] = signal
                         self._save_active_signals()
+                        # Update signal history to reflect successful trade
+                        self._update_signal_history_traded(signal.pair, signal.timeframe, signal.side.value, trade_result.get('ticket'))
                         logger.info(f"🤖 MT5 Retry trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
                     else:
                         error = trade_result.get('error', 'Unknown')
                         reason = trade_result.get('reason', '')
                         logger.warning(f"MT5 retry failed for {signal.pair}: {error}")
-                        # If signal is stale, expire it so new signal can be generated
-                        if 'STALE' in str(error) or 'entry_deviation' in str(reason):
+                        # If signal is stale (SL/TP on wrong side), expire it
+                        if 'STALE' in str(error):
                             logger.info(f"📛 Signal {key} expired due to: {error}")
                             existing_signal.valid_until = datetime.now()
                             self.last_signals[key] = existing_signal
                             self._save_active_signals()
+                        # For entry_deviation, DON'T expire - next cycle will have fresh price
                 except Exception as e:
                     logger.error(f"MT5 retry error for {signal.pair}: {e}")
             else:
