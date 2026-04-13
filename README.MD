@@ -17,6 +17,10 @@ This is an enhanced, optimized version of the analisis-fx project with higher fo
 - 📉 **Daily Loss Protection** - Stops trading after 3% daily loss
 - 🔗 **Correlation Blocking** - Prevents trading highly correlated pairs simultaneously
 - ⏰ **Weekend Detection** - Automatically pauses during market closure
+- 🛡️ **Weekend Protection** - Blocks new entries near Friday close, auto-closes H4 in profit
+- 🔄 **Timeframe Auto-Evaluation** - Disabled timeframes auto re-enable when performance criteria are met
+- 🎯 **Smart Breakeven** - SL moves to TP1 price (not just entry) after TP1 hit
+- 💰 **Per-Pair Lot Size** - Separate lot cap for volatile pairs (XAUUSD)
 
 ## Supported Pairs
 
@@ -178,11 +182,18 @@ Trades are auto-closed based on timeframe to prevent holding too long:
 - Settings: `ENABLE_SESSION_FILTER=false`, `TRADING_SESSION_START=7`, `TRADING_SESSION_END=20`
 - 💡 **Note**: Session filter is designed for intraday timeframes (H1, M30), not swing trades (D1)
 
-### 7. Weekend Market Detection (NEW!)
+### 7. Weekend Market Detection
 - **Auto-pauses during market closure**
 - Forex closes: Friday 10 PM UTC
 - Forex opens: Sunday 10 PM UTC
 - No analysis or signals during weekend
+
+### 7b. Weekend Protection (NEW!)
+- **Blocks new H4 entries** after Friday 12:00 UTC (configurable: `WEEKEND_H4_CUTOFF_HOUR`)
+- **Blocks new H1 entries** after Friday 18:00 UTC (configurable: `WEEKEND_H1_CUTOFF_HOUR`)
+- **Auto-closes H4 positions in profit** before Friday 20:00 UTC (`PRE_WEEKEND_CLOSE_H4=true`)
+- Prevents weekend gap risk on swing trades
+- Settings: `ENABLE_WEEKEND_PROTECTION=true`
 
 ### 8. Correlation Filter
 - **Prevents trading highly correlated pairs** simultaneously
@@ -192,7 +203,7 @@ Trades are auto-closed based on timeframe to prevent holding too long:
   - Won't open EURUSD + GBPUSD together
 - Reduces portfolio risk concentration
 
-### 9. No Pyramiding (NEW!)
+### 9. No Pyramiding
 - **Only 1 position per pair** at any time
 - Signal skipped entirely if position already exists
 - No telegram notification sent for duplicate pairs
@@ -204,6 +215,26 @@ Trades are auto-closed based on timeframe to prevent holding too long:
 - Handles MT5 connection failures or temporary errors
 - Only retries within signal validity period
 - Logs success/failure of retry attempts
+
+### 12. Timeframe Auto-Management (NEW!)
+- **Disable underperforming timeframes** via `DISABLED_TRADE_TIMEFRAMES=H4`
+- Disabled timeframes still contribute to **multi-timeframe confluence analysis**
+- System **auto-evaluates every 6 hours** to check if re-enabling is warranted
+- **Re-enable criteria** (all must be met):
+  - Active timeframes have ≥ 30 trades in last 14 days
+  - Win rate ≥ 55%
+  - Positive expectancy (average profit per trade > $0)
+  - At least 5 models exist for the disabled timeframe
+- **Weekly Telegram report** (Monday morning) with evaluation status
+- When re-enabled at runtime, Telegram notification is sent
+
+### 13. Smart Trade Management (NEW!)
+- **Breakeven → TP1**: After TP1 hit, SL moves to TP1 price (not just entry + buffer)
+- **Optimized TP distribution**: 25% at TP1, 35% at TP2, 40% at TP3
+  - Lets more volume run to higher TP levels for better reward
+  - For small lots (< 0.03), trailing stop manages exit instead of partial close
+- **Per-pair lot sizing**: XAUUSD/XAGUSD capped separately (`MT5_LOT_SIZE_XAUUSD`)
+- **Lot size floor**: `MT5_LOT_SIZE` ensures minimum lot even when risk calculation is small
 
 ### 11. Signal Quality Filters
 - Minimum confidence: 75%
@@ -276,11 +307,17 @@ Model Reliability (Realistic Backtest)
 The system supports automatic trading via MetaTrader 5:
 
 - **Auto Entry** - Automatically open trades when high-confidence signals detected
-- **Partial Close** - Close 33% at TP1, 33% at TP2, 34% at TP3
-- **Auto Breakeven** - Move SL to breakeven after TP1 hit
-- **Trailing Stop** - Dynamic trailing stop after breakeven (20 pips distance)
-- **Max Trade Age** - Auto-close trades based on timeframe (H1: 24h, H4: 72h, D1: 120h)
+- **Partial Close** - Close 25% at TP1, 35% at TP2, 40% at TP3 (optimized distribution)
+- **Smart Breakeven** - Move SL to TP1 price after TP1 hit (locks in profit, not just breakeven)
+- **Trailing Stop** - Per-timeframe trailing: H1=20 pips, H4=40 pips, D1=70 pips
+- **Per-Pair Lot Size** - `MT5_LOT_SIZE_XAUUSD` caps Gold lot size separately (high volatility)
+- **Lot Size Floor** - `MT5_LOT_SIZE` acts as minimum lot when risk calculation produces smaller amount
+- **Max Trade Age** - Auto-close trades based on timeframe (H1: 12h, H4: 48h, D1: 96h)
 - **Close Only If Profit** - Expired trades only close if in profit; let SL handle losses
+- **Weekend Protection** - Block new H4 after Fri 12:00 UTC, H1 after Fri 18:00 UTC
+- **Pre-Weekend Close** - Auto-close H4 positions in profit before Friday 20:00 UTC
+- **Timeframe Disabling** - Disable underperforming timeframes via `DISABLED_TRADE_TIMEFRAMES`
+- **Auto Re-enable** - System evaluates disabled TF every 6h, re-enables when criteria met
 
 ### MT5 Configuration
 
@@ -295,8 +332,12 @@ MT5_AUTO_TRADE=true
 MT5_AUTO_BREAKEVEN=true
 MT5_PARTIAL_CLOSE=true
 MT5_TRAILING_STOP=true
-MT5_TRAILING_STOP_PIPS=30
-MT5_LOT_SIZE=0.01
+MT5_TRAILING_STOP_PIPS=20         # H1: trailing stop distance (pips)
+MT5_TRAILING_STOP_PIPS_H4=40     # H4: wider trailing for swing trades
+MT5_TRAILING_STOP_PIPS_D1=70     # D1: widest trailing (avoid noise)
+MT5_LOT_SIZE=0.02                 # Default lot size (minimum floor)
+MT5_LOT_SIZE_XAUUSD=0.01         # Separate lot cap for Gold
+DISABLED_TRADE_TIMEFRAMES=        # e.g. "H4" to disable H4 trading
 
 # Max Trade Age (hours)
 MT5_MAX_TRADE_AGE_H1=12
@@ -407,6 +448,31 @@ Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting. Th
 > 💡 The TA-Lib wheel `ta_lib-0.6.3-cp311-cp311-win_amd64.whl` is included and will be installed automatically by `install_windows.bat`
 
 ## Changelog
+
+### v2.5.0 (April 13, 2026)
+- ✅ **Weekend Protection** - Block new entries near Friday close to avoid gap risk
+  - H4 entries blocked after Friday 12:00 UTC (`WEEKEND_H4_CUTOFF_HOUR`)
+  - H1 entries blocked after Friday 18:00 UTC (`WEEKEND_H1_CUTOFF_HOUR`)
+  - Auto-close H4 positions in profit before Friday 20:00 UTC (`PRE_WEEKEND_CLOSE_H4`)
+- ✅ **Smart Breakeven (SL → TP1)** - After TP1 hit, SL moves to TP1 price instead of just entry + buffer
+  - Locks in TP1-level profit instead of just breakeven
+  - Fallback to entry + buffer if TP1 price too close to current price
+- ✅ **Optimized TP Distribution** - Changed from 33/33/34% to 25/35/40%
+  - Less volume closed at TP1, more runs to TP2/TP3 for better reward
+- ✅ **Per-Pair Lot Size** - `MT5_LOT_SIZE_XAUUSD` caps Gold/Silver lot separately
+  - Prevents over-exposure on high-volatility metals
+- ✅ **Lot Size Floor** - `MT5_LOT_SIZE` now acts as minimum lot floor
+  - Risk calculation producing smaller lot is bumped up to configured minimum
+- ✅ **Timeframe Disabling** - `DISABLED_TRADE_TIMEFRAMES=H4` disables auto-trading for specific TFs
+  - Disabled TFs still used for multi-timeframe confluence analysis
+- ✅ **Auto Re-enable Evaluation** - System checks every 6 hours if disabled TF should be re-enabled
+  - Criteria: ≥30 trades, ≥55% win rate, positive expectancy, models exist
+  - Weekly Telegram evaluation report on Mondays
+- ✅ **Fix Closed Position Detection on Weekends** - `_check_closed_positions()` now runs before weekend guard
+- ✅ **Fix Time Exit Trade History** - Time exit trades now recorded to `trade_history.json` (was only partial_closes)
+- ✅ **Fix ML 2-Class Prediction Crash** - Handle models with <3 classes using `model.classes_` mapping
+- ✅ **Fix UTF-8 BOM in trade_history.json** - All file readers now use `encoding='utf-8-sig'`
+- ✅ **Per-Timeframe Trailing Stop** - `MT5_TRAILING_STOP_PIPS_H4=40`, `MT5_TRAILING_STOP_PIPS_D1=70`
 
 ### v2.4.0 (February 20, 2026)
 - ✅ **Fix Backtest SL/TP Simulation** - Perbaiki bug yang menampilkan TP/SL/Expired = 0/0/0

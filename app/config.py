@@ -49,11 +49,22 @@ class Settings(BaseSettings):
     MTF_MIN_AGREEMENT: int = 1  # Min 1 TF agreement (more signals for small account growth)
     ONLY_TRADE_TRENDING: bool = True  # Only trade when ADX indicates trending market
     
+    # Disable specific timeframes from auto-trading (still used for confluence analysis)
+    # Comma-separated, e.g. "H4" or "H4,M15"
+    DISABLED_TRADE_TIMEFRAMES: str = ""  # e.g. "H4" to disable H4 trading
+    
     # Trading Session Filter (UTC hours)
     # Best trading hours for major pairs
     TRADING_SESSION_START: int = 2   # 2 AM UTC (Asian session start)
     TRADING_SESSION_END: int = 21    # 9 PM UTC (NY close + buffer)
     ENABLE_SESSION_FILTER: bool = True  # Enable/disable session filter
+    
+    # Weekend Protection
+    # Block new H4 entries after this hour (UTC) on Friday to avoid weekend gap risk
+    WEEKEND_H4_CUTOFF_HOUR: int = 12  # Friday 12:00 UTC = no new H4 after this
+    WEEKEND_H1_CUTOFF_HOUR: int = 18  # Friday 18:00 UTC = no new H1 after this
+    ENABLE_WEEKEND_PROTECTION: bool = True  # Enable/disable weekend entry protection
+    PRE_WEEKEND_CLOSE_H4: bool = True  # Auto-close H4 positions before weekend if in profit
     
     # Model Settings
     RETRAIN_INTERVAL_HOURS: int = 6  # Retrain if model older than this
@@ -62,8 +73,8 @@ class Settings(BaseSettings):
     
     # Per-Timeframe LOOKBACK_BARS (optimal for each timeframe)
     LOOKBACK_BARS_H1: int = 3000   # H1: ~4 months of data (3000 hours)
-    LOOKBACK_BARS_H4: int = 1500   # H4: ~8 months of data (6000 hours)
-    LOOKBACK_BARS_D1: int = 750    # D1: ~3 years of data (750 days)
+    LOOKBACK_BARS_H4: int = 1800   # H4: ~10 months of data (7200 hours)
+    LOOKBACK_BARS_D1: int = 1000   # D1: ~4 years of data (1000 days)
     
     RETRAIN_ON_STARTUP: bool = True  # Retrain outdated models before first signal (delays startup)
     FORCE_RETRAIN_AFTER_HOURS: int = 48  # FORCE retrain if model older than this (no signal until retrained)
@@ -87,6 +98,7 @@ class Settings(BaseSettings):
     MT5_TRAILING_STEP_PIPS: int = 5  # Move trailing stop every X pips of profit
     MT5_TRAILING_AFTER_TP1: bool = True  # Only start trailing after TP1 hit
     MT5_LOT_SIZE: float = 0.01  # Default lot size for trades
+    MT5_LOT_SIZE_XAUUSD: float = 0.01  # Reduced lot for Gold (high volatility)
     MT5_CENT_ACCOUNT: bool = False  # True jika menggunakan akun Standard Cent (lot 1,000 units)
     
     # Max Trade Age per Timeframe (Pro Trader Style)

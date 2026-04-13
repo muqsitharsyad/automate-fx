@@ -223,7 +223,8 @@ async def get_status():
         models_loaded=models_loaded,
         telegram_connected=telegram_notifier._connected,
         last_signals={k: v for k, v in market_monitor.get_last_signals().items()},
-        account_size=settings.ACCOUNT_SIZE  # Include current account size
+        account_size=settings.ACCOUNT_SIZE,
+        risk_per_trade=settings.RISK_PER_TRADE
     )
 
 
@@ -1046,6 +1047,7 @@ async def get_mt5_positions_detailed():
         
         detailed_positions.append({
             **pos,
+            "timeframe": trade_info.get("timeframe", "?"),
             "tp1": trade_info.get("tp1"),
             "tp2": trade_info.get("tp2"),
             "tp3": trade_info.get("tp3"),
@@ -1200,7 +1202,7 @@ async def sync_mt5_deals():
     trade_history = []
     if history_file.exists():
         try:
-            with open(history_file, 'r') as f:
+            with open(history_file, 'r', encoding='utf-8-sig') as f:
                 trade_history = json.load(f)
         except:
             pass
@@ -1576,7 +1578,7 @@ async def get_signal_statistics():
     trade_history = []
     if history_file.exists():
         try:
-            with open(history_file, 'r') as f:
+            with open(history_file, 'r', encoding='utf-8-sig') as f:
                 trade_history = json.load(f)
         except:
             pass
@@ -1722,7 +1724,7 @@ async def get_trade_history(
     history = []
     if history_file.exists():
         try:
-            with open(history_file, 'r') as f:
+            with open(history_file, 'r', encoding='utf-8-sig') as f:
                 history = json.load(f)
         except:
             pass
@@ -1865,7 +1867,7 @@ async def record_trade_close(ticket: int, profit: float, close_price: float):
     history = []
     if history_file.exists():
         try:
-            with open(history_file, 'r') as f:
+            with open(history_file, 'r', encoding='utf-8-sig') as f:
                 history = json.load(f)
         except:
             pass

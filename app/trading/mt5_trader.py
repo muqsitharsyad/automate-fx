@@ -49,8 +49,8 @@ class MT5Trader:
         self._running = False
         self._aged_trade_log_times: Dict[int, datetime] = {}  # Track last log time per ticket
         
-        # TP distribution (33%, 33%, 34%)
-        self.tp_distribution = [0.33, 0.33, 0.34]
+        # TP distribution (25%, 35%, 40%) - smaller TP1 close to let more volume run to TP2/TP3
+        self.tp_distribution = [0.25, 0.35, 0.40]
         
         # Callback for trade close events (used by monitor for consecutive loss tracking)
         self._on_trade_close_callback = None
@@ -585,6 +585,14 @@ class MT5Trader:
         if volume <= 0:
             volume = self._normalize_volume(symbol, 0.01)  # Minimum lot
         
+        # Apply per-pair lot size cap (e.g., XAUUSD has separate limit due to high volatility)
+        pair_upper = signal.pair.upper() if signal.pair else ""
+        if "XAU" in pair_upper or "XAG" in pair_upper:
+            max_lot_xau = getattr(self.settings, 'MT5_LOT_SIZE_XAUUSD', self.settings.MT5_LOT_SIZE)
+            if volume > max_lot_xau:
+                logger.info(f"[{symbol}] Gold/Silver lot capped: {volume} -> {max_lot_xau}")
+                volume = max_lot_xau
+        
         # Check if we have enough margin for this trade
         volume = self._adjust_volume_for_margin(symbol, order_type, price, volume)
         if volume <= 0:
@@ -1108,12 +1116,13 @@ class MT5Trader:
         if not self.connected:
             return
         
-        # Skip during weekend - market is closed, no trading operations needed
+        # Always check for closed positions, even during weekend
+        # Positions may have closed at Friday market close or via gap
+        await self._check_closed_positions()
+        
+        # Skip active management during weekend - market is closed
         if not self._is_market_open():
             return
-        
-        # First, check for closed positions (SL/TP3 hit by broker)
-        await self._check_closed_positions()
         
         positions = mt5.positions_get()
         if positions is None or len(positions) == 0:
@@ -1146,6 +1155,10 @@ class MT5Trader:
             # Check trade age and auto-close if too old
             if await self._check_trade_age(pos, trade_info):
                 continue  # Trade was closed, skip other checks
+            
+            # Check pre-weekend close for H4 positions
+            if await self._check_pre_weekend_close(pos, trade_info):
+                continue  # Trade was closed before weekend
             
             # Check TP levels
             await self._check_tp_levels(pos, trade_info, is_buy)
@@ -1561,7 +1574,7 @@ class MT5Trader:
             history = []
             if TRADE_HISTORY_FILE.exists():
                 try:
-                    with open(TRADE_HISTORY_FILE, 'r') as f:
+                    with open(TRADE_HISTORY_FILE, 'r', encoding='utf-8-sig') as f:
                         history = json.load(f)
                 except:
                     pass
@@ -1839,15 +1852,27 @@ class MT5Trader:
             result = await self.close_position(position.ticket)
             
             if result.get('success'):
-                # Record to history
+                close_reason = f"TIME_EXIT_{tf_label}"
+                
+                # Record to partial closes log
                 self._record_partial_close(
                     position.ticket,
                     symbol,
-                    f"TIME_EXIT_{tf_label} ({age_hours:.0f}h) +${profit:.2f}",
+                    f"{close_reason} ({age_hours:.0f}h) +${profit:.2f}",
                     position.volume,
                     position.price_current,
                     profit
                 )
+                
+                # Also record to trade_history.json for proper tracking
+                if position.ticket in self._trades:
+                    self._record_trade_history(
+                        ticket=position.ticket,
+                        trade_info=self._trades[position.ticket],
+                        close_reason=close_reason,
+                        final_profit=profit,
+                        close_price=position.price_current
+                    )
                 
                 logger.info(f"💰 Closed {symbol} ({tf_label}) on time exit. Profit: ${profit:.2f}")
                 
@@ -1862,6 +1887,85 @@ class MT5Trader:
                 return True
             else:
                 logger.error(f"Failed to close profitable aged trade: {result.get('error')}")
+        
+        return False
+    
+    async def _check_pre_weekend_close(self, position, trade_info: Dict) -> bool:
+        """Close H4 positions before weekend if in profit to avoid gap risk
+        
+        Runs on Friday after WEEKEND_H4_CUTOFF_HOUR (default 12:00 UTC).
+        Only closes if position is currently in profit.
+        H1 positions are handled by time exit (max 24h).
+        D1 positions have wider SL, so they survive gaps better.
+        
+        Returns True if trade was closed, False otherwise.
+        """
+        if not getattr(self.settings, 'PRE_WEEKEND_CLOSE_H4', True):
+            return False
+        
+        from datetime import timezone
+        now = datetime.now(timezone.utc)
+        
+        # Only on Friday
+        if now.weekday() != 4:
+            return False
+        
+        # Only after cutoff hour (default: 20:00 UTC = 2h before market close)
+        cutoff_hour = 20
+        if now.hour < cutoff_hour:
+            return False
+        
+        timeframe = trade_info.get('timeframe', '')
+        if timeframe != 'H4':
+            return False
+        
+        profit = position.profit
+        symbol = position.symbol
+        ticket = position.ticket
+        
+        # Only close if in profit
+        if profit <= 0:
+            logger.info(f"🌅 Pre-weekend: {symbol} H4 in loss (${profit:.2f}), keeping open - SL will protect")
+            return False
+        
+        logger.info(f"🌅 Pre-weekend close: {symbol} H4 with profit ${profit:.2f} (Friday {now.hour}:00 UTC)")
+        
+        result = await self.close_position(ticket)
+        
+        if result.get('success'):
+            close_reason = "PRE_WEEKEND_H4"
+            
+            # Record to partial closes log
+            self._record_partial_close(
+                ticket, symbol,
+                f"{close_reason} +${profit:.2f}",
+                position.volume,
+                position.price_current,
+                profit
+            )
+            
+            # Record to trade_history.json
+            if ticket in self._trades:
+                self._record_trade_history(
+                    ticket=ticket,
+                    trade_info=self._trades[ticket],
+                    close_reason=close_reason,
+                    final_profit=profit,
+                    close_price=position.price_current
+                )
+            
+            logger.info(f"🌅 Closed {symbol} H4 before weekend. Profit: ${profit:.2f}")
+            
+            # Remove from trades
+            if ticket in self._trades:
+                del self._trades[ticket]
+                self._save_trades()
+            if ticket in self._aged_trade_log_times:
+                del self._aged_trade_log_times[ticket]
+            
+            return True
+        else:
+            logger.error(f"Failed to pre-weekend close {symbol}: {result.get('error')}")
         
         return False
     
@@ -2032,15 +2136,17 @@ class MT5Trader:
         # TP3 - let it hit the TP set on position (remaining will close automatically)
     
     async def _check_breakeven(self, position, trade_info: Dict, is_buy: bool):
-        """Move SL to breakeven after TP1 is hit"""
+        """Move SL to TP1 price after TP1 is hit (lock in profit, not just breakeven)"""
         if not trade_info["tp1_hit"] or trade_info["breakeven_set"]:
             return
         
         entry_price = trade_info["entry_price"]
+        tp1_price = trade_info.get("tp1", entry_price)
         current_price = position.price_current
         current_sl = position.sl
         
-        # Add a few pips buffer for breakeven
+        # Move SL to TP1 price (not just entry) to lock in guaranteed profit
+        # Fallback to entry + buffer if TP1 price is too close to current price
         symbol_info = self._get_symbol_info(position.symbol)
         if symbol_info is None:
             return
@@ -2048,7 +2154,7 @@ class MT5Trader:
         point = symbol_info.point
         digits = symbol_info.digits
         pip_value = point * 10  # 1 pip in price terms
-        buffer_pips = 3  # 3 pips buffer (reduced from 5)
+        buffer_pips = 3  # 3 pips buffer
         buffer_price = buffer_pips * pip_value
         
         # Minimum distance SL must be from current price (spread + safety)
@@ -2056,35 +2162,43 @@ class MT5Trader:
         min_distance = max(spread_price * 2, 5 * point)  # At least 2x spread
         
         if is_buy:
-            new_sl = round(entry_price + buffer_price, digits)
-            # Ensure SL is below current price by minimum distance
+            # Priority: TP1 price > entry + buffer > entry (true breakeven)
+            new_sl = round(tp1_price, digits)
             max_allowed_sl = round(current_price - min_distance, digits)
+            
             if new_sl > max_allowed_sl:
-                # Not enough profit for buffered breakeven, use entry price (true breakeven)
-                new_sl = round(entry_price, digits)
+                # TP1 too close to current price, fall back to entry + buffer
+                new_sl = round(entry_price + buffer_price, digits)
                 if new_sl > max_allowed_sl:
-                    # Still too close - not enough profit yet, skip
-                    return
+                    new_sl = round(entry_price, digits)
+                    if new_sl > max_allowed_sl:
+                        return
+            
             if current_sl < new_sl:
                 success = await self._modify_sl(position.ticket, new_sl)
                 if success:
                     trade_info["breakeven_set"] = True
                     self._save_trades()
-                    logger.info(f"🔒 Breakeven set for {position.symbol} @ {new_sl}")
+                    label = "TP1" if new_sl >= tp1_price - buffer_price else "BE"
+                    logger.info(f"🔒 SL locked at {label} for {position.symbol} @ {new_sl} (entry: {entry_price}, TP1: {tp1_price})")
         else:
-            new_sl = round(entry_price - buffer_price, digits)
-            # Ensure SL is above current price by minimum distance
+            new_sl = round(tp1_price, digits)
             min_allowed_sl = round(current_price + min_distance, digits)
+            
             if new_sl < min_allowed_sl:
-                new_sl = round(entry_price, digits)
+                new_sl = round(entry_price - buffer_price, digits)
                 if new_sl < min_allowed_sl:
-                    return
+                    new_sl = round(entry_price, digits)
+                    if new_sl < min_allowed_sl:
+                        return
+            
             if current_sl > new_sl or current_sl == 0:
                 success = await self._modify_sl(position.ticket, new_sl)
                 if success:
                     trade_info["breakeven_set"] = True
                     self._save_trades()
-                    logger.info(f"🔒 Breakeven set for {position.symbol} @ {new_sl}")
+                    label = "TP1" if new_sl <= tp1_price + buffer_price else "BE"
+                    logger.info(f"🔒 SL locked at {label} for {position.symbol} @ {new_sl} (entry: {entry_price}, TP1: {tp1_price})")
     
     async def _apply_trailing_stop(self, position, trade_info: Dict, is_buy: bool):
         """Apply trailing stop after breakeven is set

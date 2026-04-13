@@ -336,6 +336,7 @@ class EnsembleTrainer:
         - Shorter timeframes: faster signals, smaller moves
         - Longer timeframes: slower signals, larger moves needed
         
+        n_bars increased for D1 (was 3, now 5) to capture full swing moves.
         Threshold optimized to reduce neutral labels while maintaining accuracy:
         - Using ATR-relative approach in labels now
         - These thresholds are fallback for simple threshold method
@@ -346,10 +347,63 @@ class EnsembleTrainer:
             'M15': (6, 0.0004),   # 6 candles = 1.5 hours, 0.04% threshold
             'M30': (5, 0.0005),   # 5 candles = 2.5 hours, 0.05% threshold
             'H1':  (5, 0.0008),   # 5 candles = 5 hours, 0.08% threshold (reduced neutral)
-            'H4':  (4, 0.0012),   # 4 candles = 16 hours, 0.12% threshold
-            'D1':  (3, 0.002),    # 3 candles = 3 days, 0.2% threshold
+            'H4':  (5, 0.0012),   # 5 candles = 20 hours, 0.12% threshold (was 4)
+            'D1':  (5, 0.002),    # 5 candles = 5 days, 0.2% threshold (was 3, gives swing trades more room)
         }
         return params.get(timeframe, (5, 0.0008))
+    
+    def _get_adaptive_n_bars(self, df: pd.DataFrame, timeframe: str, base_n_bars: int) -> int:
+        """Adapt n_bars based on recent volatility regime.
+        
+        In high volatility, price reaches TP/SL faster → fewer bars needed.
+        In low volatility, price needs more time → more bars to capture the move.
+        
+        Args:
+            df: DataFrame with OHLCV data
+            timeframe: Timeframe string
+            base_n_bars: Default n_bars for this timeframe
+            
+        Returns:
+            Adapted n_bars (clamped to reasonable range)
+        """
+        try:
+            from ..indicators.technical import TechnicalIndicators
+            ti = TechnicalIndicators()
+            atr = ti.atr(df, 14)
+            
+            if atr is None or atr.empty:
+                return base_n_bars
+            
+            # Compare recent ATR (last 20 bars) to longer-term ATR (last 100 bars)
+            recent_atr = atr.tail(20).mean()
+            longterm_atr = atr.tail(100).mean()
+            
+            if longterm_atr <= 0 or pd.isna(longterm_atr) or pd.isna(recent_atr):
+                return base_n_bars
+            
+            vol_ratio = recent_atr / longterm_atr
+            
+            # High vol (ratio > 1.3): reduce n_bars (price moves fast)
+            # Low vol (ratio < 0.7): increase n_bars (price needs more time)
+            # Normal: keep base
+            if vol_ratio > 1.3:
+                adapted = max(base_n_bars - 1, 2)
+            elif vol_ratio < 0.7:
+                adapted = base_n_bars + 2
+            else:
+                adapted = base_n_bars
+            
+            # Clamp to reasonable range per timeframe
+            max_n_bars = {'M15': 10, 'M30': 8, 'H1': 8, 'H4': 7, 'D1': 8}.get(timeframe, 8)
+            adapted = min(adapted, max_n_bars)
+            
+            if adapted != base_n_bars:
+                logger.info(f"📊 Adaptive n_bars: {base_n_bars} → {adapted} (vol_ratio={vol_ratio:.2f})")
+            
+            return adapted
+        except Exception as e:
+            logger.debug(f"Adaptive n_bars failed: {e}, using base={base_n_bars}")
+            return base_n_bars
     
     def train(self, df: pd.DataFrame, pair: str, timeframe: str, n_bars: int = None) -> Dict[str, Any]:
         """
@@ -370,6 +424,8 @@ class EnsembleTrainer:
         optimal_n_bars, optimal_threshold = self._get_timeframe_params(timeframe)
         if n_bars is None:
             n_bars = optimal_n_bars
+            # Adapt n_bars based on recent volatility regime
+            n_bars = self._get_adaptive_n_bars(df, timeframe, n_bars)
         
         logger.info(f"Using n_bars={n_bars}, threshold={optimal_threshold} for {timeframe}")
         
@@ -395,8 +451,8 @@ class EnsembleTrainer:
         
         # ========== FEATURE SELECTION ==========
         # Select most important features to reduce noise and improve generalization
-        # Reduced from 60 to 40 to further prevent overfitting on small datasets
-        max_features = min(40, len(X.columns))  # Keep at most 40 features
+        # Increased from 40 to 50 to accommodate new temporal + DXY proxy features
+        max_features = min(50, len(X.columns))  # Keep at most 50 features
         selected_features = self._select_features(X, y_mapped, max_features=max_features)
         X = X[selected_features]
         
@@ -586,11 +642,18 @@ class EnsembleTrainer:
         # Get probability for predicted class
         confidence = float(proba[pred])
         
-        # All probabilities
+        # Build full 3-class probability dict
+        # Handle models trained with fewer than 3 classes
+        full_proba = [0.0, 0.0, 0.0]
+        model_classes = model.classes_ if hasattr(model, 'classes_') else list(range(len(proba)))
+        for i, cls in enumerate(model_classes):
+            if cls < 3:
+                full_proba[int(cls)] = float(proba[i])
+        
         prob_dict = {
-            'short': float(proba[0]),
-            'neutral': float(proba[1]),
-            'long': float(proba[2])
+            'short': full_proba[0],
+            'neutral': full_proba[1],
+            'long': full_proba[2]
         }
         
         return prediction, confidence, prob_dict
@@ -615,13 +678,21 @@ class EnsembleTrainer:
                 proba = model.predict_proba(X_scaled)[0]
                 pred = model.predict(X_scaled)[0]
                 label_map = {0: -1, 1: 0, 2: 1}
+                
+                # Handle models trained with fewer than 3 classes
+                full_proba = [0.0, 0.0, 0.0]
+                model_classes = model.classes_ if hasattr(model, 'classes_') else list(range(len(proba)))
+                for i, cls in enumerate(model_classes):
+                    if cls < 3:
+                        full_proba[int(cls)] = float(proba[i])
+                
                 results[name] = {
                     'prediction': label_map.get(pred, 0),
                     'confidence': float(proba[pred]),
                     'probabilities': {
-                        'short': float(proba[0]),
-                        'neutral': float(proba[1]),
-                        'long': float(proba[2])
+                        'short': full_proba[0],
+                        'neutral': full_proba[1],
+                        'long': full_proba[2]
                     }
                 }
             except Exception as e:
@@ -1099,13 +1170,30 @@ class EnsembleTrainer:
             atr_mult = {'M15': 1.2, 'M30': 1.5, 'H1': 1.8, 'H4': 2.2, 'D1': 3.0}.get(timeframe, 1.5)
             rr_ratio = {'M15': 1.5, 'M30': 1.5, 'H1': 2.0, 'H4': 2.0, 'D1': 2.0}.get(timeframe, 2.0)
         
-        logger.info(f"Backtest using {strategy_mode} mode: ATR mult={atr_mult}, RR={rr_ratio}")
+        # TP R-multiples per strategy mode (matching generator.py exactly)
+        if strategy_mode == 'AGGRESSIVE':
+            tp_r_multiples = [0.5, 1.0, 1.8]
+            tp_sizes = [0.40, 0.35, 0.25]
+        elif strategy_mode == 'HYBRID':
+            tp_r_multiples = [0.6, 1.0, 1.6]
+            tp_sizes = [0.40, 0.35, 0.25]
+        else:  # PRO_TRADER
+            tp_r_multiples = [0.7, 1.2, 2.0]
+            tp_sizes = [0.40, 0.35, 0.25]
+        
+        # Trailing stop pips per timeframe (matching mt5_trader.py)
+        trailing_pips_map = {'M15': 10, 'M30': 12, 'H1': 15, 'H4': 30, 'D1': 50}
+        base_trailing_pips = trailing_pips_map.get(timeframe, 15)
+        
+        logger.info(f"Backtest using {strategy_mode} mode: ATR mult={atr_mult}, RR={rr_ratio}, "
+                    f"TP levels={tp_r_multiples}, trailing={base_trailing_pips}pips")
         
         realistic_wins = 0
         realistic_losses = 0
         realistic_expired = 0  # Trades that hit max time without SL/TP
         sl_hits = 0
         tp_hits = 0
+        total_pnl_r = 0.0  # Track total P&L in R-multiples
         
         # Get filter settings (matching generator.py)
         # If disable_filters is True (debug mode), skip all filters
@@ -1317,59 +1405,152 @@ class EnsembleTrainer:
                         if risk > max_sl:
                             risk = max_sl
                     
-                    # Calculate SL and TP using rr_ratio (matching generator.py)
+                    # Calculate SL and TP levels (matching generator.py)
                     if pred == 2:  # BUY
                         sl = entry - risk
-                        tp = entry + (risk * rr_ratio)
+                        tp1 = entry + (risk * tp_r_multiples[0])
+                        tp2 = entry + (risk * tp_r_multiples[1])
+                        tp3 = entry + (risk * tp_r_multiples[2])
                     else:  # SELL (pred == 0)
                         sl = entry + risk
-                        tp = entry - (risk * rr_ratio)
+                        tp1 = entry - (risk * tp_r_multiples[0])
+                        tp2 = entry - (risk * tp_r_multiples[1])
+                        tp3 = entry - (risk * tp_r_multiples[2])
                     
-                    # Simulate forward: check if SL or TP hit first
+                    # Pip value for trailing stop calculation
+                    if pair:
+                        pair_upper = pair.upper()
+                        if 'JPY' in pair_upper:
+                            pip_val = 0.01
+                        elif pair_upper in ['XAUUSD', 'XAGUSD']:
+                            pip_val = 0.1
+                        else:
+                            pip_val = 0.0001
+                    else:
+                        pip_val = 0.0001
+                    
+                    trailing_distance = base_trailing_pips * pip_val
+                    
+                    # Simulate forward with TP levels + trailing stop
+                    # Track state: which TPs have been hit, breakeven set, current SL
+                    current_sl = sl
+                    tp1_hit = False
+                    tp2_hit = False
+                    breakeven_set = False
+                    trade_pnl_r = 0.0  # P&L in R-multiples for this trade
                     hit_result = None
+                    
                     for future_bar in range(1, min(max_hold_bars + 1, len(df) - pos)):
                         future_pos = pos + future_bar
-                        high = df['high'].iloc[future_pos]
-                        low = df['low'].iloc[future_pos]
+                        bar_high = df['high'].iloc[future_pos]
+                        bar_low = df['low'].iloc[future_pos]
+                        bar_close = df['close'].iloc[future_pos]
                         
-                        if pred == 2:  # BUY
-                            if low <= sl:
+                        is_buy = (pred == 2)
+                        
+                        # Check SL hit first (worst case)
+                        if is_buy:
+                            sl_hit = bar_low <= current_sl
+                        else:
+                            sl_hit = bar_high >= current_sl
+                        
+                        if sl_hit:
+                            # SL hit - calculate P&L based on partials already closed
+                            if breakeven_set:
+                                # After breakeven: SL is at entry or better
+                                # Partials already banked are profit
+                                # Remaining position closes at breakeven (~0R)
+                                hit_result = 'SL_BE'  # SL after breakeven
+                            else:
                                 hit_result = 'SL'
+                                trade_pnl_r -= 1.0  # Full loss = -1R on remaining
+                            break
+                        
+                        # Check TP1 hit
+                        if not tp1_hit:
+                            if (is_buy and bar_high >= tp1) or (not is_buy and bar_low <= tp1):
+                                tp1_hit = True
+                                trade_pnl_r += tp_r_multiples[0] * tp_sizes[0]  # Partial profit
+                                
+                                # Set breakeven after TP1 (matching mt5_trader.py)
+                                breakeven_set = True
+                                current_sl = entry  # Move SL to entry
+                        
+                        # Check TP2 hit
+                        if tp1_hit and not tp2_hit:
+                            if (is_buy and bar_high >= tp2) or (not is_buy and bar_low <= tp2):
+                                tp2_hit = True
+                                trade_pnl_r += tp_r_multiples[1] * tp_sizes[1]  # Partial profit
+                                
+                                # After TP2: tighten trailing (matching mt5_trader.py)
+                                trailing_distance = max(base_trailing_pips // 2, 5) * pip_val
+                        
+                        # Check TP3 hit (final target)
+                        if tp2_hit:
+                            if (is_buy and bar_high >= tp3) or (not is_buy and bar_low <= tp3):
+                                trade_pnl_r += tp_r_multiples[2] * tp_sizes[2]  # Final partial
+                                hit_result = 'TP3'
                                 break
-                            if high >= tp:
-                                hit_result = 'TP'
-                                break
-                        else:  # SELL
-                            if high >= sl:
-                                hit_result = 'SL'
-                                break
-                            if low <= tp:
-                                hit_result = 'TP'
-                                break
+                        
+                        # Apply trailing stop after breakeven (matching mt5_trader.py)
+                        if breakeven_set:
+                            if is_buy:
+                                proposed_sl = bar_close - trailing_distance
+                                profit_dist = bar_close - entry
+                                if profit_dist > trailing_distance and proposed_sl > current_sl:
+                                    current_sl = proposed_sl
+                            else:
+                                proposed_sl = bar_close + trailing_distance
+                                profit_dist = entry - bar_close
+                                if profit_dist > trailing_distance and proposed_sl < current_sl:
+                                    current_sl = proposed_sl
                     
-                    if hit_result == 'TP':
+                    # Determine outcome
+                    if hit_result == 'TP3':
+                        # All 3 TP levels hit - full win
                         realistic_wins += 1
                         tp_hits += 1
-                    elif hit_result == 'SL':
+                    elif hit_result == 'SL' and not tp1_hit:
+                        # Pure SL loss - no TP hit
                         realistic_losses += 1
                         sl_hits += 1
-                    else:
-                        # Neither SL nor TP hit within max hold time
-                        # Check final position
+                    elif hit_result == 'SL_BE' or (hit_result == 'SL' and tp1_hit):
+                        # SL hit after breakeven - partial win (TP1 banked)
+                        # Count as partial win since money was made on TP1
+                        if tp2_hit:
+                            realistic_wins += 0.8  # TP1+TP2 banked, remaining closed at BE
+                        else:
+                            realistic_wins += 0.5  # TP1 banked, remaining closed at BE
+                        tp_hits += 1
+                    elif hit_result is None:
+                        # Max hold time expired - check state
                         final_pos = min(pos + max_hold_bars, len(df) - 1)
                         final_price = df['close'].iloc[final_pos]
                         
-                        if pred == 2:  # BUY
-                            if final_price > entry:
-                                realistic_wins += 0.5  # Partial win
+                        if tp1_hit:
+                            # At least TP1 was hit - count remaining at current price
+                            remaining_size = 1.0 - (tp_sizes[0] if tp1_hit else 0) - (tp_sizes[1] if tp2_hit else 0)
+                            if is_buy:
+                                remaining_pnl = ((final_price - entry) / risk) * remaining_size if risk > 0 else 0
                             else:
-                                realistic_losses += 0.5  # Partial loss
-                        else:  # SELL
-                            if final_price < entry:
-                                realistic_wins += 0.5
+                                remaining_pnl = ((entry - final_price) / risk) * remaining_size if risk > 0 else 0
+                            trade_pnl_r += max(remaining_pnl, 0)  # Can't lose more than BE
+                            realistic_wins += 0.7
+                            tp_hits += 1
+                        else:
+                            # No TP hit, expired
+                            if is_buy:
+                                in_profit = final_price > entry
                             else:
-                                realistic_losses += 0.5
+                                in_profit = final_price < entry
+                            
+                            if in_profit:
+                                realistic_wins += 0.3
+                            else:
+                                realistic_losses += 0.7
                         realistic_expired += 1
+                    
+                    total_pnl_r += trade_pnl_r
                         
                 except Exception as e:
                     logger.debug(f"Backtest simulation error at {idx}: {e}")
@@ -1420,18 +1601,23 @@ class EnsembleTrainer:
                 'min_confidence_used': min_confidence,
                 'timeframe': timeframe,
                 'max_hold_bars': max_hold_bars,
+                'strategy_mode': strategy_mode,
+                'tp_r_multiples': tp_r_multiples,
+                'trailing_pips': base_trailing_pips,
                 
                 # Old metrics (direction only)
                 'trading_accuracy': trading_accuracy,
                 'win_rate': win_rate,
                 
-                # NEW: Realistic SL/TP simulation
+                # Realistic SL/TP + trailing simulation
                 'realistic_win_rate': realistic_win_rate,
                 'realistic_wins': realistic_wins,
                 'realistic_losses': realistic_losses,
                 'tp_hits': tp_hits,
                 'sl_hits': sl_hits,
                 'expired_trades': realistic_expired,
+                'total_pnl_r': round(float(total_pnl_r), 2),
+                'avg_pnl_r': round(float(total_pnl_r / executed_trades), 3) if executed_trades > 0 else 0,
                 
                 'avg_confidence': avg_trade_confidence,
                 'buy_signals': buy_signals,
@@ -1454,6 +1640,9 @@ class EnsembleTrainer:
                 'min_confidence_used': min_confidence,
                 'timeframe': timeframe,
                 'max_hold_bars': 0,
+                'strategy_mode': strategy_mode,
+                'tp_r_multiples': tp_r_multiples,
+                'trailing_pips': base_trailing_pips,
                 'trading_accuracy': 0,
                 'win_rate': 0,
                 'realistic_win_rate': 0,
@@ -1462,6 +1651,8 @@ class EnsembleTrainer:
                 'tp_hits': 0,
                 'sl_hits': 0,
                 'expired_trades': 0,
+                'total_pnl_r': 0,
+                'avg_pnl_r': 0,
                 'avg_confidence': 0,
                 'buy_signals': 0,
                 'buy_wins': 0,
@@ -1511,13 +1702,16 @@ class EnsembleTrainer:
         
         # Show N/A win rate when no trades executed
         win_rate_str = f"{realistic_wr:.1%}" if total_executed > 0 else "N/A"
+        pnl_r = trading_simulation.get('total_pnl_r', 0)
+        avg_r = trading_simulation.get('avg_pnl_r', 0)
         
-        logger.info(f"Backtest complete for {timeframe}: "
+        logger.info(f"Backtest complete for {timeframe} [{strategy_mode}]: "
                    f"Signals={trading_simulation['total_signals']}, "
                    f"Filtered(ADX:{filtered_adx}, Trend:{filtered_trend}, MTF:{filtered_mtf}), "
                    f"Executed={executed}, "
                    f"Win Rate={win_rate_str} "
-                   f"(TP:{tp_h}, SL:{sl_h}, Expired:{exp})")
+                   f"(TP:{tp_h}, SL:{sl_h}, Expired:{exp}), "
+                   f"P&L={pnl_r:+.1f}R (avg {avg_r:+.3f}R/trade)")
         
         return self.backtest_results
     

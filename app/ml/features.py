@@ -204,6 +204,60 @@ def create_features(df: pd.DataFrame, normalize: bool = True) -> pd.DataFrame:
     features['bullish_candle'] = ((close > open_price) & (features['body_to_range'] > 0.6)).astype(int)
     features['bearish_candle'] = ((close < open_price) & (features['body_to_range'] > 0.6)).astype(int)
     
+    # ========== TEMPORAL FEATURES ==========
+    # Trading behavior varies by day of week and time of day
+    if hasattr(df.index, 'dayofweek'):
+        features['day_of_week'] = df.index.dayofweek / 6.0  # 0=Mon..1=Sun, normalized
+        features['is_monday'] = (df.index.dayofweek == 0).astype(int)
+        features['is_friday'] = (df.index.dayofweek == 4).astype(int)
+    elif 'date' in df.columns or 'datetime' in df.columns:
+        dt_col = pd.to_datetime(df.get('date', df.get('datetime', df.index)))
+        features['day_of_week'] = dt_col.dayofweek / 6.0
+        features['is_monday'] = (dt_col.dayofweek == 0).astype(int)
+        features['is_friday'] = (dt_col.dayofweek == 4).astype(int)
+    else:
+        features['day_of_week'] = 0.5
+        features['is_monday'] = 0
+        features['is_friday'] = 0
+    
+    if hasattr(df.index, 'hour'):
+        hour = df.index.hour
+        features['hour_of_day'] = hour / 23.0  # Normalized 0-1
+        # Trading sessions (UTC): Asian=0-8, London=7-16, NY=12-21
+        features['session_asian'] = ((hour >= 0) & (hour < 8)).astype(int)
+        features['session_london'] = ((hour >= 7) & (hour < 16)).astype(int)
+        features['session_ny'] = ((hour >= 12) & (hour < 21)).astype(int)
+        # Overlap sessions (highest liquidity)
+        features['session_london_ny_overlap'] = ((hour >= 12) & (hour < 16)).astype(int)
+    else:
+        features['hour_of_day'] = 0.5
+        features['session_asian'] = 0
+        features['session_london'] = 0
+        features['session_ny'] = 0
+        features['session_london_ny_overlap'] = 0
+    
+    # ========== DXY STRENGTH PROXY ==========
+    # Approximate USD strength from price action of USD pairs in the data
+    # For USD-base pairs (USDJPY, USDCAD, USDCHF): rising = strong USD
+    # For USD-quote pairs (EURUSD, GBPUSD, AUDUSD, NZDUSD): falling = strong USD
+    # Use return momentum as USD strength proxy
+    usd_strength = features['return_5'].copy()  # Base: 5-bar return as proxy
+    features['usd_momentum_5'] = features['return_5']
+    features['usd_momentum_10'] = features['return_10']
+    features['usd_momentum_20'] = features['return_20']
+    
+    # Defragment DataFrame before final features (built column-by-column above)
+    features = features.copy()
+    
+    # Cross-rate volatility proxy: ratio of short-term to long-term vol
+    # High ratio = increasing volatility = potential breakout
+    features['vol_expansion'] = features['volatility_5'] / (features['volatility_20'] + 1e-10)
+    
+    # Mean-reversion indicator: how far price is from 20-period mean relative to ATR
+    if 'atr14' in features.columns:
+        sma20 = ti.sma(close, 20)
+        features['mean_reversion_score'] = (close - sma20) / (features['atr14'] + 1e-10)
+    
     # Clean up
     features = features.replace([np.inf, -np.inf], np.nan)
     features = features.ffill().fillna(0)

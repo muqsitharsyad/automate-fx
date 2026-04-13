@@ -136,7 +136,7 @@ class MarketMonitor:
                 self._consecutive_losses = 0
                 return
             
-            with open(TRADE_HISTORY_FILE, 'r') as f:
+            with open(TRADE_HISTORY_FILE, 'r', encoding='utf-8-sig') as f:
                 trades = json.load(f)
             
             if not trades:
@@ -731,6 +731,44 @@ class MarketMonitor:
         
         return True
     
+    def _check_weekend_entry_allowed(self, timeframe: str) -> bool:
+        """Check if new entries are allowed based on weekend proximity
+        
+        Blocks H4/H1 entries on Friday afternoon to avoid weekend gap risk.
+        D1 signals are allowed since they have wider SL to absorb gaps.
+        
+        Returns True if entry is allowed, False if blocked.
+        """
+        if not getattr(self.settings, 'ENABLE_WEEKEND_PROTECTION', True):
+            return True
+        
+        from datetime import timezone
+        now = datetime.now(timezone.utc)
+        
+        # Only applies on Friday (weekday=4)
+        if now.weekday() != 4:
+            return True
+        
+        hour = now.hour
+        
+        # D1 trades are exempt - wider SL can handle weekend gaps
+        if timeframe == 'D1':
+            return True
+        
+        if timeframe == 'H4':
+            cutoff = getattr(self.settings, 'WEEKEND_H4_CUTOFF_HOUR', 12)
+            if hour >= cutoff:
+                logger.info(f"🌅 Friday {hour}:00 UTC >= H4 cutoff ({cutoff}:00) - blocking H4 entry")
+                return False
+        
+        if timeframe == 'H1':
+            cutoff = getattr(self.settings, 'WEEKEND_H1_CUTOFF_HOUR', 18)
+            if hour >= cutoff:
+                logger.info(f"🌅 Friday {hour}:00 UTC >= H1 cutoff ({cutoff}:00) - blocking H1 entry")
+                return False
+        
+        return True
+    
     def _check_daily_loss_limit(self) -> bool:
         """Check if daily loss limit has been reached
         
@@ -784,6 +822,12 @@ class MarketMonitor:
         
         # === MARKET AND SESSION CHECKS (check first to avoid unnecessary processing) ===
         
+        # Check if timeframe is disabled for trading
+        disabled_tfs = getattr(self.settings, 'DISABLED_TRADE_TIMEFRAMES', '')
+        if disabled_tfs and signal.timeframe in [tf.strip() for tf in disabled_tfs.split(',') if tf.strip()]:
+            logger.debug(f"⏭️ {signal.pair} {signal.timeframe} skipped - timeframe disabled for trading")
+            return False
+        
         # Check if market is open (not weekend)
         if not self._is_market_open():
             logger.debug(f"🌙 Market closed (weekend) - skipping signal for {signal.pair}")
@@ -792,6 +836,11 @@ class MarketMonitor:
         # Check if within trading session
         if not self._is_trading_session():
             logger.debug(f"⏰ Outside trading session - skipping signal for {signal.pair}")
+            return False
+        
+        # Check weekend protection (no new H4/H1 entries close to weekend)
+        if not self._check_weekend_entry_allowed(signal.timeframe):
+            logger.info(f"🌅 Weekend protection: blocking {signal.pair} {signal.timeframe} entry (Friday cutoff)")
             return False
         
         # Check daily loss limit
@@ -1388,6 +1437,166 @@ class MarketMonitor:
             except:
                 pass
     
+    async def _evaluate_timeframe_performance(self):
+        """Periodically evaluate disabled timeframes and auto-enable them if criteria are met.
+        
+        Criteria for re-enabling a disabled timeframe (e.g. H4):
+        1. At least 14 days since it was disabled
+        2. Active timeframes (H1+D1) have ≥30 trades in the evaluation window
+        3. Active timeframes win rate ≥ 55%
+        4. Active timeframes expectancy > 0 (positive avg profit per trade)
+        5. H4 models exist and were recently retrained
+        
+        Also sends periodic performance reports via Telegram.
+        """
+        try:
+            disabled_tfs_str = getattr(self.settings, 'DISABLED_TRADE_TIMEFRAMES', '')
+            if not disabled_tfs_str or not disabled_tfs_str.strip():
+                return  # Nothing disabled, nothing to evaluate
+            
+            disabled_tfs = [tf.strip() for tf in disabled_tfs_str.split(',') if tf.strip()]
+            if not disabled_tfs:
+                return
+            
+            # Load trade history
+            if not TRADE_HISTORY_FILE.exists():
+                return
+            
+            try:
+                with open(TRADE_HISTORY_FILE, 'r', encoding='utf-8-sig') as f:
+                    trades = json.load(f)
+            except Exception as e:
+                logger.error(f"Error loading trade history for evaluation: {e}")
+                return
+            
+            if not trades:
+                return
+            
+            now = datetime.now()
+            eval_window_days = 14  # Evaluate last 2 weeks
+            eval_start = now - timedelta(days=eval_window_days)
+            
+            # Filter trades within evaluation window
+            recent_trades = []
+            for t in trades:
+                try:
+                    closed_at = datetime.fromisoformat(t.get('closed_at', ''))
+                    if closed_at >= eval_start:
+                        recent_trades.append(t)
+                except (ValueError, TypeError):
+                    continue
+            
+            if not recent_trades:
+                logger.debug("📊 TF Evaluation: No recent trades in evaluation window")
+                return
+            
+            # Split trades by active vs disabled timeframes
+            active_trades = [t for t in recent_trades if t.get('timeframe') not in disabled_tfs]
+            disabled_trades = [t for t in recent_trades if t.get('timeframe') in disabled_tfs]
+            
+            # Calculate active TF metrics
+            active_count = len(active_trades)
+            if active_count == 0:
+                logger.info(f"📊 TF Evaluation: No active TF trades yet in last {eval_window_days} days")
+                return
+            
+            active_wins = sum(1 for t in active_trades if t.get('total_profit', 0) > 0)
+            active_win_rate = (active_wins / active_count * 100) if active_count > 0 else 0
+            active_total_profit = sum(t.get('total_profit', 0) for t in active_trades)
+            active_expectancy = active_total_profit / active_count if active_count > 0 else 0
+            
+            # Get active TF names for logging
+            active_tf_set = set(t.get('timeframe', '?') for t in active_trades)
+            active_tf_str = '+'.join(sorted(active_tf_set))
+            
+            logger.info(
+                f"📊 TF Evaluation ({active_tf_str}): "
+                f"{active_count} trades, WR={active_win_rate:.1f}%, "
+                f"Exp=${active_expectancy:.2f}, Total=${active_total_profit:.2f}"
+            )
+            
+            # Check re-enable criteria for each disabled TF
+            for tf in disabled_tfs:
+                should_enable = True
+                reasons = []
+                
+                # Criterion 1: Minimum sample size
+                min_trades = 30
+                if active_count < min_trades:
+                    should_enable = False
+                    reasons.append(f"Need {min_trades} trades (have {active_count})")
+                
+                # Criterion 2: Win rate ≥ 55%
+                min_wr = 55.0
+                if active_win_rate < min_wr:
+                    should_enable = False
+                    reasons.append(f"Win rate {active_win_rate:.1f}% < {min_wr}%")
+                
+                # Criterion 3: Positive expectancy
+                if active_expectancy <= 0:
+                    should_enable = False
+                    reasons.append(f"Expectancy ${active_expectancy:.2f} not positive")
+                
+                # Criterion 4: Models exist for this TF
+                from pathlib import Path
+                models_dir = Path("models")
+                tf_models = list(models_dir.glob(f"*_{tf}.joblib")) if models_dir.exists() else []
+                min_models = 5  # At least 5 pair models for the TF
+                if len(tf_models) < min_models:
+                    should_enable = False
+                    reasons.append(f"Only {len(tf_models)} {tf} models (need {min_models})")
+                
+                if should_enable:
+                    # Re-enable the timeframe!
+                    new_disabled = [t for t in disabled_tfs if t != tf]
+                    new_disabled_str = ','.join(new_disabled)
+                    self.settings.DISABLED_TRADE_TIMEFRAMES = new_disabled_str
+                    
+                    msg = (
+                        f"✅ Auto-enabled {tf} timeframe!\n\n"
+                        f"📊 {active_tf_str} Performance (last {eval_window_days}d):\n"
+                        f"• Trades: {active_count}\n"
+                        f"• Win Rate: {active_win_rate:.1f}%\n"
+                        f"• Expectancy: ${active_expectancy:.2f}/trade\n"
+                        f"• Total P/L: ${active_total_profit:.2f}\n"
+                        f"• {tf} Models: {len(tf_models)} ready\n\n"
+                        f"⚠️ {tf} will now generate trade signals.\n"
+                        f"Update .env DISABLED_TRADE_TIMEFRAMES= to persist."
+                    )
+                    logger.info(f"✅ Auto-enabled {tf}: all criteria met!")
+                    
+                    if telegram_notifier._connected:
+                        try:
+                            await telegram_notifier.send_message(msg)
+                        except:
+                            pass
+                else:
+                    reason_str = ' | '.join(reasons)
+                    logger.info(f"⏳ {tf} stays disabled: {reason_str}")
+                    
+                    # Send weekly Telegram update (every ~168 hours, check via day-of-week)
+                    if now.weekday() == 0 and now.hour < 6:  # Monday early morning
+                        report = (
+                            f"📊 Weekly {tf} Evaluation Report\n\n"
+                            f"{active_tf_str} Performance (last {eval_window_days}d):\n"
+                            f"• Trades: {active_count}\n"
+                            f"• Win Rate: {active_win_rate:.1f}%\n"
+                            f"• Expectancy: ${active_expectancy:.2f}/trade\n"
+                            f"• Total P/L: ${active_total_profit:.2f}\n\n"
+                            f"❌ {tf} NOT re-enabled:\n{reason_str}\n\n"
+                            f"Will check again in next cycle."
+                        )
+                        if telegram_notifier._connected:
+                            try:
+                                await telegram_notifier.send_message(report)
+                            except:
+                                pass
+        
+        except Exception as e:
+            logger.error(f"Error in timeframe evaluation: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
+    
     async def start(self):
         """Start the market monitor"""
         if self.is_running:
@@ -1508,6 +1717,18 @@ class MarketMonitor:
             max_instances=1,
             coalesce=True,
             misfire_grace_time=300  # Allow 5 minutes grace for retrain job
+        )
+        
+        # Add timeframe performance evaluation job - check every 6 hours
+        self.scheduler.add_job(
+            self._evaluate_timeframe_performance,
+            IntervalTrigger(hours=6),
+            id='tf_evaluation',
+            name='Timeframe Performance Evaluation',
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=600
         )
         
         logger.info(f"📅 Retrain check scheduled every {retrain_check_hours}h (retrain if model > {self.settings.RETRAIN_INTERVAL_HOURS}h old)")

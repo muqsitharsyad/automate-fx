@@ -758,6 +758,12 @@ class SignalGenerator:
             logger.info(f"⚠️ Position size {position_size:.2f} capped to {max_lot} (account: ${account_size:.2f})")
             position_size = max_lot
         
+        # Apply configured minimum lot size (MT5_LOT_SIZE as floor)
+        configured_lot = getattr(self.settings, 'MT5_LOT_SIZE', 0.01)
+        if position_size < configured_lot:
+            logger.info(f"[{pair}] Risk-based lot {position_size:.2f} below MT5_LOT_SIZE={configured_lot}, using {configured_lot}")
+            position_size = configured_lot
+        
         logger.info(f"[{pair}] Position size: {position_size:.2f} {'cent ' if is_cent else ''}lots "
                     f"(risk ${risk_amount:.2f}, {pips:.0f} pips)")
         
@@ -1284,46 +1290,45 @@ class SignalGenerator:
         # Calculate SL/TP (pair-specific settings for XAU/XAG)
         sl_tp = self._calculate_sl_tp(df, side, timeframe, pair)
         
-        # Get entry price - prefer MT5 real-time price over yfinance (can be delayed)
-        yfinance_price = float(df['close'].iloc[-1])
-        entry_price = yfinance_price
+        # Get entry price - prefer MT5 real-time tick price for precision
+        # Even with MT5 OHLCV data, the last close might be slightly stale vs live tick
+        data_price = float(df['close'].iloc[-1])
+        entry_price = data_price
         
         mt5_trader = _get_mt5_trader()
         if mt5_trader and mt5_trader.connected:
             is_buy = side == SignalSide.LONG
             mt5_price = mt5_trader.get_current_price(pair, is_buy)
             if mt5_price:
-                price_diff = abs(mt5_price - yfinance_price)
-                price_diff_pct = (price_diff / yfinance_price) * 100
+                price_diff = abs(mt5_price - data_price)
+                price_diff_pct = (price_diff / data_price) * 100
                 
-                # If price differs significantly (> 0.1%), use MT5 price and adjust SL/TP
+                # If price differs significantly (> 0.1%), use MT5 tick price and adjust SL/TP
                 if price_diff_pct > 0.1:
-                    logger.info(f"📊 {pair} Price diff: yfinance={yfinance_price:.5f} vs MT5={mt5_price:.5f} ({price_diff_pct:.2f}%)")
+                    logger.info(f"📊 {pair} Price diff: data={data_price:.5f} vs MT5 tick={mt5_price:.5f} ({price_diff_pct:.2f}%)")
                     
                     # Adjust SL/TP by the price difference
                     if sl_tp['stop_loss']:
                         if side == SignalSide.LONG:
-                            # For BUY: if MT5 price is lower, SL should also be lower
-                            sl_tp['stop_loss'] = sl_tp['stop_loss'] - (yfinance_price - mt5_price)
+                            sl_tp['stop_loss'] = sl_tp['stop_loss'] - (data_price - mt5_price)
                         else:
-                            # For SELL: if MT5 price is higher, SL should also be higher
-                            sl_tp['stop_loss'] = sl_tp['stop_loss'] + (mt5_price - yfinance_price)
+                            sl_tp['stop_loss'] = sl_tp['stop_loss'] + (mt5_price - data_price)
                     
                     if sl_tp['take_profit']:
                         if side == SignalSide.LONG:
-                            sl_tp['take_profit'] = sl_tp['take_profit'] - (yfinance_price - mt5_price)
+                            sl_tp['take_profit'] = sl_tp['take_profit'] - (data_price - mt5_price)
                         else:
-                            sl_tp['take_profit'] = sl_tp['take_profit'] + (mt5_price - yfinance_price)
+                            sl_tp['take_profit'] = sl_tp['take_profit'] + (mt5_price - data_price)
                     
                     # Adjust TP levels
                     for tp_level in sl_tp['tp_levels']:
                         if side == SignalSide.LONG:
-                            tp_level['price'] = tp_level['price'] - (yfinance_price - mt5_price)
+                            tp_level['price'] = tp_level['price'] - (data_price - mt5_price)
                         else:
-                            tp_level['price'] = tp_level['price'] + (mt5_price - yfinance_price)
+                            tp_level['price'] = tp_level['price'] + (mt5_price - data_price)
                     
                     entry_price = mt5_price
-                    logger.info(f"📊 {pair} Using MT5 real-time price: {mt5_price:.5f} (adjusted SL/TP)")
+                    logger.info(f"📊 {pair} Using MT5 real-time tick: {mt5_price:.5f} (adjusted SL/TP)")
         
         # Pip value calculation
         pip_value = 0.01 if 'JPY' in pair else 0.0001

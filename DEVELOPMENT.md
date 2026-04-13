@@ -146,7 +146,24 @@ RR_RATIO=2.0             # Risk:Reward ratio
 # Model
 RETRAIN_INTERVAL_HOURS=6
 LOOKBACK_BARS=1000
+
+# MT5 Auto Trading
+MT5_LOT_SIZE=0.02                 # Default lot size (minimum floor for risk-based calculation)
+MT5_LOT_SIZE_XAUUSD=0.01         # Separate lot cap for Gold (high volatility)
+DISABLED_TRADE_TIMEFRAMES=H4     # Disable H4 auto-trading (comma-separated)
 ```
+
+### New Settings (v2.5.0)
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `MT5_LOT_SIZE` | `0.01` | Minimum lot floor. Risk calculation may produce higher lots. |
+| `MT5_LOT_SIZE_XAUUSD` | `0.01` | Lot size cap for XAUUSD/XAGUSD (high volatility pairs) |
+| `MT5_TRAILING_STOP_PIPS_H4` | `40` | H4-specific trailing stop distance (pips) |
+| `MT5_TRAILING_STOP_PIPS_D1` | `70` | D1-specific trailing stop distance (pips) |
+| `DISABLED_TRADE_TIMEFRAMES` | `""` | Comma-separated timeframes to disable for auto-trading |
+| `ENABLE_WEEKEND_PROTECTION` | `true` | Block new entries near weekend close |
+| `PRE_WEEKEND_CLOSE_H4` | `true` | Auto-close H4 positions before weekend if in profit |
 
 ## Getting Telegram Credentials
 

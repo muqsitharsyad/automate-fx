@@ -246,6 +246,7 @@ class SystemStatus(BaseModel):
     telegram_connected: bool = False
     last_signals: Dict[str, Signal] = {}
     account_size: Optional[float] = None  # Current account size (auto-synced from MT5)
+    risk_per_trade: float = 0.01  # Risk per trade as decimal (0.01 = 1%)
 
 
 class TelegramMessage(BaseModel):

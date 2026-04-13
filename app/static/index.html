@@ -413,54 +413,6 @@
         </div>
       </div>
 
-      <!-- Signals Grid -->
-      <h2 class="text-lg md:text-xl font-semibold mb-4">📶 Trading Signals</h2>
-      <div
-        id="signals-grid"
-        class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4 md:gap-6 mb-8"
-      >
-        <!-- Signal cards will be inserted here -->
-        <div class="loading h-64 rounded-lg"></div>
-        <div class="loading h-64 rounded-lg"></div>
-        <div class="loading h-64 rounded-lg"></div>
-        <div class="loading h-64 rounded-lg"></div>
-      </div>
-
-      <!-- Signal History Section -->
-      <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-6 md:mb-8">
-        <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
-          <h2 class="text-lg md:text-xl font-semibold">📜 Signal History</h2>
-          <button
-            onclick="fetchSignalHistory()"
-            class="px-2 md:px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-xs md:text-sm"
-          >
-            🔄 Refresh
-          </button>
-        </div>
-
-        <div class="overflow-x-auto -mx-4 md:mx-0">
-          <table class="w-full text-xs md:text-sm min-w-full">
-            <thead class="bg-gray-100">
-              <tr>
-                <th class="px-2 md:px-3 py-2 text-left sticky left-0 bg-gray-100">Time</th>
-                <th class="px-2 md:px-3 py-2 text-left">Pair</th>
-                <th class="px-2 md:px-3 py-2 text-center">Side</th>
-                <th class="px-2 md:px-3 py-2 text-center">Conf</th>
-                <th class="px-2 md:px-3 py-2 text-center">Traded</th>
-                <th class="px-2 md:px-3 py-2 text-right">Entry</th>
-              </tr>
-            </thead>
-            <tbody id="signal-history-table">
-              <tr>
-                <td colspan="6" class="text-center py-4 text-gray-500">
-                  Loading...
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
       <!-- Trade History -->
       <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-6 md:mb-8">
         <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
@@ -519,6 +471,7 @@
               <tr>
                 <th class="px-2 md:px-3 py-2 text-left sticky left-0 bg-gray-100">Closed</th>
                 <th class="px-2 md:px-3 py-2 text-left">Pair</th>
+                <th class="px-2 md:px-3 py-2 text-center">TF</th>
                 <th class="px-2 md:px-3 py-2 text-center">Side</th>
                 <th class="px-2 md:px-3 py-2 text-right">Entry</th>
                 <th class="px-2 md:px-3 py-2 text-center">TP1</th>
@@ -531,7 +484,7 @@
             </thead>
             <tbody id="trade-history-table">
               <tr>
-                <td colspan="10" class="text-center py-4 text-gray-500">
+                <td colspan="11" class="text-center py-4 text-gray-500">
                   Loading...
                 </td>
               </tr>
@@ -556,6 +509,72 @@
             </button>
           </div>
         </div>
+      </div>
+
+      <!-- Signal History Section -->
+      <div class="bg-white rounded-lg shadow-md p-4 md:p-6 mb-6 md:mb-8">
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-4 gap-2">
+          <h2 class="text-lg md:text-xl font-semibold">📜 Signal History</h2>
+          <button
+            onclick="fetchSignalHistory()"
+            class="px-2 md:px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-xs md:text-sm"
+          >
+            🔄 Refresh
+          </button>
+        </div>
+
+        <div class="overflow-x-auto -mx-4 md:mx-0">
+          <table class="w-full text-xs md:text-sm min-w-full">
+            <thead class="bg-gray-100">
+              <tr>
+                <th class="px-2 md:px-3 py-2 text-left sticky left-0 bg-gray-100">Time</th>
+                <th class="px-2 md:px-3 py-2 text-left">Pair</th>
+                <th class="px-2 md:px-3 py-2 text-center">TF</th>
+                <th class="px-2 md:px-3 py-2 text-center">Side</th>
+                <th class="px-2 md:px-3 py-2 text-center">Conf</th>
+                <th class="px-2 md:px-3 py-2 text-center">Traded</th>
+              </tr>
+            </thead>
+            <tbody id="signal-history-table">
+              <tr>
+                <td colspan="6" class="text-center py-4 text-gray-500">
+                  Loading...
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Signal History Pagination -->
+        <div class="flex justify-between items-center mt-4">
+          <div class="text-sm text-gray-600">
+            Showing <span id="signal-page-info">0-0</span> of <span id="signal-total-count">0</span> signals
+          </div>
+          <div class="flex gap-2">
+            <button onclick="signalHistoryPrevPage()" id="signal-prev-btn" 
+              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm disabled:opacity-50 disabled:cursor-not-allowed">
+              ◀ Prev
+            </button>
+            <span class="px-3 py-1 text-sm" id="signal-page-num">Page 1</span>
+            <button onclick="signalHistoryNextPage()" id="signal-next-btn"
+              class="px-3 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm disabled:opacity-50 disabled:cursor-not-allowed">
+              Next ▶
+            </button>
+          </div>
+        </div>
+      </div>
+      
+      <!-- Signals Grid -->
+      <h2 class="text-lg md:text-xl font-semibold mb-4">📶 Trading Signals</h2>
+      <div
+        id="signals-grid"
+        class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4 md:gap-6 mb-8"
+      >
+        <!-- Signal cards will be inserted here -->
+        <div class="loading h-64 rounded-lg"></div>
+        <div class="loading h-64 rounded-lg"></div>
+        <div class="loading h-64 rounded-lg"></div>
+        <div class="loading h-64 rounded-lg"></div>
       </div>
 
       <!-- Model Training Info -->
@@ -822,6 +841,10 @@
       // Pagination state
       const ITEMS_PER_PAGE = 5;
       
+      // Signal History pagination
+      let signalHistoryData = [];
+      let signalHistoryPage = 1;
+
       // Trade History pagination
       let tradeHistoryData = { history: [], stats: {} };
       let tradeHistoryPage = 1;
@@ -893,9 +916,10 @@
           const statusRes = await fetch(`${API_BASE}/api/status`);
           const statusData = await statusRes.json();
           const accountSizeFromSettings = statusData.account_size || 100;
+          const riskPerTrade = statusData.risk_per_trade || 0.01;
           
           // Set Risk/Trade percent (from settings)
-          document.getElementById("risk-per-trade").textContent = "1.0%";
+          document.getElementById("risk-per-trade").textContent = `${(riskPerTrade * 100).toFixed(1)}%`;
           
           // Try to fetch MT5 account data
           try {
@@ -935,8 +959,7 @@
             `$${accountSizeFromSettings.toFixed(2)}`;
           
           // Calculate risk per trade in USD
-          const riskPercent = 0.01; // 1%
-          const riskUsd = accountSizeFromSettings * riskPercent;
+          const riskUsd = accountSizeFromSettings * riskPerTrade;
           document.getElementById("risk-per-trade-usd").textContent = 
             `$${riskUsd.toFixed(2)}`;
             
@@ -2210,7 +2233,9 @@
         try {
           const res = await fetch(`${API_BASE}/api/signals/history`);
           const data = await res.json();
-          updateSignalHistoryUI(data.history || []);
+          signalHistoryData = data.history || [];
+          signalHistoryPage = 1;
+          updateSignalHistoryUI();
         } catch (e) {
           console.error("Error fetching signal history:", e);
         }
@@ -2272,7 +2297,7 @@
         const tbody = document.getElementById('trade-history-table');
         
         if (pageItems.length === 0) {
-          tbody.innerHTML = `<tr><td colspan="10" class="text-center py-4 text-gray-500">No trade history available</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="11" class="text-center py-4 text-gray-500">No trade history available</td></tr>`;
           return;
         }
         
@@ -2282,6 +2307,7 @@
           }) : '-';
           
           const pair = trade.pair || 'Unknown';
+          const tf = trade.timeframe || '-';
           const side = trade.side || '-';
           const sideColor = side === 'buy' || side === 'long' ? 'text-green-600' : 'text-red-600';
           const sideIcon = side === 'buy' || side === 'long' ? '▲' : '▼';
@@ -2322,6 +2348,7 @@
             <tr class="border-b hover:bg-gray-50">
               <td class="px-2 md:px-3 py-2 text-left sticky left-0 bg-white">${closedAt}</td>
               <td class="px-2 md:px-3 py-2 font-medium">${pair}</td>
+              <td class="px-2 md:px-3 py-2 text-center"><span class="px-2 py-1 rounded text-xs bg-blue-100 text-blue-800">${tf}</span></td>
               <td class="px-2 md:px-3 py-2 text-center ${sideColor} font-medium">${sideIcon} ${sideLabel}</td>
               <td class="px-2 md:px-3 py-2 text-right font-mono">${entry}</td>
               <td class="px-2 md:px-3 py-2 text-center">${tp1Hit}</td>
@@ -2462,21 +2489,32 @@
         }
       }
 
-      function updateSignalHistoryUI(history) {
-        const tbody = document.getElementById("signal-history-table");
-        tbody.innerHTML = "";
+      function updateSignalHistoryUI() {
+        const history = signalHistoryData;
+        const totalItems = history.length;
+        const totalPages = Math.ceil(totalItems / ITEMS_PER_PAGE);
+        const startIdx = (signalHistoryPage - 1) * ITEMS_PER_PAGE;
+        const endIdx = Math.min(startIdx + ITEMS_PER_PAGE, totalItems);
+        const pageItems = history.slice(startIdx, endIdx);
 
-        if (history.length === 0) {
+        // Update pagination info
+        document.getElementById('signal-page-info').textContent = totalItems > 0 ? `${startIdx + 1}-${endIdx}` : '0-0';
+        document.getElementById('signal-total-count').textContent = totalItems;
+        document.getElementById('signal-page-num').textContent = `Page ${signalHistoryPage}/${totalPages || 1}`;
+
+        // Update button states
+        document.getElementById('signal-prev-btn').disabled = signalHistoryPage <= 1;
+        document.getElementById('signal-next-btn').disabled = signalHistoryPage >= totalPages;
+
+        const tbody = document.getElementById("signal-history-table");
+
+        if (pageItems.length === 0) {
           tbody.innerHTML =
             '<tr><td colspan="6" class="text-center py-4 text-gray-500">No signal history</td></tr>';
           return;
         }
 
-        for (const signal of history.slice(0, 50)) {
-          // Show last 50
-          const row = document.createElement("tr");
-          row.className = "border-b hover:bg-gray-50";
-
+        tbody.innerHTML = pageItems.map(signal => {
           const sideClass =
             signal.side === "long"
               ? "bg-green-100 text-green-800"
@@ -2487,34 +2525,53 @@
           // Parse timestamp properly (format: "2026-01-12 08:36:15")
           let timestamp = "-";
           if (signal.timestamp) {
-            // Replace space with T for ISO format compatibility
             const isoTimestamp = signal.timestamp.replace(' ', 'T');
             const date = new Date(isoTimestamp);
             if (!isNaN(date.getTime())) {
               timestamp = date.toLocaleString();
             } else {
-              // Fallback: display as-is
               timestamp = signal.timestamp;
             }
           }
 
-          row.innerHTML = `
-            <td class="px-3 py-2 text-xs">${timestamp}</td>
-            <td class="px-3 py-2 font-medium">${signal.pair}</td>
-            <td class="px-3 py-2 text-center">
-              <span class="px-2 py-1 rounded text-xs ${sideClass}">${signal.side?.toUpperCase()}</span>
-            </td>
-            <td class="px-3 py-2 text-center">${(
-              signal.confidence || 0
-            ).toFixed(1)}%</td>
-            <td class="px-3 py-2 text-center">
-              ${signal.trade_executed ? "✅" : "❌"}
-            </td>
-            <td class="px-3 py-2 text-right font-mono text-xs">
-              ${signal.entry_price ? signal.entry_price.toFixed(5) : "-"}
-            </td>
+          const tf = signal.timeframe || '-';
+          const pair = signal.pair || '';
+          const decimals = pair.includes('JPY') ? 3 : (pair.includes('XAU') ? 2 : 5);
+          const slPrice = signal.stop_loss ? Number(signal.stop_loss).toFixed(decimals) : '-';
+          const tp1Price = signal.take_profit_1 || signal.take_profit;
+          const tp1Display = tp1Price ? Number(tp1Price).toFixed(decimals) : '-';
+
+          return `
+            <tr class="border-b hover:bg-gray-50">
+              <td class="px-3 py-2 text-xs">${timestamp}</td>
+              <td class="px-3 py-2 font-medium">${pair}</td>
+              <td class="px-3 py-2 text-center">
+                <span class="px-2 py-1 rounded text-xs bg-blue-100 text-blue-800">${tf}</span>
+              </td>
+              <td class="px-3 py-2 text-center">
+                <span class="px-2 py-1 rounded text-xs ${sideClass}">${signal.side?.toUpperCase()}</span>
+              </td>
+              <td class="px-3 py-2 text-center">${(signal.confidence || 0).toFixed(1)}%</td>
+              <td class="px-3 py-2 text-center">
+                ${signal.trade_executed ? "✅" : "❌"}
+              </td>
+            </tr>
           `;
-          tbody.appendChild(row);
+        }).join('');
+      }
+
+      function signalHistoryPrevPage() {
+        if (signalHistoryPage > 1) {
+          signalHistoryPage--;
+          updateSignalHistoryUI();
+        }
+      }
+
+      function signalHistoryNextPage() {
+        const totalPages = Math.ceil(signalHistoryData.length / ITEMS_PER_PAGE);
+        if (signalHistoryPage < totalPages) {
+          signalHistoryPage++;
+          updateSignalHistoryUI();
         }
       }
 
