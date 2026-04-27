@@ -2136,27 +2136,105 @@ class MT5Trader:
         # TP3 - let it hit the TP set on position (remaining will close automatically)
     
     async def _check_breakeven(self, position, trade_info: Dict, is_buy: bool):
-        """Move SL to TP1 price after TP1 is hit (lock in profit, not just breakeven)"""
-        if not trade_info["tp1_hit"] or trade_info["breakeven_set"]:
-            return
-        
+        """Move SL to TP1 price after TP1 is hit (lock in profit, not just breakeven).
+
+        Also supports EARLY breakeven: if MT5_EARLY_BREAKEVEN_R is set (>0) and
+        unrealized profit reaches that R-multiple of initial risk before TP1 hits,
+        the SL is locked to entry + small buffer (true breakeven). This dramatically
+        cuts the average loss size when price moves favorably then reverses.
+
+        After TP1 actually hits, SL is then advanced again to TP1 price (full profit lock).
+        """
+        if trade_info.get("breakeven_set") and trade_info.get("tp1_hit"):
+            return  # Fully done: TP1-level lock already applied
+
         entry_price = trade_info["entry_price"]
         tp1_price = trade_info.get("tp1", entry_price)
+        original_sl = trade_info.get("stop_loss", trade_info.get("sl"))
         current_price = position.price_current
         current_sl = position.sl
-        
-        # Move SL to TP1 price (not just entry) to lock in guaranteed profit
-        # Fallback to entry + buffer if TP1 price is too close to current price
+
         symbol_info = self._get_symbol_info(position.symbol)
         if symbol_info is None:
             return
-        
+
         point = symbol_info.point
         digits = symbol_info.digits
         pip_value = point * 10  # 1 pip in price terms
+
+        # ====== EARLY BREAKEVEN (before TP1 hit) ======
+        # Triggers when unrealized profit >= MT5_EARLY_BREAKEVEN_R x initial risk.
+        # Uses a separate flag (early_be_set) so the post-TP1 TP-lock can still run later.
+        early_be_r = getattr(self.settings, 'MT5_EARLY_BREAKEVEN_R', 0.0) or 0.0
+        if (
+            not trade_info.get("tp1_hit")
+            and not trade_info.get("early_be_set")
+            and early_be_r > 0
+            and original_sl
+            and original_sl > 0
+        ):
+            initial_risk = abs(entry_price - original_sl)
+            if initial_risk > 0:
+                if is_buy:
+                    unrealized_r = (current_price - entry_price) / initial_risk
+                else:
+                    unrealized_r = (entry_price - current_price) / initial_risk
+
+                if unrealized_r >= early_be_r:
+                    buffer_pips = getattr(self.settings, 'MT5_EARLY_BREAKEVEN_BUFFER_PIPS', 2)
+                    buffer_price = buffer_pips * pip_value
+                    spread_price = symbol_info.spread * point
+                    min_distance = max(spread_price * 2, 5 * point)
+
+                    if is_buy:
+                        new_sl = round(entry_price + buffer_price, digits)
+                        max_allowed_sl = round(current_price - min_distance, digits)
+                        if new_sl > max_allowed_sl:
+                            new_sl = round(entry_price, digits)
+                            if new_sl > max_allowed_sl:
+                                new_sl = None
+                        if new_sl is not None and current_sl < new_sl:
+                            success = await self._modify_sl(position.ticket, new_sl)
+                            if success:
+                                trade_info["early_be_set"] = True
+                                trade_info["breakeven_set"] = True  # enables trailing stop
+                                self._save_trades()
+                                logger.info(
+                                    f"🔒 EARLY BE @ +{unrealized_r:.2f}R for {position.symbol} "
+                                    f"SL→{new_sl} (entry: {entry_price})"
+                                )
+                                # don't return: TP1 lock can still upgrade later
+                    else:
+                        new_sl = round(entry_price - buffer_price, digits)
+                        min_allowed_sl = round(current_price + min_distance, digits)
+                        if new_sl < min_allowed_sl:
+                            new_sl = round(entry_price, digits)
+                            if new_sl < min_allowed_sl:
+                                new_sl = None
+                        if new_sl is not None and (current_sl > new_sl or current_sl == 0):
+                            success = await self._modify_sl(position.ticket, new_sl)
+                            if success:
+                                trade_info["early_be_set"] = True
+                                trade_info["breakeven_set"] = True
+                                self._save_trades()
+                                logger.info(
+                                    f"🔒 EARLY BE @ +{unrealized_r:.2f}R for {position.symbol} "
+                                    f"SL→{new_sl} (entry: {entry_price})"
+                                )
+
+        # ====== STANDARD BREAKEVEN (after TP1 hit) ======
+        # Upgrade SL to TP1 price for full profit lock once TP1 actually hits.
+        if not trade_info.get("tp1_hit"):
+            return
+        # Already locked at TP1 price?
+        if trade_info.get("tp1_lock_set"):
+            return
+
+        # Move SL to TP1 price (not just entry) to lock in guaranteed profit
+        # Fallback to entry + buffer if TP1 price is too close to current price
         buffer_pips = 3  # 3 pips buffer
         buffer_price = buffer_pips * pip_value
-        
+
         # Minimum distance SL must be from current price (spread + safety)
         spread_price = symbol_info.spread * point
         min_distance = max(spread_price * 2, 5 * point)  # At least 2x spread
@@ -2178,6 +2256,7 @@ class MT5Trader:
                 success = await self._modify_sl(position.ticket, new_sl)
                 if success:
                     trade_info["breakeven_set"] = True
+                    trade_info["tp1_lock_set"] = True
                     self._save_trades()
                     label = "TP1" if new_sl >= tp1_price - buffer_price else "BE"
                     logger.info(f"🔒 SL locked at {label} for {position.symbol} @ {new_sl} (entry: {entry_price}, TP1: {tp1_price})")
@@ -2196,6 +2275,7 @@ class MT5Trader:
                 success = await self._modify_sl(position.ticket, new_sl)
                 if success:
                     trade_info["breakeven_set"] = True
+                    trade_info["tp1_lock_set"] = True
                     self._save_trades()
                     label = "TP1" if new_sl <= tp1_price + buffer_price else "BE"
                     logger.info(f"🔒 SL locked at {label} for {position.symbol} @ {new_sl} (entry: {entry_price}, TP1: {tp1_price})")

@@ -2,6 +2,7 @@
 Telegram Notifier Module - Send trading signals to Telegram
 """
 import asyncio
+import ssl
 import aiohttp
 from typing import Optional
 from datetime import datetime
@@ -47,10 +48,14 @@ class TelegramNotifier:
             return False
         
         # Always use HTTP API for stability (no pool timeout issues)
+        # ssl=False bypasses certificate verification for proxies/firewalls that intercept TLS
+        _ssl_ctx = ssl.create_default_context()
+        _ssl_ctx.check_hostname = False
+        _ssl_ctx.verify_mode = ssl.CERT_NONE
         try:
             url = f"https://api.telegram.org/bot{self.settings.TELEGRAM_BOT_TOKEN}/getMe"
             async with aiohttp.ClientSession() as session:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=10), ssl=_ssl_ctx) as resp:
                     data = await resp.json()
                     if data.get("ok"):
                         username = data.get("result", {}).get("username", "unknown")
@@ -92,10 +97,14 @@ class TelegramNotifier:
         else:
             direction = "⚪ WAIT"
         
-        # Confidence stars
+        # Confidence stars (recalibrated for MIN_CONFIDENCE=0.70)
         if signal.confidence >= 0.85:
-            stars = "⭐⭐⭐"
+            stars = "⭐⭐⭐⭐⭐"
+        elif signal.confidence >= 0.80:
+            stars = "⭐⭐⭐⭐"
         elif signal.confidence >= 0.75:
+            stars = "⭐⭐⭐"
+        elif signal.confidence >= 0.70:
             stars = "⭐⭐"
         else:
             stars = "⭐"
@@ -119,6 +128,21 @@ class TelegramNotifier:
         tp2_pips = abs(signal.take_profit_2 - signal.entry_price) / pip_val if signal.take_profit_2 else 0
         tp3_pips = abs(signal.take_profit_3 - signal.entry_price) / pip_val if signal.take_profit_3 else 0
         
+        # Dynamic TP partial-close percentages (from generator's tp_levels[*].size)
+        # Falls back to 33/33/34 only if data missing.
+        def _pct(idx: int, default: int) -> str:
+            try:
+                if signal.take_profit_levels and idx < len(signal.take_profit_levels):
+                    sz = signal.take_profit_levels[idx].get('size')
+                    if sz is not None:
+                        return f"{int(round(float(sz) * 100))}%"
+            except (TypeError, ValueError, AttributeError):
+                pass
+            return f"{default}%"
+        tp1_pct = _pct(0, 40)
+        tp2_pct = _pct(1, 35)
+        tp3_pct = _pct(2, 25)
+        
         # Timeframe type
         tf_type = {'H1': 'Intraday', 'H4': 'Swing', 'D1': 'Position'}.get(signal.timeframe, 'Trade')
         
@@ -133,6 +157,24 @@ class TelegramNotifier:
         position_size = signal.position_size if signal.position_size else 0
         potential_loss = signal.potential_loss if signal.potential_loss else 0
         
+        # ===== Reliability / lot-sizing badges =====
+        # Show probationary + live throttle so user understands lot reduction
+        badges = []
+        is_prob = getattr(signal, 'is_probationary', False)
+        live_mult = float(getattr(signal, 'live_perf_multiplier', 1.0) or 1.0)
+        live_ratio = getattr(signal, 'live_perf_ratio', None)
+        strat = getattr(signal, 'strategy_mode', None)
+        if strat:
+            mode_emoji = {'AGGRESSIVE': '⚡', 'HYBRID': '⚖️', 'PRO_TRADER': '🛡️'}.get(strat, '🎯')
+            badges.append(f"{mode_emoji} {strat}")
+        if is_prob:
+            badges.append("⚗️ PROBATION (lot 50%)")
+        if live_mult < 1.0 and live_ratio is not None:
+            badges.append(f"📉 LIVE THROTTLE {int(live_mult*100)}% (ratio {live_ratio:.0%})")
+        elif live_ratio is not None and live_mult >= 1.0:
+            badges.append(f"✅ LIVE OK ({live_ratio:.0%} of backtest)")
+        badges_line = " | ".join(badges) if badges else ""
+        
         # Build clean message
         message = f"""
 {direction} *{pair_name}* | {signal.timeframe} | {tf_type}
@@ -142,20 +184,22 @@ class TelegramNotifier:
    └ Zone: `{entry_min}` - `{entry_max}`
 🛑 *SL:* `{sl}` ({sl_pips:.0f} pips)
 
-🎯 *TP1:* `{tp1}` (+{tp1_pips:.0f} pips) → 33%
-🎯 *TP2:* `{tp2}` (+{tp2_pips:.0f} pips) → 33%
-🎯 *TP3:* `{tp3}` (+{tp3_pips:.0f} pips) → 34%
+🎯 *TP1:* `{tp1}` (+{tp1_pips:.0f} pips) → {tp1_pct}
+🎯 *TP2:* `{tp2}` (+{tp2_pips:.0f} pips) → {tp2_pct}
+🎯 *TP3:* `{tp3}` (+{tp3_pips:.0f} pips) → {tp3_pct}
 
 ━━━━━━━━━━━━━━━━━━━━
 📊 *R:R* 1:{risk_reward:.1f} | *Conf:* {signal.confidence:.0%} {stars}
-💰 *Lot:* {position_size:.2f} | *Risk:* ${potential_loss:.0f}
+💰 *Lot:* {position_size:.2f} | *Risk:* ${potential_loss:.2f}
 """
+        if badges_line:
+            message += f"{badges_line}\n"
 
         # Add trend info if available
         if signal.technical_analysis:
             ta = signal.technical_analysis
             trend_icon = "📈" if ta.trend_direction == "bullish" else ("📉" if ta.trend_direction == "bearish" else "➡️")
-            message += f"📈 *Trend:* {ta.trend_direction.title()} ({ta.trend_strength})\n"
+            message += f"{trend_icon} *Trend:* {ta.trend_direction.title()} ({ta.trend_strength})\n"
         
         # Add key patterns if any
         if signal.candlestick_patterns:
@@ -163,12 +207,24 @@ class TelegramNotifier:
             if patterns:
                 message += f"🕯 *Pattern:* {', '.join(patterns)}\n"
         
-        # Add top reasons (max 3)
+        # Add top reasons (max 3, clean prefixes) — bug fix: was [2:5] which dropped first 2 items
         if signal.rationale:
-            reasons = [r.replace('✓ ', '').replace('📈 ', '').replace('📉 ', '') for r in signal.rationale[2:5]]
-            if reasons:
-                message += f"\n💡 *Reasons:*\n"
-                for r in reasons:
+            cleaned: list[str] = []
+            for r in signal.rationale:
+                if not r:
+                    continue
+                # Strip common emoji/check prefixes for compact display
+                txt = r
+                for pref in ('✓ ', '✅ ', '📈 ', '📉 ', '⚠️ ', '⚡ '):
+                    if txt.startswith(pref):
+                        txt = txt[len(pref):]
+                        break
+                cleaned.append(txt.strip())
+                if len(cleaned) >= 3:
+                    break
+            if cleaned:
+                message += "\n💡 *Reasons:*\n"
+                for r in cleaned:
                     message += f"• {r}\n"
         
         # Footer
@@ -184,6 +240,9 @@ _⚠️ Not financial advice_
     
     async def _send_via_http(self, message: str, parse_mode: str = 'Markdown') -> bool:
         """Send message via HTTP API fallback"""
+        _ssl_ctx = ssl.create_default_context()
+        _ssl_ctx.check_hostname = False
+        _ssl_ctx.verify_mode = ssl.CERT_NONE
         try:
             url = f"https://api.telegram.org/bot{self.settings.TELEGRAM_BOT_TOKEN}/sendMessage"
             data = {
@@ -192,7 +251,7 @@ _⚠️ Not financial advice_
                 'parse_mode': parse_mode
             }
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=data) as resp:
+                async with session.post(url, json=data, ssl=_ssl_ctx) as resp:
                     result = await resp.json()
                     if result.get("ok"):
                         return True
@@ -270,6 +329,9 @@ _⚠️ Not financial advice_
     
     async def send_startup_message(self) -> bool:
         """Send startup notification"""
+        # Prefer SIGNAL_CHECK_INTERVAL (current setting) and fall back to legacy field
+        interval = getattr(self.settings, 'SIGNAL_CHECK_INTERVAL', None) \
+            or getattr(self.settings, 'MONITOR_INTERVAL_SECONDS', 60)
         message = """
 🚀 *Automate Analysis Forex Started*
 
@@ -285,10 +347,10 @@ _⚠️ Not financial advice_
 📊 Real-time analysis active
 🔔 Notifications enabled
 
-_Monitoring interval: {interval}s_
+_Signal check interval: {interval}s_
 _Min confidence: {confidence:.0%}_
 """.format(
-            interval=self.settings.MONITOR_INTERVAL_SECONDS,
+            interval=interval,
             confidence=self.settings.MIN_CONFIDENCE
         )
         
@@ -303,8 +365,16 @@ _Min confidence: {confidence:.0%}_
             message += f"Total signals: {len(signals_today)}\n\n"
             
             for signal in signals_today[:10]:
-                emoji = "🟢" if signal.side == SignalSide.LONG else "🔴"
-                message += f"{emoji} {signal.pair} {signal.side.value} ({signal.confidence:.0%})\n"
+                try:
+                    side = getattr(signal, 'side', None)
+                    side_val = side.value if side is not None else '?'
+                    emoji = "🟢" if side == SignalSide.LONG else ("🔴" if side == SignalSide.SHORT else "⚪")
+                    conf = float(getattr(signal, 'confidence', 0) or 0)
+                    pair = getattr(signal, 'pair', '?')
+                    message += f"{emoji} {pair} {side_val} ({conf:.0%})\n"
+                except Exception as e:
+                    logger.warning(f"Failed to format signal in daily summary: {e}")
+                    continue
         
         return await self.send_message(message)
     

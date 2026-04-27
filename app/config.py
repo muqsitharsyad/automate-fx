@@ -18,11 +18,27 @@ class Settings(BaseSettings):
     
     # Trading Configuration
     MIN_CONFIDENCE: float = 0.70
+    # Confidence "sweet spot" upper cap. Empirically (2 weeks of live data),
+    # signals with confidence > 0.82 produced negative expectancy (model overfit).
+    # Set to 1.0 to disable the upper cap.
+    MAX_CONFIDENCE: float = 0.82
     MONITOR_INTERVAL_SECONDS: int = 60  # Legacy - kept for compatibility
     POSITION_CHECK_INTERVAL: int = 30   # How often to check positions (trailing, breakeven, partial close)
     SIGNAL_CHECK_INTERVAL: int = 180    # How often to generate new signals (3 min for faster entry)
     ACCOUNT_SIZE: float = 10000.0
-    RISK_PER_TRADE: float = 0.01
+    RISK_PER_TRADE: float = 0.015  # 1.5% per trade (was 1.0%) - balanced for $10/day target
+
+    # Dynamic Lot Sizing
+    # When True (default), lot size is calculated from RISK_PER_TRADE × balance / SL distance.
+    # When False, MT5_LOT_SIZE is used as a fixed lot regardless of SL distance.
+    ENABLE_DYNAMIC_LOT_SIZING: bool = True
+    # Confidence-based lot scaling: scale lot up/down based on signal confidence quality.
+    # Sweet-spot signals (75-80%) get a multiplier; outside-band signals get reduced lot.
+    # Set 1.0 to disable scaling (uniform lot from risk calc).
+    LOT_SWEET_SPOT_MULTIPLIER: float = 1.5   # 75-80% confidence = 1.5x lot
+    LOT_LOW_CONFIDENCE_MULTIPLIER: float = 0.7  # 70-75% confidence = 0.7x lot (smaller bet)
+    LOT_SWEET_SPOT_MIN: float = 0.75   # Lower bound of sweet spot
+    LOT_SWEET_SPOT_MAX: float = 0.80   # Upper bound of sweet spot
     
     # Signal Settings
     RR_RATIO: float = 2.0  # Legacy - each strategy mode now has own RR values
@@ -38,11 +54,16 @@ class Settings(BaseSettings):
     BLOCK_CORRELATED_PAIRS: bool = True  # Don't open if correlated pair already open
     
     # ML Model Quality Safeguards
-    MIN_CV_ACCURACY: float = 0.35  # Minimum cross-validation accuracy (reject models below this)
-    MIN_REALISTIC_WIN_RATE: float = 0.45  # Minimum realistic backtest win rate to trust model
+    MIN_CV_ACCURACY: float = 0.45  # Minimum cross-validation accuracy (was 0.35; raised for stricter quality gate)
+    MIN_REALISTIC_WIN_RATE: float = 0.50  # Minimum realistic backtest win rate to trust model (was 0.45)
     MAX_CONSECUTIVE_LOSSES: int = 3  # Stop trading after this many consecutive SL hits
     CONSECUTIVE_LOSS_COOLDOWN_HOURS: int = 4  # Hours to wait after hitting consecutive loss limit
     REQUIRE_TREND_ALIGNMENT: bool = True  # Only trade in direction of major trend
+
+    # ML Training Enhancements
+    ENABLE_PROBABILITY_CALIBRATION: bool = True  # Calibrate ensemble probabilities (isotonic) on a holdout slice
+    CALIBRATION_HOLDOUT_FRACTION: float = 0.15   # Fraction of training data reserved for calibration
+    BALANCE_CLASS_SAMPLE_WEIGHT: bool = True     # Apply inverse-frequency sample weights to all base models
     
     # Multi-Timeframe Confluence Settings
     ENABLE_MTF_CONFLUENCE: bool = True  # Require multiple timeframes to agree before signal
@@ -80,9 +101,41 @@ class Settings(BaseSettings):
     FORCE_RETRAIN_AFTER_HOURS: int = 48  # FORCE retrain if model older than this (no signal until retrained)
     
     # Backtest Settings (days of recent data to test)
-    BACKTEST_DAYS_H1: int = 14   # H1: backtest last 2 weeks
-    BACKTEST_DAYS_H4: int = 30   # H4: backtest last 1 month
-    BACKTEST_DAYS_D1: int = 60   # D1: backtest last 2 months
+    # Larger windows = more reliable WR estimate (less noise) but slower & may include stale regime
+    BACKTEST_DAYS_H1: int = 60    # H1: 2 months (was 14)
+    BACKTEST_DAYS_H4: int = 120   # H4: 4 months (was 30)
+    BACKTEST_DAYS_D1: int = 365   # D1: 1 year (was 60)
+
+    # Backtest Realism Settings
+    BACKTEST_SPREAD_PIPS_DEFAULT: float = 1.5    # Average spread for FX majors (pips)
+    BACKTEST_SPREAD_PIPS_JPY: float = 1.8        # JPY pairs slightly wider
+    BACKTEST_SPREAD_PIPS_GOLD: float = 3.5       # XAUUSD wider spread (pips = 0.1 USD each)
+    BACKTEST_SLIPPAGE_PIPS: float = 0.5          # Average entry/exit slippage (pips)
+    BACKTEST_USE_NEXT_BAR_OPEN: bool = True      # Entry at next bar open (realistic) vs current close
+    BACKTEST_WALK_FORWARD_WINDOWS: int = 3       # Split test data into N chronological windows for stability check
+    MIN_BACKTEST_TRADES: int = 20                # Minimum trades needed for reliable WR estimate
+    USE_WILSON_LOWER_BOUND: bool = True          # Use Wilson 95% lower bound when sample is small
+
+    # ===== Probationary Mode (Option B: Smart Fallback) =====
+    # Allow models that would be blocked due to insufficient backtest evidence
+    # (0 trades, small sample, etc.) to still generate signals — but with REDUCED
+    # lot size — IF their CV accuracy is high enough to suggest the model itself
+    # is sound. This balances "no proof" against "model looks promising on training".
+    ENABLE_PROBATIONARY_MODE: bool = True
+    PROBATIONARY_MIN_CV_ACCURACY: float = 0.50   # Model needs at least 50% CV to enter probation
+    PROBATIONARY_LOT_MULTIPLIER: float = 0.5     # Probationary signals use 50% of normal lot
+    # If realistic WR is below this in probation, still allow (but with reduced lot)
+    # because we don't yet have enough samples to trust the WR number.
+    PROBATIONARY_ALLOW_NEGATIVE_PNL: bool = False  # If True, also allow models with avg_pnl_r <= 0 in probation
+
+    # ===== Live Performance Tracker (Layer 4: Self-Correcting Feedback) =====
+    # After enough live trades, auto-adjust lot size based on real WR vs backtest WR.
+    # Models that consistently underperform vs backtest expectations get throttled
+    # automatically; models meeting expectations stay at full lot.
+    ENABLE_LIVE_PERFORMANCE_ADJUSTMENT: bool = True
+    LIVE_PERFORMANCE_LOOKBACK_DAYS: int = 30      # Window of recent live history to evaluate
+    MIN_LIVE_TRADES_FOR_ADJUSTMENT: int = 10      # Need ≥ N closed live trades before adjusting
+    LIVE_PERF_BLOCK_RATIO: float = 0.50           # If live WR < 50% of backtest WR, BLOCK signals
     
     # MT5 Auto Trading Configuration
     MT5_ACCOUNT: int = 0  # MT5 account number
@@ -90,6 +143,11 @@ class Settings(BaseSettings):
     MT5_SERVER: str = ""  # MT5 server (e.g., "Exness-MT5Real", "ForexIMF-MT5")
     MT5_AUTO_TRADE: bool = False  # Enable/disable auto trading
     MT5_AUTO_BREAKEVEN: bool = True  # Auto move SL to breakeven after TP1
+    # Early breakeven: lock SL to (entry + small buffer) once unrealized profit
+    # reaches this many R-multiples (where 1R = SL distance), even before TP1.
+    # 0.0 disables. 0.5 means: as soon as price moves 50% of the way to TP1, lock breakeven.
+    MT5_EARLY_BREAKEVEN_R: float = 0.5
+    MT5_EARLY_BREAKEVEN_BUFFER_PIPS: int = 2  # SL placed entry + 2 pips when early breakeven triggers
     MT5_PARTIAL_CLOSE: bool = True  # Enable partial close at TP levels
     MT5_TRAILING_STOP: bool = True  # Enable trailing stop
     MT5_TRAILING_STOP_PIPS: int = 15  # Trailing stop distance in pips (H1 default, adaptive per TF)

@@ -1252,38 +1252,43 @@ class MarketMonitor:
         if self._should_send_signal(signal):
             sent = await send_signal_notification(signal)
             
+            # Mark signal as notified regardless of Telegram result so MT5 trade is not blocked
+            # by a Telegram connectivity issue (e.g. SSL proxy error)
+            signal.notified = True
+            self.last_signals[key] = signal  # Update with notified status
+
             if sent:
-                signal.notified = True
-                self.last_signals[key] = signal  # Update with notified status
                 self.signals_sent_today += 1
                 logger.info(f"Signal sent: {signal.pair} {signal.side.value} ({signal.confidence:.2%})")
-                
-                # Persist active signals to disk
-                self._save_active_signals()
-                
-                # Track if trade was executed for signal history
-                traded = False
-                trade_ticket = None
-                
-                # Execute MT5 auto trade if enabled
-                if self.settings.MT5_AUTO_TRADE:
-                    try:
-                        trade_result = await mt5_trader.execute_signal(signal)
-                        if trade_result.get('success'):
-                            signal.traded = True
-                            signal.trade_ticket = trade_result.get('ticket')
-                            traded = True
-                            trade_ticket = trade_result.get('ticket')
-                            self.last_signals[key] = signal
-                            self._save_active_signals()
-                            logger.info(f"🤖 MT5 Auto trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
-                        else:
-                            logger.warning(f"MT5 trade failed: {trade_result.get('error')}")
-                    except Exception as e:
-                        logger.error(f"MT5 auto trade error: {e}")
-                
-                # Save signal to history file
-                self._save_signal_history(signal, traded=traded, trade_ticket=trade_ticket)
+            else:
+                logger.warning(f"Telegram notification failed for {signal.pair} {signal.timeframe} — proceeding with trade execution anyway")
+
+            # Persist active signals to disk
+            self._save_active_signals()
+            
+            # Track if trade was executed for signal history
+            traded = False
+            trade_ticket = None
+            
+            # Execute MT5 auto trade if enabled (independent of Telegram success)
+            if self.settings.MT5_AUTO_TRADE:
+                try:
+                    trade_result = await mt5_trader.execute_signal(signal)
+                    if trade_result.get('success'):
+                        signal.traded = True
+                        signal.trade_ticket = trade_result.get('ticket')
+                        traded = True
+                        trade_ticket = trade_result.get('ticket')
+                        self.last_signals[key] = signal
+                        self._save_active_signals()
+                        logger.info(f"🤖 MT5 Auto trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
+                    else:
+                        logger.warning(f"MT5 trade failed: {trade_result.get('error')}")
+                except Exception as e:
+                    logger.error(f"MT5 auto trade error: {e}")
+            
+            # Save signal to history file
+            self._save_signal_history(signal, traded=traded, trade_ticket=trade_ticket)
     
     async def _retrain_models(self):
         """Periodic model retraining"""

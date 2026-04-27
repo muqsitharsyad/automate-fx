@@ -27,6 +27,22 @@ def _sanitize_float(value, default=None):
     return value
 
 
+def _wilson_lower_bound(wins: float, total: float, z: float = 1.96) -> float:
+    """Wilson score 95% lower bound of a binomial proportion.
+
+    Used to obtain a *conservative* win-rate estimate when the number of
+    completed trades is small (e.g. backtest produced only 2 trades hitting
+    100%). With n=2 wins=2, lower bound is ~34% — much more honest than 100%.
+    """
+    if total <= 0:
+        return 0.0
+    p = wins / total
+    denom = 1.0 + z * z / total
+    centre = p + z * z / (2.0 * total)
+    margin = z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * total)) / total)
+    return max(0.0, (centre - margin) / denom)
+
+
 # Suppress joblib/loky worker warnings (common on Windows with parallel processing)
 warnings.filterwarnings('ignore', message='A worker stopped while some jobs were given to the executor')
 
@@ -476,20 +492,41 @@ class EnsembleTrainer:
         
         # Create and train base models
         base_models = self._create_base_models()
-        
+
         all_metrics = {}
-        
+
+        # ========== CLASS-BALANCE SAMPLE WEIGHTS ==========
+        # XGBoost & CatBoost don't support class_weight='balanced' the same way RF/LGBM do.
+        # Compute inverse-frequency weights so XGB/CatBoost also learn minority classes
+        # (typically SHORT signals are under-represented vs LONG/HOLD).
+        from app.config import get_settings as _get_settings
+        _settings = _get_settings()
+        balance_weights = getattr(_settings, 'BALANCE_CLASS_SAMPLE_WEIGHT', True)
+        sample_weights_full = None
+        if balance_weights:
+            class_counts = np.bincount(y_mapped, minlength=3).astype(float)
+            class_counts[class_counts == 0] = 1.0  # avoid div-by-zero
+            inv_freq = class_counts.sum() / (len(class_counts) * class_counts)
+            sample_weights_full = inv_freq[y_mapped]
+            logger.info(f"Class balance weights (SELL/HOLD/BUY): "
+                        f"{inv_freq[0]:.2f}/{inv_freq[1]:.2f}/{inv_freq[2]:.2f} "
+                        f"(counts: {int(class_counts[0])}/{int(class_counts[1])}/{int(class_counts[2])})")
+
+        def _supports_sample_weight(model_name: str) -> bool:
+            # All four base models accept sample_weight in fit().
+            return model_name in ('xgb', 'rf', 'lgbm', 'catboost')
+
         for name, model in base_models.items():
             logger.info(f"Training {name} model...")
-            
+
             cv_scores = []
             cv_precisions = []
             cv_f1s = []
-            
+
             for train_idx, val_idx in tscv.split(X_scaled):
                 X_train, X_val = X_scaled[train_idx], X_scaled[val_idx]
                 y_train, y_val = y_mapped[train_idx], y_mapped[val_idx]
-                
+
                 # Skip fold if training set doesn't have all classes
                 # (can happen with large gap on small datasets)
                 unique_classes = np.unique(y_train)
@@ -498,18 +535,21 @@ class EnsembleTrainer:
                 # LGBM multiclass requires all 3 classes present
                 if name == 'lgbm' and len(unique_classes) < 3:
                     continue
-                
+
                 try:
-                    model.fit(X_train, y_train)
+                    fit_kwargs = {}
+                    if sample_weights_full is not None and _supports_sample_weight(name):
+                        fit_kwargs['sample_weight'] = sample_weights_full[train_idx]
+                    model.fit(X_train, y_train, **fit_kwargs)
                     val_pred = model.predict(X_val)
-                    
+
                     cv_scores.append(accuracy_score(y_val, val_pred))
                     cv_precisions.append(precision_score(y_val, val_pred, average='weighted', zero_division=0))
                     cv_f1s.append(f1_score(y_val, val_pred, average='weighted', zero_division=0))
                 except Exception as e:
                     logger.debug(f"CV fold skipped for {name}: {e}")
                     continue
-            
+
             # Train on full data
             # Pre-check: skip LGBM if data has fewer classes than expected
             # (LGBM multiclass crashes if num_class doesn't match actual classes)
@@ -518,9 +558,12 @@ class EnsembleTrainer:
                 logger.warning(f"Skipping {name}: only {n_classes} classes in data (need 3 for multiclass). "
                               f"Ensemble will use remaining models.")
                 continue
-            
+
             try:
-                model.fit(X_scaled, y_mapped)
+                fit_kwargs = {}
+                if sample_weights_full is not None and _supports_sample_weight(name):
+                    fit_kwargs['sample_weight'] = sample_weights_full
+                model.fit(X_scaled, y_mapped, **fit_kwargs)
             except Exception as e:
                 logger.warning(f"Full training failed for {name}: {e}. Skipping model.")
                 continue
@@ -548,12 +591,59 @@ class EnsembleTrainer:
         # Note: Use n_jobs=1 for VotingClassifier to avoid joblib worker issues on Windows
         # The individual models already use parallel processing internally
         estimators = [(name, model) for name, model in self.models.items()]
-        self.models['ensemble'] = VotingClassifier(
+        ensemble_raw = VotingClassifier(
             estimators=estimators,
             voting='soft',
             n_jobs=1  # Avoid parallel to prevent joblib worker warnings
         )
-        self.models['ensemble'].fit(X_scaled, y_mapped)
+        # Fit ensemble (with sample weights when supported)
+        try:
+            if sample_weights_full is not None:
+                ensemble_raw.fit(X_scaled, y_mapped, sample_weight=sample_weights_full)
+            else:
+                ensemble_raw.fit(X_scaled, y_mapped)
+        except Exception:
+            ensemble_raw.fit(X_scaled, y_mapped)
+
+        # ========== PROBABILITY CALIBRATION ==========
+        # Calibrates predicted probabilities so e.g. 80% confidence ≈ 80% real win-rate.
+        # Uses a chronological holdout (last N% of data) to avoid time-series leakage.
+        # Falls back to the raw ensemble if calibration fails or is disabled.
+        self.models['ensemble'] = ensemble_raw
+        if getattr(_settings, 'ENABLE_PROBABILITY_CALIBRATION', True):
+            try:
+                from sklearn.calibration import CalibratedClassifierCV
+                holdout_frac = float(getattr(_settings, 'CALIBRATION_HOLDOUT_FRACTION', 0.15))
+                holdout_frac = min(max(holdout_frac, 0.05), 0.30)
+                split = int(len(X_scaled) * (1.0 - holdout_frac))
+                X_fit, X_cal = X_scaled[:split], X_scaled[split:]
+                y_fit, y_cal = y_mapped[:split], y_mapped[split:]
+
+                # Need ≥2 classes & enough samples in calibration slice
+                if len(X_cal) >= 30 and len(np.unique(y_cal)) >= 2 and len(np.unique(y_fit)) >= 2:
+                    # Re-fit a fresh ensemble on the fitting slice only
+                    fit_estimators = [(n, type(m)(**m.get_params()) if hasattr(m, 'get_params') else m)
+                                      for n, m in self.models.items() if n != 'ensemble']
+                    ensemble_for_cal = VotingClassifier(estimators=fit_estimators, voting='soft', n_jobs=1)
+                    sw_fit = sample_weights_full[:split] if sample_weights_full is not None else None
+                    try:
+                        if sw_fit is not None:
+                            ensemble_for_cal.fit(X_fit, y_fit, sample_weight=sw_fit)
+                        else:
+                            ensemble_for_cal.fit(X_fit, y_fit)
+                    except Exception:
+                        ensemble_for_cal.fit(X_fit, y_fit)
+
+                    method = 'isotonic' if len(X_cal) >= 100 else 'sigmoid'
+                    calibrated = CalibratedClassifierCV(ensemble_for_cal, method=method, cv='prefit')
+                    calibrated.fit(X_cal, y_cal)
+                    self.models['ensemble'] = calibrated
+                    logger.info(f"✅ Probability calibration applied (method={method}, "
+                                f"holdout={len(X_cal)} samples)")
+                else:
+                    logger.info("⚠️ Skipping calibration: insufficient holdout samples or class diversity")
+            except Exception as e:
+                logger.warning(f"Calibration failed, using uncalibrated ensemble: {e}")
         
         # Ensemble metrics
         ensemble_preds = self.models['ensemble'].predict(X_scaled)
@@ -815,28 +905,144 @@ class EnsembleTrainer:
         Uses DYNAMIC thresholds from config, ignoring stored model_quality flag
         so threshold changes take effect immediately without retraining.
         """
+        status = self.get_reliability_status()
+        return status['status'] in ('reliable', 'probationary')
+
+    def is_probationary(self) -> bool:
+        """True if the model is currently allowed to trade ONLY in probationary
+        mode (i.e. it doesn't fully meet reliability criteria but is good enough
+        to test live with reduced position size)."""
+        return self.get_reliability_status()['status'] == 'probationary'
+
+    def get_reliability_status(self) -> Dict[str, Any]:
+        """Detailed reliability assessment.
+
+        Returns a dict with:
+            status:  'reliable' | 'probationary' | 'blocked'
+            reason:  short human-readable explanation
+            blockers: list of strings, why it's blocked (only for 'blocked')
+            cv_accuracy, executed_trades, realistic_wr, wilson_wr, avg_pnl_r
+        """
         from app.config import get_settings
         settings = get_settings()
-        min_cv_accuracy = getattr(settings, 'MIN_CV_ACCURACY', 0.35)
-        min_realistic_wr = getattr(settings, 'MIN_REALISTIC_WIN_RATE', 0.45)
-        
-        # Check CV accuracy dynamically (ignore stored model_quality flag)
+        min_cv_accuracy = float(getattr(settings, 'MIN_CV_ACCURACY', 0.35))
+        min_realistic_wr = float(getattr(settings, 'MIN_REALISTIC_WIN_RATE', 0.45))
+        min_bt_trades = int(getattr(settings, 'MIN_BACKTEST_TRADES', 20))
+        use_wilson = bool(getattr(settings, 'USE_WILSON_LOWER_BOUND', True))
+        prob_enabled = bool(getattr(settings, 'ENABLE_PROBATIONARY_MODE', True))
+        prob_min_cv = float(getattr(settings, 'PROBATIONARY_MIN_CV_ACCURACY', 0.50))
+        prob_allow_negpnl = bool(getattr(settings, 'PROBATIONARY_ALLOW_NEGATIVE_PNL', False))
+
         avg_cv = self.get_average_cv_accuracy()
+        result: Dict[str, Any] = {
+            'status': 'blocked',
+            'reason': '',
+            'blockers': [],
+            'cv_accuracy': float(avg_cv),
+            'executed_trades': 0,
+            'realistic_wr': 0.0,
+            'wilson_wr': 0.0,
+            'avg_pnl_r': 0.0,
+        }
+
+        # Hard fail: low CV accuracy (model itself is bad)
         if avg_cv < min_cv_accuracy:
-            return False
-        
-        # REQUIRE backtest data before allowing signals (safety-first)
+            result['blockers'].append(f"CV accuracy {avg_cv:.1%} < {min_cv_accuracy:.1%}")
+            result['reason'] = result['blockers'][0]
+            return result
+
+        # Hard fail: no backtest at all (cannot evaluate)
         if not self.backtest_results:
-            logger.warning("Model has no backtest data - blocking signals until backtest completes")
-            return False
-        
-        # Check realistic win rate from backtest
-        trading_sim = self.backtest_results.get('trading_simulation', {})
-        realistic_wr = trading_sim.get('realistic_win_rate', 0)
-        if realistic_wr > 0 and realistic_wr < min_realistic_wr:
-            return False
-        
-        return True
+            result['blockers'].append("no backtest data")
+            result['reason'] = "no backtest data"
+            return result
+
+        trading_sim = self.backtest_results.get('trading_simulation', {}) or {}
+        executed = int(trading_sim.get('executed_trades', 0) or 0)
+        realistic_wr = float(trading_sim.get('realistic_win_rate', 0) or 0)
+        realistic_wins = float(trading_sim.get('realistic_wins', 0) or 0)
+        avg_pnl_r = float(trading_sim.get('avg_pnl_r', 0) or 0)
+        wilson_wr = float(trading_sim.get('wilson_lower_wr', 0) or 0)
+        wf = trading_sim.get('walk_forward', {}) or {}
+        recent_wr = wf.get('recent_window_wr')
+
+        result.update({
+            'executed_trades': executed,
+            'realistic_wr': realistic_wr,
+            'avg_pnl_r': avg_pnl_r,
+            'wilson_wr': wilson_wr,
+        })
+
+        soft_blockers: List[str] = []  # Issues that probation can override
+
+        # Issue 1: zero trades = no live evidence
+        if executed == 0:
+            soft_blockers.append("0 backtest trades")
+
+        # Issue 2: net-negative PnL (model is unprofitable)
+        if executed > 0 and avg_pnl_r <= 0:
+            soft_blockers.append(f"avg PnL {avg_pnl_r:+.3f}R")
+
+        # Issue 3: small sample, Wilson lower bound below threshold
+        if executed > 0 and use_wilson and executed < min_bt_trades:
+            if wilson_wr > 0 and wilson_wr < min_realistic_wr:
+                soft_blockers.append(
+                    f"small sample ({executed}<{min_bt_trades}) Wilson WR {wilson_wr:.1%}<{min_realistic_wr:.1%}"
+                )
+        elif executed >= min_bt_trades:
+            # Sufficient sample: hard check on point estimate
+            if realistic_wr > 0 and realistic_wr < min_realistic_wr:
+                # This is a HARD blocker (we have enough data and it's bad)
+                result['blockers'].append(f"WR {realistic_wr:.1%}<{min_realistic_wr:.1%} (n={executed})")
+                result['reason'] = result['blockers'][0]
+                return result
+
+        # Issue 4: walk-forward instability
+        if recent_wr is not None and wf.get('recent_window_trades', 0) >= 5:
+            if recent_wr < realistic_wr * 0.70:
+                # This is a HARD blocker (regime change detected)
+                msg = f"WF instability: recent {recent_wr:.1%} vs overall {realistic_wr:.1%} (>30% drop)"
+                result['blockers'].append(msg)
+                result['reason'] = msg
+                return result
+
+        # No issues at all → fully reliable
+        if not soft_blockers:
+            result['status'] = 'reliable'
+            result['reason'] = (
+                f"CV {avg_cv:.1%}, WR {realistic_wr:.1%}, n={executed}, avg {avg_pnl_r:+.3f}R"
+            )
+            return result
+
+        # Has soft issues → check if probation can rescue it
+        if not prob_enabled:
+            result['blockers'].extend(soft_blockers)
+            result['reason'] = "; ".join(soft_blockers)
+            return result
+
+        if avg_cv < prob_min_cv:
+            result['blockers'].extend(soft_blockers)
+            result['blockers'].append(f"CV {avg_cv:.1%} < probation min {prob_min_cv:.1%}")
+            result['reason'] = (
+                f"soft blockers ({'; '.join(soft_blockers)}) but CV {avg_cv:.1%} too low for probation"
+            )
+            return result
+
+        # If avg PnL is negative AND we don't allow negative-PnL probation, hard fail
+        if executed > 0 and avg_pnl_r <= 0 and not prob_allow_negpnl:
+            result['blockers'].extend(soft_blockers)
+            result['reason'] = (
+                f"net-negative PnL ({avg_pnl_r:+.3f}R) not allowed in probation"
+            )
+            return result
+
+        # Eligible for probation
+        result['status'] = 'probationary'
+        result['reason'] = (
+            f"PROBATION: CV {avg_cv:.1%} ≥ {prob_min_cv:.1%} but {'; '.join(soft_blockers)} "
+            f"→ trade allowed with reduced lot"
+        )
+        return result
     
     def _get_backtest_bars(self, timeframe: str) -> int:
         """Get number of bars to use for backtesting based on timeframe settings"""
@@ -945,29 +1151,43 @@ class EnsembleTrainer:
             return False, f"MTF FAIL ({agreements}/{total_with_opinion} need {needed})"
 
     def backtest(self, df: pd.DataFrame, test_size: float = 0.2, timeframe: str = 'H1', 
-                 min_confidence: float = 0.70, pair: str = None, disable_filters: bool = False) -> Dict[str, Any]:
+                 min_confidence: float = None, pair: str = None, disable_filters: bool = False) -> Dict[str, Any]:
         """
         Perform REALISTIC backtesting on held-out test data
         
         This backtest now:
         1. Uses correct threshold per timeframe (matching training)
         2. Simulates actual SL/TP hit rates based on price movement
-        3. Accounts for slippage and realistic exit conditions
+        3. Accounts for slippage, spread cost and realistic exit conditions
         4. Uses timeframe-appropriate backtest period (not too long)
+        5. Runs walk-forward stability check (split test into N windows)
         
         Args:
             df: DataFrame with OHLCV data
             test_size: Fraction of data to use for testing (ignored, uses BACKTEST_DAYS_* instead)
             timeframe: Timeframe for correct parameter selection
-            min_confidence: Minimum confidence to execute a trade
+            min_confidence: Minimum confidence to execute a trade.
+                If None, read from settings (per-TF MIN_CONFIDENCE) so backtest
+                threshold matches what live signal generator actually uses.
             
         Returns:
             Backtest results with realistic metrics
         """
         from .features import prepare_training_data
+        from ..config import get_settings as _get_settings_local
         
         if not self.models:
             return {'error': 'No models loaded'}
+
+        # Resolve min_confidence from settings if not provided so backtest matches
+        # the live generator's per-timeframe threshold (D1 is slightly lower).
+        _settings_for_conf = _get_settings_local()
+        if min_confidence is None:
+            base_conf = float(getattr(_settings_for_conf, 'MIN_CONFIDENCE', 0.70))
+            if timeframe == 'D1':
+                min_confidence = max(base_conf - 0.05, 0.60)
+            else:
+                min_confidence = base_conf
         
         # Get timeframe-specific parameters (MUST match training!)
         n_bars, threshold = self._get_timeframe_params(timeframe)
@@ -1194,6 +1414,22 @@ class EnsembleTrainer:
         sl_hits = 0
         tp_hits = 0
         total_pnl_r = 0.0  # Track total P&L in R-multiples
+        executed_trade_count = 0  # Integer count of completed simulations (for accurate trades counter)
+        trade_log = []  # Per-trade outcomes for walk-forward analysis
+        # Cost model (spread + slippage). Used to subtract a realistic broker
+        # cost in R-multiples from each trade's PnL so backtest reflects net
+        # results after costs (not just raw price action).
+        if pair and 'JPY' in pair.upper():
+            spread_pips = float(getattr(settings, 'BACKTEST_SPREAD_PIPS_JPY', 1.8))
+        elif pair and pair.upper() == 'XAUUSD':
+            spread_pips = float(getattr(settings, 'BACKTEST_SPREAD_PIPS_GOLD', 3.5))
+        else:
+            spread_pips = float(getattr(settings, 'BACKTEST_SPREAD_PIPS_DEFAULT', 1.5))
+        slippage_pips = float(getattr(settings, 'BACKTEST_SLIPPAGE_PIPS', 0.5))
+        # Round-trip cost in price units = spread (paid once at exit) + 2x slippage (entry+exit)
+        # Pip value computed below per-trade; cost_in_R derived per trade from risk size
+        cost_pips_total = spread_pips + 2.0 * slippage_pips
+        use_next_bar = bool(getattr(settings, 'BACKTEST_USE_NEXT_BAR_OPEN', True))
         
         # Get filter settings (matching generator.py)
         # If disable_filters is True (debug mode), skip all filters
@@ -1371,10 +1607,16 @@ class EnsembleTrainer:
                                     filtered_by_bb += 1
                                     continue
                     
-                    # Entry price
-                    entry = df['close'].iloc[pos]
+                    # Entry price - use NEXT BAR OPEN to mimic real execution
+                    # (signal generated at close of bar `pos`, order fills at open of bar pos+1)
+                    if use_next_bar and (pos + 1) < len(df):
+                        entry = df['open'].iloc[pos + 1]
+                        sim_start_offset = 2  # Start checking SL/TP from bar pos+2 (after entry)
+                    else:
+                        entry = df['close'].iloc[pos]
+                        sim_start_offset = 1
                     
-                    # Calculate ATR at entry
+                    # Calculate ATR at entry (use bar where signal was generated)
                     atr = df['atr'].iloc[pos] if 'atr' in df.columns and not pd.isna(df['atr'].iloc[pos]) else entry * 0.001
                     
                     # ========== SL CAP (matching generator.py) ==========
@@ -1440,7 +1682,7 @@ class EnsembleTrainer:
                     trade_pnl_r = 0.0  # P&L in R-multiples for this trade
                     hit_result = None
                     
-                    for future_bar in range(1, min(max_hold_bars + 1, len(df) - pos)):
+                    for future_bar in range(sim_start_offset, min(max_hold_bars + sim_start_offset, len(df) - pos)):
                         future_pos = pos + future_bar
                         bar_high = df['high'].iloc[future_pos]
                         bar_low = df['low'].iloc[future_pos]
@@ -1550,7 +1792,18 @@ class EnsembleTrainer:
                                 realistic_losses += 0.7
                         realistic_expired += 1
                     
+                    # ===== Apply realistic broker cost (spread + slippage) =====
+                    cost_price = cost_pips_total * pip_val
+                    cost_r = (cost_price / risk) if risk > 0 else 0.0
+                    trade_pnl_r -= cost_r
+
                     total_pnl_r += trade_pnl_r
+                    executed_trade_count += 1
+                    trade_log.append({
+                        'pos': int(pos),
+                        'pnl_r': float(trade_pnl_r),
+                        'is_win': bool(trade_pnl_r > 0),
+                    })
                         
                 except Exception as e:
                     logger.debug(f"Backtest simulation error at {idx}: {e}")
@@ -1586,9 +1839,60 @@ class EnsembleTrainer:
             buy_wins = int(((tradeable_preds == 2) & (tradeable_actual == 2)).sum())
             sell_wins = int(((tradeable_preds == 0) & (tradeable_actual == 0)).sum())
             
-            # Count actually executed trades (after filters)
-            executed_trades = int(realistic_wins + realistic_losses)
-            
+            # Count actually executed trades (after filters) - integer count of completed sims
+            # NOTE: previously this used int(realistic_wins + realistic_losses) which could
+            # exceed total_signals due to fractional partial-win accounting (e.g. 0.5 + 0.7).
+            executed_trades = executed_trade_count
+            # Cap at total_signals as a defensive sanity bound
+            if executed_trades > total_signals:
+                executed_trades = total_signals
+
+            # Wilson 95% lower bound on the realistic win rate (conservative estimate
+            # for small samples; e.g. 2 wins out of 2 -> ~34% lower bound, not 100%).
+            wilson_wr = _wilson_lower_bound(realistic_wins, total_simulated) if total_simulated > 0 else 0.0
+
+            # ===== Walk-forward stability check =====
+            # Split completed trades into N chronological windows and compute
+            # WR per window. Reject "lucky single-regime" wins by checking
+            # that the most-recent window doesn't collapse vs overall.
+            wf_windows = max(2, int(getattr(settings, 'BACKTEST_WALK_FORWARD_WINDOWS', 3)))
+            walk_forward = {
+                'windows': wf_windows,
+                'window_wrs': [],
+                'window_trades': [],
+                'window_pnl_r': [],
+                'recent_window_wr': None,
+                'recent_window_trades': 0,
+                'wr_min': None,
+                'wr_max': None,
+                'wr_consistency': None,  # 1.0 = identical across windows; 0 = max divergence
+            }
+            if trade_log:
+                # Sort by chronological position (already in order, but defensive)
+                sorted_trades = sorted(trade_log, key=lambda t: t['pos'])
+                n = len(sorted_trades)
+                if n >= wf_windows:
+                    chunk_size = max(1, n // wf_windows)
+                    for w in range(wf_windows):
+                        start = w * chunk_size
+                        end = (w + 1) * chunk_size if w < wf_windows - 1 else n
+                        chunk = sorted_trades[start:end]
+                        if not chunk:
+                            continue
+                        chunk_wins = sum(1 for t in chunk if t['is_win'])
+                        chunk_wr = chunk_wins / len(chunk)
+                        chunk_pnl = sum(t['pnl_r'] for t in chunk)
+                        walk_forward['window_wrs'].append(round(chunk_wr, 4))
+                        walk_forward['window_trades'].append(len(chunk))
+                        walk_forward['window_pnl_r'].append(round(chunk_pnl, 3))
+                    if walk_forward['window_wrs']:
+                        walk_forward['recent_window_wr'] = walk_forward['window_wrs'][-1]
+                        walk_forward['recent_window_trades'] = walk_forward['window_trades'][-1]
+                        walk_forward['wr_min'] = min(walk_forward['window_wrs'])
+                        walk_forward['wr_max'] = max(walk_forward['window_wrs'])
+                        spread_wr = walk_forward['wr_max'] - walk_forward['wr_min']
+                        walk_forward['wr_consistency'] = round(max(0.0, 1.0 - spread_wr), 3)
+
             trading_simulation = {
                 'total_signals': total_signals,
                 'signals_skipped': int(len(preds) - total_signals),
@@ -1605,6 +1909,10 @@ class EnsembleTrainer:
                 'tp_r_multiples': tp_r_multiples,
                 'trailing_pips': base_trailing_pips,
                 
+                # Cost model used (transparency)
+                'spread_pips': spread_pips,
+                'slippage_pips': slippage_pips,
+                
                 # Old metrics (direction only)
                 'trading_accuracy': trading_accuracy,
                 'win_rate': win_rate,
@@ -1613,12 +1921,17 @@ class EnsembleTrainer:
                 'realistic_win_rate': realistic_win_rate,
                 'realistic_wins': realistic_wins,
                 'realistic_losses': realistic_losses,
+                'wilson_lower_wr': round(float(wilson_wr), 4),
+                'sufficient_sample': bool(executed_trades >= int(getattr(settings, 'MIN_BACKTEST_TRADES', 20))),
                 'tp_hits': tp_hits,
                 'sl_hits': sl_hits,
                 'expired_trades': realistic_expired,
                 'total_pnl_r': round(float(total_pnl_r), 2),
                 'avg_pnl_r': round(float(total_pnl_r / executed_trades), 3) if executed_trades > 0 else 0,
-                
+
+                # Walk-forward stability metrics
+                'walk_forward': walk_forward,
+
                 'avg_confidence': avg_trade_confidence,
                 'buy_signals': buy_signals,
                 'buy_wins': buy_wins,
@@ -1643,16 +1956,31 @@ class EnsembleTrainer:
                 'strategy_mode': strategy_mode,
                 'tp_r_multiples': tp_r_multiples,
                 'trailing_pips': base_trailing_pips,
+                'spread_pips': spread_pips,
+                'slippage_pips': slippage_pips,
                 'trading_accuracy': 0,
                 'win_rate': 0,
                 'realistic_win_rate': 0,
                 'realistic_wins': 0,
                 'realistic_losses': 0,
+                'wilson_lower_wr': 0,
+                'sufficient_sample': False,
                 'tp_hits': 0,
                 'sl_hits': 0,
                 'expired_trades': 0,
                 'total_pnl_r': 0,
                 'avg_pnl_r': 0,
+                'walk_forward': {
+                    'windows': int(getattr(settings, 'BACKTEST_WALK_FORWARD_WINDOWS', 3)),
+                    'window_wrs': [],
+                    'window_trades': [],
+                    'window_pnl_r': [],
+                    'recent_window_wr': None,
+                    'recent_window_trades': 0,
+                    'wr_min': None,
+                    'wr_max': None,
+                    'wr_consistency': None,
+                },
                 'avg_confidence': 0,
                 'buy_signals': 0,
                 'buy_wins': 0,
@@ -1704,14 +2032,21 @@ class EnsembleTrainer:
         win_rate_str = f"{realistic_wr:.1%}" if total_executed > 0 else "N/A"
         pnl_r = trading_simulation.get('total_pnl_r', 0)
         avg_r = trading_simulation.get('avg_pnl_r', 0)
+        wilson = trading_simulation.get('wilson_lower_wr', 0)
+        wf = trading_simulation.get('walk_forward', {}) or {}
+        wf_str = ""
+        if wf.get('window_wrs'):
+            wrs = wf['window_wrs']
+            wf_str = f", WF=[{','.join(f'{w:.0%}' for w in wrs)}] (consistency={wf.get('wr_consistency')})"
+        sample_warn = "" if trading_simulation.get('sufficient_sample') else f" ⚠ small sample (Wilson WR={wilson:.1%})"
         
         logger.info(f"Backtest complete for {timeframe} [{strategy_mode}]: "
                    f"Signals={trading_simulation['total_signals']}, "
                    f"Filtered(ADX:{filtered_adx}, Trend:{filtered_trend}, MTF:{filtered_mtf}), "
                    f"Executed={executed}, "
-                   f"Win Rate={win_rate_str} "
+                   f"Win Rate={win_rate_str}{sample_warn} "
                    f"(TP:{tp_h}, SL:{sl_h}, Expired:{exp}), "
-                   f"P&L={pnl_r:+.1f}R (avg {avg_r:+.3f}R/trade)")
+                   f"P&L={pnl_r:+.1f}R (avg {avg_r:+.3f}R/trade){wf_str}")
         
         return self.backtest_results
     

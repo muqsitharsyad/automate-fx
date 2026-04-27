@@ -16,6 +16,8 @@ from ..schemas import (
 from ..data.fetcher import data_fetcher
 from ..indicators.technical import compute_all_indicators, TechnicalIndicators
 from ..ml.trainer import get_trainer
+# Note: live_performance is imported lazily inside generate_signal() to avoid
+# the circular import path: signals.generator → monitor.__init__ → monitor.monitor → signals.generator
 
 # Lazy import to avoid circular dependency
 def _get_mt5_trader():
@@ -202,10 +204,12 @@ class SignalGenerator:
         """
         # Use MIN_CONFIDENCE from .env as the base (user controlled)
         base_confidence = self.settings.MIN_CONFIDENCE  # From .env (default 0.70)
-        
+        max_confidence = getattr(self.settings, 'MAX_CONFIDENCE', 1.0)  # Sweet-spot upper cap
+
         params = {
             'H1': {
                 'min_confidence': base_confidence,  # From .env
+                'max_confidence': max_confidence,
                 'min_adx': 12,           # Lowered from 15 - many pairs consolidating
                 'min_market_health': 35, # Lowered - use as soft filter
                 'max_hold_candles': 24,  # 24 hours
@@ -213,6 +217,7 @@ class SignalGenerator:
             },
             'H4': {
                 'min_confidence': base_confidence,  # From .env
+                'max_confidence': max_confidence,
                 'min_adx': 12,           # Lowered from 15 - catch semi-ranging
                 'min_market_health': 35, # Lowered from 45
                 'max_hold_candles': 18,  # 72 hours (18 x 4h)
@@ -220,6 +225,7 @@ class SignalGenerator:
             },
             'D1': {
                 'min_confidence': max(base_confidence - 0.05, 0.60),  # Slightly lower for D1
+                'max_confidence': max_confidence,
                 'min_adx': 10,           # Lowered from 12 - daily often ranges
                 'min_market_health': 30, # Lowered - D1 more reliable
                 'max_hold_candles': 5,   # 5 days
@@ -627,24 +633,46 @@ class SignalGenerator:
             'strategy_mode': strategy_mode
         }
     
-    def _calculate_position_size(self, entry: float, stop_loss: float, pair: str) -> float:
+    def _calculate_position_size(
+        self,
+        entry: float,
+        stop_loss: float,
+        pair: str,
+        confidence: Optional[float] = None,
+        is_probationary: bool = False,
+        live_perf_multiplier: float = 1.0,
+    ) -> float:
         """Calculate position size based on risk
-        
+
         Risk per trade is adaptive based on strategy mode:
         - AGGRESSIVE: Higher risk (1.5-2%) for faster compounding
         - HYBRID: Medium risk (1.2-1.5%) balanced
         - PRO_TRADER: Lower risk (1%) to protect capital
-        
+
+        Confidence-based scaling (when ``confidence`` is provided):
+        - In sweet spot (LOT_SWEET_SPOT_MIN..MAX): apply LOT_SWEET_SPOT_MULTIPLIER
+        - Below sweet spot but above MIN_CONFIDENCE: apply LOT_LOW_CONFIDENCE_MULTIPLIER
+        - Above sweet spot: still allowed here (filter happens upstream), use 1.0x
+
         Supports Standard Cent accounts:
         - Cent lot = 1,000 units (vs 100,000 on Standard)
         - pip_usd_per_lot is 1/100 of Standard for forex pairs
         - Produces larger lot numbers → enables partial close!
-        
+
+        If ENABLE_DYNAMIC_LOT_SIZING is False, returns the configured fixed
+        MT5_LOT_SIZE directly without risk-based calculation.
+
         Uses MT5 actual balance if connected, otherwise falls back to ACCOUNT_SIZE from .env
         Final lot size will be validated against margin at execution time.
         """
         if stop_loss is None:
             return 0.01  # Return minimum lot if no SL
+
+        # Honor explicit fixed-lot mode
+        if not getattr(self.settings, 'ENABLE_DYNAMIC_LOT_SIZING', True):
+            fixed_lot = getattr(self.settings, 'MT5_LOT_SIZE', 0.01)
+            logger.info(f"[{pair}] Dynamic lot disabled - using fixed MT5_LOT_SIZE={fixed_lot}")
+            return float(fixed_lot)
         
         is_cent = getattr(self.settings, 'MT5_CENT_ACCOUNT', False)
         
@@ -691,8 +719,49 @@ class SignalGenerator:
         else:  # PRO_TRADER
             # Conservative risk to protect capital
             risk_per_trade = min(base_risk, 0.01)  # Max 1%
-        
-        risk_amount = account_size * risk_per_trade
+
+        # ====== CONFIDENCE-BASED RISK SCALING ======
+        # Scale the *risk amount* (not lot directly) so position-size formula
+        # remains internally consistent with caps & cent-account math.
+        confidence_mult = 1.0
+        if confidence is not None:
+            sweet_min = getattr(self.settings, 'LOT_SWEET_SPOT_MIN', 0.75)
+            sweet_max = getattr(self.settings, 'LOT_SWEET_SPOT_MAX', 0.80)
+            sweet_mult = getattr(self.settings, 'LOT_SWEET_SPOT_MULTIPLIER', 1.5)
+            low_mult = getattr(self.settings, 'LOT_LOW_CONFIDENCE_MULTIPLIER', 0.7)
+            if sweet_min <= confidence <= sweet_max:
+                confidence_mult = float(sweet_mult)
+            elif confidence < sweet_min:
+                confidence_mult = float(low_mult)
+            # else: above sweet_max - keep 1.0x (the upstream MAX_CONFIDENCE filter
+            # already blocks signals > MAX_CONFIDENCE, so anything reaching here is fine)
+            if confidence_mult != 1.0:
+                logger.info(f"[{pair}] Confidence {confidence:.1%} → lot multiplier {confidence_mult}x")
+
+        # ====== PROBATIONARY MODE: REDUCE LOT ======
+        # Models with insufficient backtest evidence (0 trades, small sample) are
+        # allowed to trade live with REDUCED size so we can collect real-world
+        # data without risking full position. Multiplier stacks with confidence.
+        prob_mult = 1.0
+        if is_probationary:
+            prob_mult = float(getattr(self.settings, 'PROBATIONARY_LOT_MULTIPLIER', 0.5))
+            logger.warning(
+                f"[{pair}] ⚗️ PROBATION mode → lot multiplier {prob_mult}x "
+                f"(model lacks sufficient backtest evidence)"
+            )
+
+        # ====== LIVE PERFORMANCE: AUTO THROTTLE ======
+        # Stacks multiplicatively. e.g. probation 0.5 × live throttle 0.7 = 0.35
+        live_mult = float(live_perf_multiplier) if live_perf_multiplier is not None else 1.0
+        if live_mult <= 0:
+            logger.warning(f"[{pair}] Live performance multiplier is 0 — skipping trade")
+            return 0.0
+        if live_mult != 1.0:
+            logger.warning(
+                f"[{pair}] 📉 LIVE PERF throttle → lot multiplier {live_mult:.0%}"
+            )
+
+        risk_amount = account_size * risk_per_trade * confidence_mult * prob_mult * live_mult
         
         distance = abs(entry - stop_loss)
         if distance <= 0:
@@ -1071,19 +1140,55 @@ class SignalGenerator:
         
         # ========== MODEL RELIABILITY CHECK ==========
         # Block signals from unreliable models (low CV accuracy or no backtest)
-        if not trainer.is_model_reliable():
-            avg_cv = trainer.get_average_cv_accuracy()
-            has_bt = bool(trainer.backtest_results)
-            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - Model UNRELIABLE (CV acc: {avg_cv:.1%}, backtest: {'yes' if has_bt else 'NO'})")
+        reliability_status = trainer.get_reliability_status()
+        rel_state = reliability_status.get('status', 'blocked')
+        if rel_state == 'blocked':
+            avg_cv = reliability_status.get('cv_accuracy', 0)
+            reason = reliability_status.get('reason', 'unreliable')
+            logger.warning(
+                f"🚫 {pair} {timeframe} BLOCKED - {reason} "
+                f"(CV {avg_cv:.1%}, n={reliability_status.get('executed_trades', 0)})"
+            )
             return None
-        
+
+        is_probation = (rel_state == 'probationary')
+        if is_probation:
+            logger.warning(
+                f"⚗️ {pair} {timeframe} PROBATION - {reliability_status.get('reason', '')} "
+                f"(reduced lot will be applied)"
+            )
+
+        # ========== LAYER 4: LIVE PERFORMANCE FEEDBACK ==========
+        # Compare REAL recent live trades vs backtest expectation. Block or
+        # throttle models that are failing in production, even if backtest looks fine.
+        from ..monitor.live_performance import evaluate_live_performance  # lazy import
+        backtest_wr_for_live = float(reliability_status.get('realistic_wr', 0) or 0)
+        live_perf = evaluate_live_performance(pair, timeframe, backtest_wr_for_live)
+        live_lot_mult = float(live_perf.get('lot_multiplier', 1.0))
+        if live_perf.get('should_block'):
+            logger.warning(
+                f"🚫 {pair} {timeframe} BLOCKED by LIVE TRACKER - {live_perf.get('reason', '')}"
+            )
+            return None
+        if live_perf.get('applicable') and live_lot_mult < 1.0:
+            logger.warning(
+                f"📉 {pair} {timeframe} LIVE THROTTLE - {live_perf.get('reason', '')} "
+                f"→ lot multiplier {live_lot_mult:.0%}"
+            )
+        elif live_perf.get('applicable'):
+            logger.info(
+                f"✅ {pair} {timeframe} LIVE OK - {live_perf.get('reason', '')}"
+            )
+
         # Check model reliability before generating signal
         model_reliability = trainer.get_reliability_score()
         realistic_wr = model_reliability.get('realistic_win_rate') or 0
         min_wr = tf_params['min_realistic_wr']
-        
+
         # BLOCK model with low realistic win rate (< min_wr threshold)
-        if realistic_wr > 0 and realistic_wr < min_wr:
+        # Skip this check for probationary models — they have insufficient sample
+        # so realistic_wr is unreliable; probation is the controlled experiment.
+        if not is_probation and realistic_wr > 0 and realistic_wr < min_wr:
             logger.warning(f"🚫 {pair} {timeframe} BLOCKED - Low realistic WR: {realistic_wr:.1f}% < {min_wr}%")
             return None  # Block signal generation for unreliable models
         
@@ -1111,7 +1216,19 @@ class SignalGenerator:
         adx = float(indicators['adx'].iloc[-1]) if 'adx' in indicators else 25
         min_adx = tf_params['min_adx']
         min_confidence = tf_params['min_confidence']
+        max_confidence = tf_params.get('max_confidence', 1.0)
         min_market_health = tf_params['min_market_health']
+
+        # ========== CONFIDENCE SWEET-SPOT FILTER ==========
+        # Skip overconfident signals: empirically (live data) signals with
+        # confidence > MAX_CONFIDENCE produced negative expectancy due to
+        # model overfitting on "obvious" patterns that already exhausted.
+        if prediction in [1, -1] and confidence > max_confidence:
+            logger.warning(
+                f"🚫 {pair} {timeframe} BLOCKED - confidence {confidence:.1%} "
+                f"> sweet-spot cap {max_confidence:.0%} (likely overfit signal)"
+            )
+            return None
         
         # ========== TREND ALIGNMENT CHECK ==========
         # Determine major trend direction from EMA alignment
@@ -1366,7 +1483,10 @@ class SignalGenerator:
         position_size = self._calculate_position_size(
             entry_price,
             sl_tp['stop_loss'],
-            pair
+            pair,
+            confidence=confidence,
+            is_probationary=is_probation,
+            live_perf_multiplier=live_lot_mult,
         )
         
         # Calculate potential profit/loss
@@ -1447,7 +1567,11 @@ class SignalGenerator:
             rationale=rationale,
             created_at=datetime.now(),
             valid_until=valid_until,
-            notified=False
+            notified=False,
+            is_probationary=is_probation,
+            live_perf_ratio=float(live_perf.get('ratio')) if live_perf.get('applicable') else None,
+            live_perf_multiplier=float(live_lot_mult),
+            strategy_mode=sl_tp.get('strategy_mode'),
         )
         
         logger.info(f"Signal generated: {pair} {timeframe} -> {side.value} ({confidence:.2%})")
