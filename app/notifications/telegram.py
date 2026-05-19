@@ -85,10 +85,24 @@ class TelegramNotifier:
             self._connected = False
             return False
     
-    def _format_signal_message(self, signal: Signal) -> str:
-        """Format signal as clean, mobile-friendly Telegram message"""
+    def _format_signal_message(self, signal: Signal, traded: bool = False, skip_reason: Optional[str] = None) -> str:
+        """Format signal as clean, mobile-friendly Telegram message
+
+        Args:
+            signal: The signal to format
+            traded: Whether MT5 executed the trade successfully
+            skip_reason: If not traded, the reason why
+        """
         pair_name = PAIR_NAMES.get(signal.pair, signal.pair)
-        
+
+        # Execution status header
+        if traded:
+            exec_status = "✅ EXECUTED"
+        elif skip_reason:
+            exec_status = f"⚠️ SKIPPED: {skip_reason}"
+        else:
+            exec_status = "📡 SIGNAL ONLY"
+
         # Direction
         if signal.side == SignalSide.LONG:
             direction = "🟢 BUY"
@@ -113,8 +127,15 @@ class TelegramNotifier:
         decimals = 3 if 'JPY' in signal.pair else 5
         if signal.pair in ['XAUUSD', 'XAGUSD']:
             decimals = 2
-        
+
+        # Use MT5 executed price if available (otherwise signal entry)
+        executed_price = getattr(signal, 'mt5_executed_price', None)
         entry = f"{signal.entry_price:.{decimals}f}"
+        if traded and executed_price:
+            entry_actual = f"{executed_price:.{decimals}f}"
+            entry_display = f"{entry_actual} _(signal: {entry})_" if abs(executed_price - signal.entry_price) > (10 ** -decimals) else entry_actual
+        else:
+            entry_display = entry
         entry_min = f"{signal.entry_zone_min:.{decimals}f}" if signal.entry_zone_min else entry
         entry_max = f"{signal.entry_zone_max:.{decimals}f}" if signal.entry_zone_max else entry
         sl = f"{signal.stop_loss:.{decimals}f}" if signal.stop_loss else "-"
@@ -178,9 +199,10 @@ class TelegramNotifier:
         # Build clean message
         message = f"""
 {direction} *{pair_name}* | {signal.timeframe} | {tf_type}
+{exec_status}
 ━━━━━━━━━━━━━━━━━━━━
 
-📍 *Entry:* `{entry}`
+📍 *Entry:* `{entry_display}`
    └ Zone: `{entry_min}` - `{entry_max}`
 🛑 *SL:* `{sl}` ({sl_pips:.0f} pips)
 
@@ -262,26 +284,32 @@ _⚠️ Not financial advice_
             logger.error(f"HTTP fallback send error: {e}")
             return False
     
-    async def send_signal(self, signal: Signal) -> bool:
-        """Send signal notification to Telegram"""
+    async def send_signal(self, signal: Signal, traded: bool = False, skip_reason: Optional[str] = None) -> bool:
+        """Send signal notification to Telegram
+
+        Args:
+            signal: The signal to send
+            traded: Whether MT5 executed the trade successfully
+            skip_reason: If not traded, the reason why
+        """
         if not self._connected:
             await self.connect()
-        
+
         if not self._connected:
             logger.warning("Telegram not connected, skipping notification")
             return False
-        
+
         # Only send for actionable signals with good confidence
         if signal.side in [SignalSide.NONE, SignalSide.WAIT]:
             logger.debug(f"Skipping notification for {signal.side.value} signal")
             return False
-        
+
         if signal.confidence < self.settings.MIN_CONFIDENCE:
             logger.debug(f"Skipping notification, confidence {signal.confidence:.2%} below threshold")
             return False
-        
-        message = self._format_signal_message(signal)
-        
+
+        message = self._format_signal_message(signal, traded=traded, skip_reason=skip_reason)
+
         # Use HTTP fallback if needed
         if self._http_fallback:
             success = await self._send_via_http(message)
@@ -299,7 +327,7 @@ _⚠️ Not financial advice_
             except Exception as e:
                 logger.error(f"Unexpected error sending Telegram message: {e}")
                 success = False
-        
+
         if success:
             logger.info(f"Telegram notification sent for {signal.pair} {signal.side.value}")
         return success
@@ -406,8 +434,15 @@ _Min confidence: {confidence:.0%}_
         
         return result
     
-    async def send_tp_hit_notification(self, trade_info: dict, tp_level: int, profit: float, close_price: float) -> bool:
-        """Send notification when Take Profit is hit"""
+    async def send_tp_hit_notification(self, trade_info: dict, tp_level: int, profit: float, close_price: float, partial_closed: bool = True) -> bool:
+        """Send notification when Take Profit is hit
+        
+        Args:
+            partial_closed: If True (default), TP triggered an actual position close (partial or full)
+                            and `profit` is REAL realized P/L. If False, TP price was only TOUCHED
+                            (small-lot scenario where no close happened) and `profit` is the
+                            UNREALIZED floating P/L at the moment of touch — not money in the bank.
+        """
         pair = trade_info.get('pair', 'Unknown')
         pair_name = PAIR_NAMES.get(pair.replace('m', '').upper(), pair)
         side = trade_info.get('side', 'unknown')
@@ -432,18 +467,44 @@ _Min confidence: {confidence:.0%}_
         tp2_status = "✅" if trade_info.get('tp2_hit', False) or tp_level >= 2 else "⏳"
         tp3_status = "✅" if trade_info.get('tp3_hit', False) or tp_level >= 3 else "⏳"
         
-        # Calculate total realized profit
-        # For TP1/TP2 partial close: profit is incremental, add to realized
-        # For TP3 final close: profit is NET from MT5 (already includes all partials)
-        if tp_level == 3:
-            total_realized = profit  # Already NET from MT5
-        else:
-            total_realized = trade_info.get('realized_profit', 0) + profit
-        
         # Pre-format TP values
         tp1_str = f"{tp1:.{decimals}f}" if tp1 else "-"
         tp2_str = f"{tp2:.{decimals}f}" if tp2 else "-"
         tp3_str = f"{tp3:.{decimals}f}" if tp3 else "-"
+        
+        if not partial_closed:
+            # TP level only TOUCHED — no actual close, profit is floating/unrealized.
+            # This avoids misleading the user into thinking $X is locked when it isn't.
+            message = f"""
+👀 *TP{tp_level} TOUCHED* | {pair_name} {timeframe}
+━━━━━━━━━━━━━━━━━━━━
+
+{direction} @ `{entry_price:.{decimals}f}`
+📍 *Touched at:* `{close_price:.{decimals}f}`
+📈 *Floating P/L:* {'+' if profit >= 0 else ''}${profit:.2f} _(not yet realized)_
+
+⚠️ Lot terlalu kecil untuk partial close.
+🛡️ SL akan dipindah ke breakeven, trailing stop aktif.
+Final profit ditentukan saat posisi benar-benar tertutup.
+
+*TP Levels:*
+{tp1_status} TP1: `{tp1_str}`
+{tp2_status} TP2: `{tp2_str}`
+{tp3_status} TP3: `{tp3_str}`
+━━━━━━━━━━━━━━━━━━━━
+"""
+            return await self.send_message(message)
+        
+        # Calculate total realized profit
+        # `realized_profit` in trade_info is updated by _record_partial_close BEFORE this notifier
+        # is called, so it ALREADY includes the current `profit` for partial-close paths.
+        stored_realized = trade_info.get('realized_profit', 0) or 0
+        if tp_level == 3:
+            total_realized = profit  # Full close: profit is NET final from MT5
+        elif stored_realized > 0:
+            total_realized = stored_realized  # Already accumulated by _record_partial_close
+        else:
+            total_realized = profit  # Fallback
         
         message = f"""
 🎯 *TP{tp_level} HIT!* | {pair_name} {timeframe}
@@ -509,7 +570,10 @@ _Min confidence: {confidence:.0%}_
         
         if tp_hits:
             message += f"✅ *TP Hit Before SL:* {', '.join(tp_hits)}\n"
-            message += f"💰 *Partial Profits:* +${realized:.2f}\n"
+            if realized > 0:
+                message += f"💰 *Partial Profits:* +${realized:.2f}\n"
+            else:
+                message += f"🛡️ *BE Protection:* SL moved to entry after TP hit\n"
         
         message += f"""
 {result_emoji} *Net Result:* {result_text}
@@ -571,11 +635,107 @@ _Min confidence: {confidence:.0%}_
         
         return await self.send_message(message)
 
+    async def send_breakeven_notification(self, trade_info: dict, trigger: str = "TP1") -> bool:
+        """Send notification when SL moved to breakeven"""
+        pair = trade_info.get('pair', 'Unknown')
+        pair_name = PAIR_NAMES.get(pair.replace('m', '').upper(), pair)
+        side = trade_info.get('side', 'unknown')
+        entry_price = trade_info.get('entry_price', 0)
+        timeframe = trade_info.get('timeframe', '?')
+
+        direction = "🟢 BUY" if side in ['buy', 'long'] else "🔴 SELL"
+        decimals = 3 if 'JPY' in pair.upper() else 5
+        if 'XAU' in pair.upper() or 'XAG' in pair.upper():
+            decimals = 2
+
+        message = f"""
+🛡️ *BREAKEVEN SET* | {pair_name} {timeframe}
+━━━━━━━━━━━━━━━━━━━━
+
+{direction} @ `{entry_price:.{decimals}f}`
+📍 SL moved to entry after {trigger}
+
+Profit locked — risk removed.
+━━━━━━━━━━━━━━━━━━━━
+"""
+        return await self.send_message(message)
+
+    async def send_drawdown_alert(self, balance: float, peak: float, drawdown_pct: float, in_recovery: bool) -> bool:
+        """Send notification when drawdown mode activates/recover"""
+        if in_recovery:
+            message = f"""
+⚠️ *DRAWDOWN MODE ACTIVE*
+━━━━━━━━━━━━━━━━━━━━
+
+📉 *Peak:* ${peak:.2f}
+💰 *Current:* ${balance:.2f}
+📊 *Drawdown:* {drawdown_pct:.1f}%
+
+Risk reduced to 50% until recovery.
+━━━━━━━━━━━━━━━━━━━━
+"""
+        else:
+            message = f"""
+✅ *DRAWDOWN RECOVERED*
+━━━━━━━━━━━━━━━━━━━━
+
+💰 *Balance:* ${balance:.2f}
+📈 Back to normal risk.
+
+━━━━━━━━━━━━━━━━━━━━
+"""
+        return await self.send_message(message)
+
+    async def send_compounding_tier_change(self, tier: int, growth_pct: float, old_balance: float, new_balance: float) -> bool:
+        """Send notification when compounding tier changes"""
+        if tier > 0:
+            message = f"""
+🚀 *COMPOUNDING TIER {tier}*
+━━━━━━━━━━━━━━━━━━━━
+
+📈 *Growth:* {growth_pct:+.1f}%
+💰 *Balance:* ${new_balance:.2f}
+📊 *Baseline:* ${old_balance:.2f}
+
+Risk bonus applied — position sizes increased.
+━━━━━━━━━━━━━━━━━━━━
+"""
+        else:
+            message = f"""
+🏆 *PROFIT LOCKED*
+━━━━━━━━━━━━━━━━━━━━
+
+📈 New baseline: ${new_balance:.2f}
+Compounding reset — protecting gains.
+
+━━━━━━━━━━━━━━━━━━━━
+"""
+        return await self.send_message(message)
+
+    async def send_system_error(self, component: str, error: str, critical: bool = False) -> bool:
+        """Send system error notification"""
+        icon = "🚨" if critical else "⚠️"
+        timestamp = datetime.now().strftime('%H:%M:%S')
+        severity = "ERROR" if critical else "WARNING"
+        footer = "_Immediate attention required_" if critical else "_Logged for review_"
+        message = f"""
+{icon} *SYSTEM {severity}*
+━━━━━━━━━━━━━━━━━━━━
+
+🔧 *Component:* {component}
+❌ *Error:* `{error[:200]}`
+⏰ {timestamp}
+
+{footer}
+━━━━━━━━━━━━━━━━━━━━
+"""
+        return await self.send_message(message)
+
 
 # Global instance
 telegram_notifier = TelegramNotifier()
 
 
-async def send_signal_notification(signal: Signal) -> bool:
-    """Convenience function to send signal notification"""
-    return await telegram_notifier.send_signal(signal)
+async def send_signal_notification(signal: Signal, traded: bool = False, skip_reason: Optional[str] = None) -> bool:
+    """Send signal notification with execution status"""
+    return await telegram_notifier.send_signal(signal, traded=traded, skip_reason=skip_reason)

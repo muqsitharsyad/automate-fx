@@ -39,7 +39,7 @@ TRADE_HISTORY_FILE = HISTORY_DIR / "trade_history.json"
 
 class MT5Trader:
     """MT5 Auto Trading Handler"""
-    
+
     def __init__(self):
         self.settings = Settings()
         self.connected = False
@@ -48,12 +48,28 @@ class MT5Trader:
         self._position_monitor_task = None
         self._running = False
         self._aged_trade_log_times: Dict[int, datetime] = {}  # Track last log time per ticket
-        
+
         # TP distribution (25%, 35%, 40%) - smaller TP1 close to let more volume run to TP2/TP3
         self.tp_distribution = [0.25, 0.35, 0.40]
-        
+
         # Callback for trade close events (used by monitor for consecutive loss tracking)
         self._on_trade_close_callback = None
+
+    def _get_strategy_mode(self) -> str:
+        """Determine strategy mode from account balance.
+
+        Returns: 'AGGRESSIVE', 'HYBRID', or 'PRO_TRADER'
+        """
+        balance = self.settings.ACCOUNT_SIZE
+        aggressive_threshold = getattr(self.settings, 'AGGRESSIVE_THRESHOLD', 500)
+        pro_trader_threshold = getattr(self.settings, 'PRO_TRADER_THRESHOLD', 1000)
+
+        if balance < aggressive_threshold:
+            return 'AGGRESSIVE'
+        elif balance >= pro_trader_threshold:
+            return 'PRO_TRADER'
+        else:
+            return 'HYBRID'
     
     def set_trade_close_callback(self, callback):
         """Set callback to be called when a trade closes
@@ -259,12 +275,13 @@ class MT5Trader:
         logger.info(f"[{symbol}] Margin check: balance=${balance_display:.2f}"
                     f"{' (cent)' if is_cent else ''}, free_margin={free_margin:.2f}, requested={volume} lots")
         
-        # For small accounts on standard, always start with minimum lot
-        # On cent accounts, balance is in cents so this threshold doesn't apply the same way
+        # NOTE: Do NOT force min_lot here. The generator already computed a
+        # risk-appropriate lot (AGGRESSIVE mode uses ≥3% for accounts < $500).
+        # Forcing min_lot (0.01) was causing ALL trades to skip partial close
+        # (needs ≥ 0.03 lot) and destroying the TP1/TP2/TP3 laddering system.
+        # The margin loop below will reduce volume further if margin is insufficient.
         real_balance = balance / 100.0 if is_cent else balance
-        if not is_cent and real_balance < 500:
-            volume = min_lot
-            logger.info(f"[{symbol}] Small account (${real_balance:.2f}) - using min lot {min_lot}")
+        logger.debug(f"[{symbol}] Account ${real_balance:.2f} - passing calculated volume={volume} lots to margin check")
         
         # Keep reducing volume until we have enough margin or hit minimum
         original_volume = volume
@@ -749,6 +766,8 @@ class MT5Trader:
             "tp2_hit": False,
             "tp3_hit": False,
             "breakeven_set": False,
+            "tp1_profit_locked": False,
+            "max_favorable_price": signal.entry_price,
             "opened_at": datetime.now().isoformat()
         }
         
@@ -899,6 +918,8 @@ class MT5Trader:
             "tp2_hit": False,
             "tp3_hit": False,
             "breakeven_set": False,
+            "tp1_profit_locked": False,
+            "max_favorable_price": actual_entry,
             "opened_at": datetime.now().isoformat()
         }
         
@@ -954,16 +975,31 @@ class MT5Trader:
     def get_existing_position_for_symbol(self, symbol: str) -> Optional[Dict]:
         """Check if there's already an open position for this symbol
         
+        Matches by symbol identity, ignoring broker suffix (e.g. 'm' for cent
+        accounts, '.r' for raw spreads). Only the SUFFIX is stripped — never
+        characters in the middle of the symbol — so 'GBPJPY' won't false-match
+        unrelated symbols.
+
         Returns:
             Position dict if exists, None if no position
         """
+        def _normalize(sym: str) -> str:
+            """Strip common broker suffix (single trailing 'm'/'M' or '.<x>')."""
+            s = (sym or '').upper()
+            # Strip trailing single 'M' suffix (cent account)
+            if len(s) > 6 and s.endswith('M'):
+                s = s[:-1]
+            # Strip dotted suffix like '.R', '.PRO', '.RAW', '#', etc.
+            for sep in ('.', '#', '-', '_'):
+                if sep in s:
+                    s = s.split(sep, 1)[0]
+                    break
+            return s
+
         positions = self.get_open_positions()
-        # Normalize symbol (remove suffixes like 'm')
-        symbol_base = symbol.replace('m', '').replace('M', '').upper()
-        
+        symbol_base = _normalize(symbol)
         for pos in positions:
-            pos_symbol_base = pos['symbol'].replace('m', '').replace('M', '').upper()
-            if pos_symbol_base == symbol_base or pos['symbol'].upper() == symbol.upper():
+            if _normalize(pos.get('symbol', '')) == symbol_base:
                 return pos
         return None
     
@@ -1218,19 +1254,25 @@ class MT5Trader:
                         logger.warning(f"Invalid close_price {close_price}, using SL price {sl_price}")
                         close_price = sl_price if sl_price else entry_price
                     
+                    # Pass actual final_profit (can be POSITIVE if SL was moved to BE/TP1 lock)
+                    # Notification will format sign correctly based on value
                     await telegram_notifier.send_sl_hit_notification(
                         trade_info,
-                        loss=-abs(final_profit),  # Pass as negative
+                        loss=final_profit,  # actual NET, may be positive (BE protection)
                         close_price=close_price if close_price else sl_price
                     )
                 elif close_reason in ("TP1", "TP2", "TP3"):
                     tp_level = int(close_reason[-1])  # Extract 1, 2, or 3
-                    await telegram_notifier.send_tp_hit_notification(
-                        trade_info,
-                        tp_level=tp_level,
-                        profit=final_profit,
-                        close_price=close_price
-                    )
+                    # Skip if already notified by intra-bar TP detector (avoid duplicate)
+                    if trade_info.get(f'tp{tp_level}_notified'):
+                        logger.debug(f"Skipping duplicate TP{tp_level} notification for {ticket}")
+                    else:
+                        await telegram_notifier.send_tp_hit_notification(
+                            trade_info,
+                            tp_level=tp_level,
+                            profit=final_profit,
+                            close_price=close_price
+                        )
                 else:
                     await telegram_notifier.send_trade_closed_notification(
                         trade_info,
@@ -1576,8 +1618,8 @@ class MT5Trader:
                 try:
                     with open(TRADE_HISTORY_FILE, 'r', encoding='utf-8-sig') as f:
                         history = json.load(f)
-                except:
-                    pass
+                except (json.JSONDecodeError, OSError) as e:
+                    logger.warning(f"Failed to read trade history (will overwrite): {e}")
             
             # Dedup: skip if same ticket already recorded
             if any(h.get("ticket") == ticket for h in history):
@@ -1823,7 +1865,7 @@ class MT5Trader:
         
         try:
             opened_at = datetime.fromisoformat(opened_at_str)
-        except:
+        except (ValueError, TypeError):
             return False
         
         age_hours = (datetime.now() - opened_at).total_seconds() / 3600
@@ -2036,6 +2078,8 @@ class MT5Trader:
                 "tp2_hit": tp2_hit,
                 "tp3_hit": False,
                 "breakeven_set": breakeven_set,
+                "tp1_profit_locked": breakeven_set and tp1_hit,
+                "max_favorable_price": position.price_current,
                 "opened_at": datetime.now().isoformat(),
                 "recovered": True
             }
@@ -2069,6 +2113,7 @@ class MT5Trader:
                         if success:
                             trade_info["tp1_hit"] = True
                             trade_info["tp1_profit"] = profit
+                            trade_info["tp1_notified"] = True
                             self._save_trades()
                             logger.info(f"🎯 TP1 hit for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
                             
@@ -2078,18 +2123,132 @@ class MT5Trader:
                             except Exception as e:
                                 logger.error(f"Failed to send TP1 notification: {e}")
                 else:
-                    # Small lot: can't partial close → mark TP1 hit for breakeven + trailing
-                    # Trailing stop will manage the exit, potentially capturing TP2/TP3
-                    trade_info["tp1_hit"] = True
-                    self._save_trades()
-                    logger.info(f"🎯 TP1 level reached for {position.symbol} (small lot) - "
-                               f"breakeven + trailing stop activated, letting profit run")
-                    
-                    try:
-                        await telegram_notifier.send_tp_hit_notification(
-                            trade_info, tp_level=1, profit=position.profit, close_price=current_price)
-                    except Exception as e:
-                        logger.error(f"Failed to send TP1 notification: {e}")
+                    # Small lot: cannot do 25/35/40 partial split (needs >= 0.03 lot).
+                    # Strategy now ADAPTS based on account mode:
+                    #   AGGRESSIVE (small account): FULL CLOSE at TP1 for ALL pairs.
+                    #     Rationale: With TP1 at 1.0R and small lot, letting runner
+                    #     try for TP2/TP3 often ends in BE escape for $0. Better to
+                    #     lock +1R profit immediately. This fixes the R:R ratio problem.
+                    #   HYBRID/PRO_TRADER (larger accounts): Use pair-based tiers:
+                    #     1. Wide-spread pairs (XAU, XAG, JPY): FULL CLOSE at TP1.
+                    #     2. Tight-spread pairs: Keep BE + trailing, let runner work.
+                    sym_upper = position.symbol.upper()
+                    is_wide_spread = (
+                        'XAU' in sym_upper
+                        or 'XAG' in sym_upper
+                        or 'JPY' in sym_upper
+                    )
+
+                    # For AGGRESSIVE mode, ALL small lots get full close at TP1
+                    if strategy_mode == 'AGGRESSIVE':
+                        # AGGRESSIVE: lock +1R immediately for ALL pairs (small account)
+                        unrealized = position.profit
+                        result = await self.close_position(position.ticket)
+                        if result.get('success'):
+                            trade_info["tp1_hit"] = True
+                            trade_info["tp1_profit"] = unrealized
+                            trade_info["tp1_notified"] = True
+                            trade_info["realized_profit"] = (
+                                trade_info.get("realized_profit", 0) or 0
+                            ) + unrealized
+                            self._save_trades()
+                            logger.info(
+                                f"🎯 TP1 hit for {position.symbol} (small lot {position.volume}, "
+                                f"AGGRESSIVE mode) → FULL CLOSE @ ${unrealized:.2f} "
+                                f"(locks +1R win for small account compounding)"
+                            )
+                            self._record_partial_close(
+                                position.ticket, position.symbol,
+                                f"TP1_FULL_AGGRESSIVE +${unrealized:.2f}",
+                                position.volume, current_price, unrealized,
+                            )
+                            try:
+                                await telegram_notifier.send_tp_hit_notification(
+                                    trade_info, tp_level=1, profit=unrealized,
+                                    close_price=current_price, partial_closed=True,
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to send TP1 notification: {e}")
+                        else:
+                            # Close failed → fall back to BE+trailing path
+                            trade_info["tp1_hit"] = True
+                            trade_info["tp1_notified"] = True
+                            self._save_trades()
+                            logger.warning(
+                                f"⚠️ TP1 full-close failed for {position.symbol}: "
+                                f"{result.get('error')}. Falling back to BE+trailing."
+                            )
+                            try:
+                                await telegram_notifier.send_tp_hit_notification(
+                                    trade_info, tp_level=1, profit=position.profit,
+                                    close_price=current_price, partial_closed=False,
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to send TP1 notification: {e}")
+                    elif is_wide_spread:
+                        # HYBRID/PRO_TRADER + wide-spread pair: full close to avoid trailing failure
+                        unrealized = position.profit
+                        result = await self.close_position(position.ticket)
+                        if result.get('success'):
+                            trade_info["tp1_hit"] = True
+                            trade_info["tp1_profit"] = unrealized
+                            trade_info["tp1_notified"] = True
+                            trade_info["realized_profit"] = (
+                                trade_info.get("realized_profit", 0) or 0
+                            ) + unrealized
+                            self._save_trades()
+                            logger.info(
+                                f"🎯 TP1 hit for {position.symbol} (small lot {position.volume}, "
+                                f"wide-spread) → FULL CLOSE @ ${unrealized:.2f} "
+                                f"(avoids trailing-stop failure on tiny lots)"
+                            )
+                            self._record_partial_close(
+                                position.ticket, position.symbol,
+                                f"TP1_FULL_SMALL_LOT +${unrealized:.2f}",
+                                position.volume, current_price, unrealized,
+                            )
+                            try:
+                                await telegram_notifier.send_tp_hit_notification(
+                                    trade_info, tp_level=1, profit=unrealized,
+                                    close_price=current_price, partial_closed=True,
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to send TP1 notification: {e}")
+                        else:
+                            # Close failed → fall back to BE+trailing path
+                            trade_info["tp1_hit"] = True
+                            trade_info["tp1_notified"] = True
+                            self._save_trades()
+                            logger.warning(
+                                f"⚠️ TP1 full-close failed for {position.symbol}: "
+                                f"{result.get('error')}. Falling back to BE+trailing."
+                            )
+                            try:
+                                await telegram_notifier.send_tp_hit_notification(
+                                    trade_info, tp_level=1, profit=position.profit,
+                                    close_price=current_price, partial_closed=False,
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to send TP1 notification: {e}")
+                    else:
+                        # HYBRID/PRO_TRADER + tight-spread small lot — keep BE + trailing.
+                        # Profit reported is FLOATING (not realized), notification
+                        # makes that explicit so the user is not misled.
+                        trade_info["tp1_hit"] = True
+                        trade_info["tp1_notified"] = True
+                        self._save_trades()
+                        logger.info(
+                            f"🎯 TP1 level touched for {position.symbol} "
+                            f"(small lot, tight-spread) → BE + trailing activated, "
+                            f"letting profit run"
+                        )
+                        try:
+                            await telegram_notifier.send_tp_hit_notification(
+                                trade_info, tp_level=1, profit=position.profit,
+                                close_price=current_price, partial_closed=False,
+                            )
+                        except Exception as e:
+                            logger.error(f"Failed to send TP1 notification: {e}")
         
         # TP2 check
         if trade_info["tp1_hit"] and not trade_info["tp2_hit"] and trade_info["tp2"]:
@@ -2109,6 +2268,7 @@ class MT5Trader:
                         if success:
                             trade_info["tp2_hit"] = True
                             trade_info["tp2_profit"] = profit
+                            trade_info["tp2_notified"] = True
                             self._save_trades()
                             logger.info(f"🎯 TP2 hit for {position.symbol}, closed {close_volume} lots, profit=${profit:.2f}")
                             
@@ -2118,16 +2278,40 @@ class MT5Trader:
                             except Exception as e:
                                 logger.error(f"Failed to send TP2 notification: {e}")
                     else:
-                        # Can't partial close (small lot) → mark TP2, tighten trailing
-                        trade_info["tp2_hit"] = True
-                        self._save_trades()
-                        logger.info(f"🎯 TP2 level reached for {position.symbol} (small lot) - tightening trailing stop")
-                        
-                        try:
-                            await telegram_notifier.send_tp_hit_notification(
-                                trade_info, tp_level=2, profit=remaining[0].profit, close_price=current_price)
-                        except Exception as e:
-                            logger.error(f"Failed to send TP2 notification: {e}")
+                        # FIX A: Can't partial close (small lot) → MARKET CLOSE entire position at TP2
+                        # Rationale: with lot < 0.03 we cannot do 50% partial. Trailing stop on small
+                        # lots (especially XAU/JPY with wide spreads) frequently fails to advance and
+                        # the position drifts back to BE for ~$0 profit. Better to lock TP2 profit now.
+                        unrealized = remaining[0].profit
+                        result = await self.close_position(position.ticket)
+                        if result.get('success'):
+                            trade_info["tp2_hit"] = True
+                            trade_info["tp2_profit"] = unrealized
+                            trade_info["tp2_notified"] = True
+                            self._save_trades()
+                            logger.info(
+                                f"🎯 TP2 hit for {position.symbol} (small lot {remaining_vol}) → "
+                                f"FULL CLOSE @ ${unrealized:.2f} (avoids trailing failure on tiny lots)"
+                            )
+                            # Record close to history immediately (close monitor will also detect)
+                            self._record_partial_close(
+                                position.ticket, position.symbol,
+                                f"TP2_FULL_SMALL_LOT +${unrealized:.2f}",
+                                remaining_vol, current_price, unrealized
+                            )
+                            try:
+                                await telegram_notifier.send_tp_hit_notification(
+                                    trade_info, tp_level=2, profit=unrealized, close_price=current_price)
+                            except Exception as e:
+                                logger.error(f"Failed to send TP2 notification: {e}")
+                        else:
+                            # Close failed (e.g. broker rejected) → at least mark TP2 so trailing tightens
+                            trade_info["tp2_hit"] = True
+                            self._save_trades()
+                            logger.warning(
+                                f"⚠️ TP2 full-close failed for {position.symbol}: {result.get('error')}. "
+                                f"Falling back to tightened trailing."
+                            )
                 else:
                     # Position gone (closed by broker or trailing)
                     trade_info["tp2_hit"] = True
@@ -2136,17 +2320,23 @@ class MT5Trader:
         # TP3 - let it hit the TP set on position (remaining will close automatically)
     
     async def _check_breakeven(self, position, trade_info: Dict, is_buy: bool):
-        """Move SL to TP1 price after TP1 is hit (lock in profit, not just breakeven).
+        """Tiered profit-lock system to avoid noise stop-outs.
 
-        Also supports EARLY breakeven: if MT5_EARLY_BREAKEVEN_R is set (>0) and
-        unrealized profit reaches that R-multiple of initial risk before TP1 hits,
-        the SL is locked to entry + small buffer (true breakeven). This dramatically
-        cuts the average loss size when price moves favorably then reverses.
+        EARLY BREAKEVEN (before TP1):
+            Triggers when unrealized profit >= MT5_EARLY_BREAKEVEN_R (0.7) x initial risk.
+            Moves SL to entry + small buffer (true breakeven). Enables Phase-1 trailing.
 
-        After TP1 actually hits, SL is then advanced again to TP1 price (full profit lock).
+        AFTER TP1 HIT (tiered lock):
+            Instead of moving SL to TP1 price (which caused 29% of trades to get
+            stopped out by spread/noise for $0.19-$0.30 profit), we use a TIERED
+            approach based on timeframe:
+              H1: entry + 0.3R (locks 30% of risk as profit, gives room to breathe)
+              H4: entry + 0.4R (slightly more room for swing)
+              D1: entry + 0.5R (most room for daily noise)
+            Minimum lock is entry + 5 pips (never less than that).
         """
-        if trade_info.get("breakeven_set") and trade_info.get("tp1_hit"):
-            return  # Fully done: TP1-level lock already applied
+        if trade_info.get("tp1_profit_locked"):
+            return  # Fully done: tiered TP1 lock already applied
 
         entry_price = trade_info["entry_price"]
         tp1_price = trade_info.get("tp1", entry_price)
@@ -2164,8 +2354,18 @@ class MT5Trader:
 
         # ====== EARLY BREAKEVEN (before TP1 hit) ======
         # Triggers when unrealized profit >= MT5_EARLY_BREAKEVEN_R x initial risk.
-        # Uses a separate flag (early_be_set) so the post-TP1 TP-lock can still run later.
-        early_be_r = getattr(self.settings, 'MT5_EARLY_BREAKEVEN_R', 0.0) or 0.0
+        # Uses a separate flag (early_be_set) so the post-TP1 lock can still run later.
+        # Adaptive per strategy mode: AGGRESSIVE waits longer (1.0R) so trades
+        # have room to breathe and reach TP1 (1.0R) before SL is locked. Otherwise
+        # too many trades get stopped at BE for $0.
+        strategy_mode = self._get_strategy_mode()
+        early_be_r_default = getattr(self.settings, 'MT5_EARLY_BREAKEVEN_R', 0.7) or 0.7
+        if strategy_mode == 'AGGRESSIVE':
+            early_be_r = max(early_be_r_default, 1.0)  # Wait until +1R for small accounts
+        elif strategy_mode == 'HYBRID':
+            early_be_r = max(early_be_r_default, 0.85)
+        else:  # PRO_TRADER
+            early_be_r = early_be_r_default
         if (
             not trade_info.get("tp1_hit")
             and not trade_info.get("early_be_set")
@@ -2197,13 +2397,12 @@ class MT5Trader:
                             success = await self._modify_sl(position.ticket, new_sl)
                             if success:
                                 trade_info["early_be_set"] = True
-                                trade_info["breakeven_set"] = True  # enables trailing stop
+                                trade_info["breakeven_set"] = True  # enables trailing Phase 1
                                 self._save_trades()
                                 logger.info(
                                     f"🔒 EARLY BE @ +{unrealized_r:.2f}R for {position.symbol} "
                                     f"SL→{new_sl} (entry: {entry_price})"
                                 )
-                                # don't return: TP1 lock can still upgrade later
                     else:
                         new_sl = round(entry_price - buffer_price, digits)
                         min_allowed_sl = round(current_price + min_distance, digits)
@@ -2215,165 +2414,256 @@ class MT5Trader:
                             success = await self._modify_sl(position.ticket, new_sl)
                             if success:
                                 trade_info["early_be_set"] = True
-                                trade_info["breakeven_set"] = True
+                                trade_info["breakeven_set"] = True  # enables trailing Phase 1
                                 self._save_trades()
                                 logger.info(
                                     f"🔒 EARLY BE @ +{unrealized_r:.2f}R for {position.symbol} "
                                     f"SL→{new_sl} (entry: {entry_price})"
                                 )
 
-        # ====== STANDARD BREAKEVEN (after TP1 hit) ======
-        # Upgrade SL to TP1 price for full profit lock once TP1 actually hits.
+        # ====== TIERED TP1 PROFIT LOCK (after TP1 hit) ======
+        # Instead of locking SL at TP1 price (causes noise stop-outs), lock at
+        # entry + (timeframe-specific R fraction) of initial risk.
         if not trade_info.get("tp1_hit"):
             return
-        # Already locked at TP1 price?
-        if trade_info.get("tp1_lock_set"):
+        # Already locked?
+        if trade_info.get("tp1_profit_locked"):
             return
 
-        # Move SL to TP1 price (not just entry) to lock in guaranteed profit
-        # Fallback to entry + buffer if TP1 price is too close to current price
-        buffer_pips = 3  # 3 pips buffer
-        buffer_price = buffer_pips * pip_value
+        if not original_sl or original_sl <= 0:
+            return
+        initial_risk = abs(entry_price - original_sl)
+        if initial_risk <= 0:
+            return
+
+        # Get timeframe-specific lock R fraction
+        timeframe = trade_info.get("timeframe", "H1")
+        if timeframe == "D1":
+            lock_r = getattr(self.settings, 'MT5_TP1_LOCK_R_D1', 0.5)
+        elif timeframe == "H4":
+            lock_r = getattr(self.settings, 'MT5_TP1_LOCK_R_H4', 0.4)
+        else:
+            lock_r = getattr(self.settings, 'MT5_TP1_LOCK_R_H1', 0.3)
+
+        # Minimum lock: entry + 5 pips (never risk getting stopped at $0.19)
+        min_lock_pips = 5
+        min_lock_price = min_lock_pips * pip_value
 
         # Minimum distance SL must be from current price (spread + safety)
         spread_price = symbol_info.spread * point
-        min_distance = max(spread_price * 2, 5 * point)  # At least 2x spread
-        
+        min_distance = max(spread_price * 2, 5 * point)
+
         if is_buy:
-            # Priority: TP1 price > entry + buffer > entry (true breakeven)
-            new_sl = round(tp1_price, digits)
+            # Tiered lock: entry + lock_r * initial_risk
+            tiered_sl = round(entry_price + (lock_r * initial_risk), digits)
+            # Ensure at least entry + 5 pips
+            min_sl = round(entry_price + min_lock_price, digits)
+            new_sl = max(tiered_sl, min_sl)
+            new_sl = round(new_sl, digits)
+
+            # Broker constraint: SL must be below current price by min_distance
             max_allowed_sl = round(current_price - min_distance, digits)
-            
             if new_sl > max_allowed_sl:
-                # TP1 too close to current price, fall back to entry + buffer
-                new_sl = round(entry_price + buffer_price, digits)
+                # Fallback: use entry + 5 pips as minimum viable lock
+                new_sl = min_sl
                 if new_sl > max_allowed_sl:
-                    new_sl = round(entry_price, digits)
-                    if new_sl > max_allowed_sl:
-                        return
-            
+                    # Can't even place minimum lock, retry next poll
+                    return
+
             if current_sl < new_sl:
                 success = await self._modify_sl(position.ticket, new_sl)
                 if success:
                     trade_info["breakeven_set"] = True
+                    trade_info["tp1_profit_locked"] = True
                     trade_info["tp1_lock_set"] = True
                     self._save_trades()
-                    label = "TP1" if new_sl >= tp1_price - buffer_price else "BE"
-                    logger.info(f"🔒 SL locked at {label} for {position.symbol} @ {new_sl} (entry: {entry_price}, TP1: {tp1_price})")
+                    locked_r = (new_sl - entry_price) / initial_risk
+                    logger.info(
+                        f"🔒 TP1 tiered lock ({timeframe} +{locked_r:.2f}R) for {position.symbol} "
+                        f"SL→{new_sl} (entry: {entry_price}, TP1: {tp1_price})"
+                    )
         else:
-            new_sl = round(tp1_price, digits)
+            # Tiered lock: entry - lock_r * initial_risk
+            tiered_sl = round(entry_price - (lock_r * initial_risk), digits)
+            # Ensure at least entry - 5 pips
+            min_sl = round(entry_price - min_lock_price, digits)
+            new_sl = min(tiered_sl, min_sl)
+            new_sl = round(new_sl, digits)
+
+            # Broker constraint: SL must be above current price by min_distance
             min_allowed_sl = round(current_price + min_distance, digits)
-            
             if new_sl < min_allowed_sl:
-                new_sl = round(entry_price - buffer_price, digits)
+                # Fallback: use entry - 5 pips as minimum viable lock
+                new_sl = min_sl
                 if new_sl < min_allowed_sl:
-                    new_sl = round(entry_price, digits)
-                    if new_sl < min_allowed_sl:
-                        return
-            
+                    # Can't even place minimum lock, retry next poll
+                    return
+
             if current_sl > new_sl or current_sl == 0:
                 success = await self._modify_sl(position.ticket, new_sl)
                 if success:
                     trade_info["breakeven_set"] = True
+                    trade_info["tp1_profit_locked"] = True
                     trade_info["tp1_lock_set"] = True
                     self._save_trades()
-                    label = "TP1" if new_sl <= tp1_price + buffer_price else "BE"
-                    logger.info(f"🔒 SL locked at {label} for {position.symbol} @ {new_sl} (entry: {entry_price}, TP1: {tp1_price})")
+                    locked_r = (entry_price - new_sl) / initial_risk
+                    logger.info(
+                        f"🔒 TP1 tiered lock ({timeframe} +{locked_r:.2f}R) for {position.symbol} "
+                        f"SL→{new_sl} (entry: {entry_price}, TP1: {tp1_price})"
+                    )
     
     async def _apply_trailing_stop(self, position, trade_info: Dict, is_buy: bool):
-        """Apply trailing stop after breakeven is set
-        
-        Trailing distance is adaptive per timeframe:
-        - H1: tighter trailing (intraday, quick moves)
-        - H4: medium trailing (swing)
-        - D1: wider trailing (avoid noise, let winners run)
-        
-        Dynamic tightening:
-        - After TP2 level: trailing distance halved to lock more profit
+        """R-based 3-phase trailing stop that adapts to how far price has moved.
+
+        Instead of fixed pip-based trailing (which was too tight for noise), this
+        uses the initial risk (1R) as the unit of measurement:
+
+        Phase 1 (after early BE, before TP1):
+            Trail at entry + 0.2R — just protect capital, give room to reach TP1.
+
+        Phase 2 (after TP1 hit):
+            Trail at max_favorable_price - 0.5R — lock half of the max favorable
+            excursion (MFE). Gives the trade room to breathe while securing gains.
+
+        Phase 3 (after TP2 hit):
+            Trail at max_favorable_price - 0.3R — tighter trail, lock more profit
+            as the trade approaches TP3.
+
+        The trailing NEVER moves SL backwards (always uses max of computed trail
+        vs current SL).
         """
         # Only trail after breakeven is set
-        if not trade_info["breakeven_set"]:
+        if not trade_info.get("breakeven_set"):
             return
-        
+
         # Check if trailing stop is enabled
         if not self.settings.MT5_TRAILING_STOP:
             return
-        
+
         current_price = position.price_current
         current_sl = position.sl
         entry_price = trade_info["entry_price"]
-        
+        original_sl = trade_info.get("stop_loss", trade_info.get("sl"))
+
+        if not original_sl or original_sl <= 0:
+            return
+        initial_risk = abs(entry_price - original_sl)
+        if initial_risk <= 0:
+            return
+
         # Get symbol info for pip calculation
         symbol_info = self._get_symbol_info(position.symbol)
         if symbol_info is None:
             return
-        
+
         point = symbol_info.point
         digits = symbol_info.digits
-        
-        # Adaptive trailing pips based on timeframe
-        # Tighter trailing = lock profit faster (good for small accounts)
-        timeframe = trade_info.get("timeframe", "H1")
-        if timeframe == 'D1':
-            trailing_pips = getattr(self.settings, 'MT5_TRAILING_STOP_PIPS_D1', 50)
-        elif timeframe == 'H4':
-            trailing_pips = getattr(self.settings, 'MT5_TRAILING_STOP_PIPS_H4', 30)
-        else:
-            trailing_pips = getattr(self.settings, 'MT5_TRAILING_STOP_PIPS', 15)  # H1: tighter trailing
-        
-        # Dynamic tightening: after TP2 level, halve trailing distance
-        # This locks significantly more profit as price approaches TP3
-        tp2_hit = trade_info.get("tp2_hit", False)
-        if tp2_hit:
-            trailing_pips = max(trailing_pips // 2, 5)
-        
-        # Calculate trailing distance in price
-        # pip_value = point * 10 works universally:
-        # Standard (digits=5): point=0.00001, pip=0.0001
-        # JPY (digits=3): point=0.001, pip=0.01  
-        # Gold (digits=2): point=0.01, pip=0.1
         pip_value = point * 10
-        
-        trailing_distance = trailing_pips * pip_value
-        
+
+        # ====== Update max favorable price (MFE tracking) ======
+        mfp = trade_info.get("max_favorable_price", entry_price)
+        if is_buy:
+            if current_price > mfp:
+                trade_info["max_favorable_price"] = current_price
+                mfp = current_price
+        else:
+            if current_price < mfp or mfp == entry_price:
+                # For sell, MFE is the lowest price reached
+                if current_price < mfp:
+                    trade_info["max_favorable_price"] = current_price
+                    mfp = current_price
+
+        # ====== Determine trailing phase ======
+        tp1_hit = trade_info.get("tp1_hit", False)
+        tp2_hit = trade_info.get("tp2_hit", False)
+
+        if tp2_hit:
+            # Phase 3: tight trail after TP2
+            trail_r = getattr(self.settings, 'MT5_TRAIL_PHASE3_R', 0.3)
+            phase_label = "P3-TP2"
+        elif tp1_hit:
+            # Phase 2: moderate trail after TP1
+            trail_r = getattr(self.settings, 'MT5_TRAIL_PHASE2_R', 0.5)
+            phase_label = "P2-TP1"
+        else:
+            # Phase 1: loose trail after early BE (before TP1)
+            trail_r = getattr(self.settings, 'MT5_TRAIL_PHASE1_R', 0.2)
+            phase_label = "P1-BE"
+
+        trailing_distance = trail_r * initial_risk
+
         # Step distance: minimum SL improvement to avoid excessive broker requests
         step_pips = max(getattr(self.settings, 'MT5_TRAILING_STEP_PIPS', 5), 3)
         step_distance = step_pips * pip_value
-        
+
+        # Minimum distance SL must be from current price (broker constraint)
+        spread_price = symbol_info.spread * point
+        min_distance = max(spread_price * 2, 5 * point)
+
         if is_buy:
-            # For buy: trail SL up as price goes up
-            new_sl = round(current_price - trailing_distance, digits)
-            
-            # Only move SL if:
-            # 1. New SL is higher than current SL (tightening the stop)
-            # 2. Price has moved enough in profit
-            # 3. Improvement is >= step distance (avoid excessive modifications)
-            profit_distance = current_price - entry_price
-            
-            if profit_distance > trailing_distance and new_sl > current_sl:
-                if new_sl - current_sl >= step_distance:
-                    success = await self._modify_sl(position.ticket, new_sl)
-                    if success:
-                        logger.info(f"📈 Trailing stop updated for {position.symbol}: "
-                                   f"SL {current_sl:.5f} → {new_sl:.5f} "
-                                   f"(trail={trailing_pips}pips{' [tight-TP2]' if tp2_hit else ''})")
+            # Phase 1: trail from entry
+            # Phase 2/3: trail from MFE (highest price since entry)
+            if tp1_hit:
+                # Trail based on MFE: lock (MFE - trail_distance)
+                new_sl = round(mfp - trailing_distance, digits)
+            else:
+                # Phase 1: just protect at entry + 0.2R
+                new_sl = round(entry_price + (trail_r * initial_risk), digits)
+
+            # Broker constraint: SL must be below current price
+            max_allowed_sl = round(current_price - min_distance, digits)
+            if new_sl > max_allowed_sl:
+                new_sl = max_allowed_sl
+
+            # NEVER move SL backwards
+            if new_sl <= current_sl:
+                return
+
+            # Must improve by at least step_distance
+            if new_sl - current_sl < step_distance:
+                return
+
+            success = await self._modify_sl(position.ticket, new_sl)
+            if success:
+                self._save_trades()
+                trail_r_actual = (new_sl - entry_price) / initial_risk
+                logger.info(
+                    f"📈 R-trail [{phase_label}] {position.symbol}: "
+                    f"SL {current_sl:.{digits}f} → {new_sl:.{digits}f} "
+                    f"(locked +{trail_r_actual:.2f}R, MFE={mfp:.{digits}f})"
+                )
         else:
-            # For sell: trail SL down as price goes down
-            new_sl = round(current_price + trailing_distance, digits)
-            
-            # Only move SL if:
-            # 1. New SL is lower than current SL (tightening the stop)
-            # 2. Price has moved enough in profit
-            # 3. Improvement is >= step distance
-            profit_distance = entry_price - current_price
-            
-            if profit_distance > trailing_distance and (new_sl < current_sl or current_sl == 0):
-                if current_sl == 0 or current_sl - new_sl >= step_distance:
-                    success = await self._modify_sl(position.ticket, new_sl)
-                    if success:
-                        logger.info(f"📈 Trailing stop updated for {position.symbol}: "
-                                   f"SL {current_sl:.5f} → {new_sl:.5f} "
-                                   f"(trail={trailing_pips}pips{' [tight-TP2]' if tp2_hit else ''})")
+            # Phase 1: trail from entry
+            # Phase 2/3: trail from MFE (lowest price since entry)
+            if tp1_hit:
+                # Trail based on MFE: lock (MFE + trail_distance)
+                new_sl = round(mfp + trailing_distance, digits)
+            else:
+                # Phase 1: just protect at entry - 0.2R
+                new_sl = round(entry_price - (trail_r * initial_risk), digits)
+
+            # Broker constraint: SL must be above current price
+            min_allowed_sl = round(current_price + min_distance, digits)
+            if new_sl < min_allowed_sl:
+                new_sl = min_allowed_sl
+
+            # NEVER move SL backwards (for sell, "backwards" means higher)
+            if current_sl != 0 and new_sl >= current_sl:
+                return
+
+            # Must improve by at least step_distance
+            if current_sl != 0 and current_sl - new_sl < step_distance:
+                return
+
+            success = await self._modify_sl(position.ticket, new_sl)
+            if success:
+                self._save_trades()
+                trail_r_actual = (entry_price - new_sl) / initial_risk
+                logger.info(
+                    f"📈 R-trail [{phase_label}] {position.symbol}: "
+                    f"SL {current_sl:.{digits}f} → {new_sl:.{digits}f} "
+                    f"(locked +{trail_r_actual:.2f}R, MFE={mfp:.{digits}f})"
+                )
     
     async def _partial_close(self, ticket: int, volume: float, reason: str = "") -> Tuple[bool, float]:
         """Partially close a position. Returns (success, actual_profit)"""

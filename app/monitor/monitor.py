@@ -4,7 +4,7 @@ Market Monitor Module - Continuous real-time market monitoring
 import asyncio
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, timedelta
 from loguru import logger
 
@@ -18,6 +18,7 @@ from ..notifications.telegram import telegram_notifier, send_signal_notification
 from ..data.fetcher import data_fetcher
 from ..trading import mt5_trader
 from ..config import HISTORY_DIR
+from ..monitor.live_performance import get_blacklisted_pairs, evaluate_pair_blacklist, get_blacklist_info
 
 
 # File path for persisting active signals
@@ -47,6 +48,12 @@ class MarketMonitor:
         self._consecutive_losses = 0
         self._last_loss_check_time: Optional[datetime] = None
         self._trading_blocked_until: Optional[datetime] = None
+        
+        # Per-pair-TF post-loss cooldown tracking
+        # Key: f"{pair}_{tf}" -> {'time': datetime, 'side': SignalSide}
+        # Used by _check_post_loss_cooldown() to block low-confidence re-entries
+        # while allowing high-confidence reversal/conviction overrides.
+        self._last_sl_loss: Dict[str, Dict[str, Any]] = {}
         
         # Load persisted signals on init
         self._load_active_signals()
@@ -175,11 +182,28 @@ class MarketMonitor:
             logger.error(f"Error initializing consecutive loss count: {e}")
             self._consecutive_losses = 0
     
-    def _update_consecutive_loss_count(self, is_loss: bool):
-        """Update consecutive loss counter after a trade closes"""
+    def _update_consecutive_loss_count(self, is_loss: bool, trade_info: Optional[Dict] = None):
+        """Update consecutive loss counter after a trade closes.
+        
+        Also records per-pair-TF SL loss for conditional cooldown logic.
+        """
         if is_loss:
             self._consecutive_losses += 1
             logger.warning(f"📉 Consecutive loss count: {self._consecutive_losses}")
+            
+            # Record per-pair-TF SL loss for conditional cooldown
+            if trade_info:
+                pair = trade_info.get('pair')
+                tf = trade_info.get('timeframe')
+                side_str = trade_info.get('side', '').lower()
+                if pair and tf:
+                    side = SignalSide.LONG if side_str in ('long', 'buy') else SignalSide.SHORT
+                    key = f"{pair}_{tf}"
+                    self._last_sl_loss[key] = {
+                        'time': datetime.now(),
+                        'side': side,
+                    }
+                    logger.info(f"🕒 Post-loss cooldown armed for {key} ({side.value}) - conditional re-entry rules apply")
             
             # Check if we hit the limit
             max_consecutive = getattr(self.settings, 'MAX_CONSECUTIVE_LOSSES', 3)
@@ -349,8 +373,18 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Error saving active signals: {e}")
     
-    def _save_signal_history(self, signal: Signal, traded: bool = False, trade_ticket: int = None):
-        """Save signal to persistent history file for dashboard display"""
+    def _save_signal_history(self, signal: Signal, traded: bool = False, trade_ticket: int = None,
+                              skip_reason: Optional[str] = None):
+        """Save signal to persistent history file for dashboard display.
+
+        Args:
+            signal: The signal generated.
+            traded: Whether MT5 actually executed the trade.
+            trade_ticket: MT5 ticket if traded.
+            skip_reason: Human-readable reason why trade was NOT executed (when traded=False).
+                         Examples: 'existing position on GBPJPY (buy)', 'MT5 disabled',
+                         'duplicate signal', 'anti-hedge protection'.
+        """
         try:
             history = []
             if SIGNAL_HISTORY_FILE.exists():
@@ -373,7 +407,11 @@ class MarketMonitor:
                 "risk_reward_ratio": signal.risk_reward_ratio,
                 "trade_executed": traded,
                 "trade_ticket": trade_ticket,
-                "status": "traded" if traded else "sent"
+                "skip_reason": skip_reason if not traded else None,
+                "is_probationary": getattr(signal, 'is_probationary', False),
+                "live_perf_multiplier": getattr(signal, 'live_perf_multiplier', 1.0),
+                "strategy_mode": getattr(signal, 'strategy_mode', None),
+                "status": "traded" if traded else ("skipped" if skip_reason else "sent")
             }
             
             history.append(entry)
@@ -562,6 +600,78 @@ class MarketMonitor:
         # Cooldown is now based on signal's valid_until, no need to track separately
         pass
     
+    def _check_post_loss_cooldown(self, signal: Signal) -> Tuple[bool, str]:
+        """Conditional cooldown after SL hit on the same pair-TF.
+        
+        Rules (in order):
+        1. No prior SL recorded → ALLOW (no cooldown)
+        2. Cooldown window expired → ALLOW + clean record
+        3. Confidence ≥ 0.85 → ALLOW (ultra-high conviction override)
+        4. Confidence ≥ 0.78 + opposite direction → ALLOW (reversal play)
+        5. Confidence ≥ 0.78 + same direction → ALLOW after 1 hour (quick re-check)
+        6. Otherwise → BLOCK during cooldown window
+        
+        Cooldown windows: H1=4h, H4=12h, D1=24h.
+        Returns: (allowed, reason_if_blocked)
+        """
+        key = f"{signal.pair}_{signal.timeframe}"
+        loss_record = self._last_sl_loss.get(key)
+        if not loss_record:
+            return True, ""
+        
+        # Cooldown windows per timeframe
+        cooldown_hours = {'M15': 1, 'M30': 2, 'H1': 4, 'H4': 12, 'D1': 24}.get(signal.timeframe, 4)
+        elapsed = datetime.now() - loss_record['time']
+        if elapsed >= timedelta(hours=cooldown_hours):
+            # Window expired → cleanup and allow
+            del self._last_sl_loss[key]
+            return True, ""
+        
+        confidence = float(signal.confidence or 0)
+        loss_side = loss_record['side']
+        same_direction = signal.side == loss_side
+        remaining = timedelta(hours=cooldown_hours) - elapsed
+        remaining_str = f"{remaining.total_seconds() / 3600:.1f}h"
+        
+        # Override 1: Ultra-high conviction (≥0.85) — always allow
+        if confidence >= 0.85:
+            logger.info(
+                f"✅ Post-loss override: {key} conf={confidence:.2%} ≥ 85% — "
+                f"ultra-high conviction, allowing entry despite recent SL"
+            )
+            return True, ""
+        
+        # Override 2: High conviction (≥0.78) + opposite direction = reversal play
+        if confidence >= 0.78 and not same_direction:
+            logger.info(
+                f"✅ Post-loss override: {key} conf={confidence:.2%} + REVERSAL "
+                f"({loss_side.value}→{signal.side.value}) — allowing reversal entry"
+            )
+            return True, ""
+        
+        # Override 3: High conviction (≥0.78) + same direction → mini-cooldown 1h only
+        if confidence >= 0.78 and same_direction:
+            if elapsed >= timedelta(hours=1):
+                logger.info(
+                    f"✅ Post-loss override: {key} conf={confidence:.2%} same direction, "
+                    f"1h mini-cooldown passed — allowing re-entry"
+                )
+                return True, ""
+            else:
+                mini_remaining = timedelta(hours=1) - elapsed
+                reason = (
+                    f"post-loss mini-cooldown (high conf {confidence:.2%} same dir): "
+                    f"{mini_remaining.total_seconds() / 60:.0f}min remaining"
+                )
+                return False, reason
+        
+        # No override applies → standard cooldown blocks
+        reason = (
+            f"post-loss cooldown ({signal.timeframe}={cooldown_hours}h, conf {confidence:.2%}<78%): "
+            f"{remaining_str} remaining"
+        )
+        return False, reason
+    
     def _get_open_positions_count(self) -> int:
         """Get number of currently open positions"""
         try:
@@ -674,31 +784,46 @@ class MarketMonitor:
             logger.error(f"Error checking correlation conflict: {e}")
             return False
     
-    def _is_trading_session(self) -> bool:
+    def _is_trading_session(self, timeframe: str | None = None) -> bool:
         """Check if current time is within optimal trading session
-        
+
         Returns True if:
         - Session filter is disabled, OR
-        - Current UTC hour is between TRADING_SESSION_START and TRADING_SESSION_END
-        
-        Pro traders only trade during London and NY overlap (7-20 UTC)
-        to ensure maximum liquidity and avoid thin market conditions.
+        - Current UTC hour is within the allowed window for the given timeframe
+
+        Window selection (based on 134 live trades analysis):
+        - H1/H4 (and unspecified): TRADING_SESSION_START..TRADING_SESSION_END (default 7-21 UTC)
+          → Skips losing hours 02-06 UTC; covers London open (07-08) and NY session (16-19)
+        - D1: TRADING_SESSION_EARLY_START..TRADING_SESSION_END (default 5-21 UTC)
+          → D1 signals are less time-sensitive (daily candle), so allow an earlier start
+
+        Args:
+            timeframe: Optional signal timeframe ("H1", "H4", "D1"). If None, uses
+                       the standard window (backward compatible with legacy calls).
         """
         if not self.settings.ENABLE_SESSION_FILTER:
             return True
-        
+
         from datetime import timezone
         now = datetime.now(timezone.utc)
         current_hour = now.hour
-        
-        start = self.settings.TRADING_SESSION_START
+
+        # Pick start hour based on timeframe — D1 gets the early-start window.
+        # Fall back to TRADING_SESSION_START for any other/unknown timeframe so
+        # callers that don't pass a timeframe keep the existing behavior.
         end = self.settings.TRADING_SESSION_END
-        
+        if timeframe and timeframe.upper() == "D1":
+            start = getattr(self.settings, 'TRADING_SESSION_EARLY_START',
+                            self.settings.TRADING_SESSION_START)
+        else:
+            start = self.settings.TRADING_SESSION_START
+
         in_session = start <= current_hour < end
-        
+
         if not in_session:
-            logger.debug(f"⏰ Outside trading session: {current_hour} UTC (allowed: {start}-{end})")
-        
+            tf_label = f" [{timeframe}]" if timeframe else ""
+            logger.debug(f"⏰ Outside trading session{tf_label}: {current_hour} UTC (allowed: {start}-{end})")
+
         return in_session
     
     def _is_market_open(self) -> bool:
@@ -802,13 +927,22 @@ class MarketMonitor:
     
     def _should_send_signal(self, signal: Signal) -> bool:
         """Determine if signal should be sent to Telegram
-        
+
         Note: Cooldown check is handled separately in _process_signal
         Risk limits are adaptive based on strategy mode (AGGRESSIVE/HYBRID/PRO_TRADER)
         """
         # Get adaptive limits based on strategy mode
         limits = self._get_effective_limits()
-        
+
+        # === CHECK PAIR BLACKLIST (early filter) ===
+        # Skip pairs that are consistently underperforming based on recent trade history.
+        # Auto-recovery happens via periodic blacklist evaluation job.
+        if getattr(self.settings, 'ENABLE_PAIR_BLACKLIST', True):
+            blacklisted = get_blacklisted_pairs()
+            if signal.pair.upper() in blacklisted:
+                logger.info(f"🚫 {signal.pair} blacklisted (underperforming) — skipping signal")
+                return False
+
         # === CHECK CONSECUTIVE LOSS PROTECTION ===
         if self._is_trading_blocked_by_consecutive_losses():
             logger.warning(f"🚫 Trading blocked due to {self._consecutive_losses} consecutive losses - skipping {signal.pair}")
@@ -834,7 +968,7 @@ class MarketMonitor:
             return False
         
         # Check if within trading session
-        if not self._is_trading_session():
+        if not self._is_trading_session(signal.timeframe):
             logger.debug(f"⏰ Outside trading session - skipping signal for {signal.pair}")
             return False
         
@@ -1052,6 +1186,22 @@ class MarketMonitor:
             # Sync account size from MT5 (if connected)
             from app.config import sync_account_size_from_mt5
             sync_account_size_from_mt5()
+
+            # Update drawdown / compounding tracker with latest balance
+            try:
+                from .drawdown_recovery import drawdown_tracker
+                current_balance = float(getattr(self.settings, "ACCOUNT_SIZE", 0) or 0)
+                if current_balance > 0:
+                    dd_snap = drawdown_tracker.update(current_balance)
+                    self._risk_multiplier = float(dd_snap.get("risk_multiplier", 1.0))
+                    self._risk_bonus = float(dd_snap.get("risk_bonus", 0.0))
+                else:
+                    self._risk_multiplier = 1.0
+                    self._risk_bonus = 0.0
+            except Exception as e:
+                logger.debug(f"[monitor] Drawdown tracker update skipped: {e}")
+                self._risk_multiplier = 1.0
+                self._risk_bonus = 0.0
             
             # Check model status before generating signals
             from ..ml.trainer import get_outdated_models, is_any_training_in_progress, get_training_models
@@ -1150,7 +1300,7 @@ class MarketMonitor:
             # Process signals by confidence priority
             for signal in actionable_signals:
                 await self._process_signal(signal)
-            
+
             # Also update last_signals for non-actionable signals (for display)
             for signal in all_signals:
                 if signal not in actionable_signals:
@@ -1160,7 +1310,36 @@ class MarketMonitor:
                     if not (existing and existing.notified and existing.side not in [SignalSide.NONE, SignalSide.WAIT]
                             and existing.valid_until and datetime.now() < existing.valid_until):
                         self.last_signals[key] = signal
-            
+
+            # ==================== CYCLE SUMMARY ====================
+            # Aggregate per-side & per-timeframe counts so operator can quickly
+            # see if filters are too tight (lots of NONE/WAIT) or healthy mix.
+            try:
+                tf_breakdown: Dict[str, Dict[str, int]] = {}
+                long_count = short_count = wait_count = none_count = 0
+                for s in all_signals:
+                    side_val = s.side.value if hasattr(s.side, 'value') else str(s.side)
+                    tf_bucket = tf_breakdown.setdefault(s.timeframe, {'LONG': 0, 'SHORT': 0, 'WAIT': 0, 'NONE': 0})
+                    if s.side == SignalSide.LONG:
+                        long_count += 1; tf_bucket['LONG'] += 1
+                    elif s.side == SignalSide.SHORT:
+                        short_count += 1; tf_bucket['SHORT'] += 1
+                    elif s.side == SignalSide.WAIT:
+                        wait_count += 1; tf_bucket['WAIT'] += 1
+                    else:
+                        none_count += 1; tf_bucket['NONE'] += 1
+                tf_str = " | ".join(
+                    f"{tf}: L{b['LONG']}/S{b['SHORT']}/W{b['WAIT']}/N{b['NONE']}"
+                    for tf, b in sorted(tf_breakdown.items())
+                )
+                logger.info(
+                    f"📋 Signal cycle summary: collected={len(all_signals)} "
+                    f"(LONG={long_count}, SHORT={short_count}, WAIT={wait_count}, NONE={none_count}), "
+                    f"actionable={len(actionable_signals)}, processed={len(actionable_signals)} | {tf_str}"
+                )
+            except Exception as _e:
+                logger.debug(f"Cycle summary log failed: {_e}")
+
             logger.info(f"Signal generation cycle complete. Signals today: {self.signals_sent_today}")
             
         except Exception as e:
@@ -1186,6 +1365,17 @@ class MarketMonitor:
         """Process a single signal - send notification and execute trade"""
         key = f"{signal.pair}_{signal.timeframe}"
         
+        # ===== POST-LOSS CONDITIONAL COOLDOWN =====
+        # Block low-confidence re-entry after recent SL hit on same pair-TF.
+        # High-confidence (≥78%) reversal/conviction signals are allowed.
+        if signal.side not in (SignalSide.NONE, SignalSide.WAIT):
+            allowed, block_reason = self._check_post_loss_cooldown(signal)
+            if not allowed:
+                logger.info(
+                    f"⏸️ {signal.pair} {signal.timeframe} {signal.side.value} skipped — {block_reason}"
+                )
+                return
+        
         # Check if there's an existing valid signal that was notified
         existing_signal = self.last_signals.get(key)
         existing_still_valid = (
@@ -1200,10 +1390,19 @@ class MarketMonitor:
         # The new signal has updated entry/SL/TP from current price, solving stale-entry issues
         if existing_still_valid and not existing_signal.traded and existing_signal.side == signal.side:
             if self.settings.MT5_AUTO_TRADE and mt5_trader.connected:
-                # Check if position already exists (maybe manually opened)
+                # Check if position already exists (manual or other timeframe)
                 existing_pos = mt5_trader.get_existing_position_for_symbol(signal.pair)
                 if existing_pos:
-                    logger.debug(f"⏭️ {signal.pair} position already exists, skip retry")
+                    # Visible at INFO so user understands why entry didn't happen.
+                    # Common case: signal on D1 but H4 already open for same pair.
+                    pos_ticket = existing_pos.get('ticket', '?')
+                    pos_symbol = existing_pos.get('symbol', signal.pair)
+                    pos_type = existing_pos.get('type_str', existing_pos.get('type', '?'))
+                    logger.info(
+                        f"⏭️ {signal.pair} {signal.timeframe} {signal.side.value} skipped - "
+                        f"existing position on {pos_symbol} ({pos_type}, ticket {pos_ticket}). "
+                        f"One position per symbol enforced."
+                    )
                     return
                 
                 logger.info(f"🔄 Retrying untraded signal: {signal.pair} {signal.timeframe} {signal.side.value} "
@@ -1250,27 +1449,31 @@ class MarketMonitor:
         
         # Check if we should send notification
         if self._should_send_signal(signal):
-            sent = await send_signal_notification(signal)
-            
-            # Mark signal as notified regardless of Telegram result so MT5 trade is not blocked
-            # by a Telegram connectivity issue (e.g. SSL proxy error)
-            signal.notified = True
-            self.last_signals[key] = signal  # Update with notified status
-
-            if sent:
-                self.signals_sent_today += 1
-                logger.info(f"Signal sent: {signal.pair} {signal.side.value} ({signal.confidence:.2%})")
-            else:
-                logger.warning(f"Telegram notification failed for {signal.pair} {signal.timeframe} — proceeding with trade execution anyway")
-
-            # Persist active signals to disk
-            self._save_active_signals()
-            
             # Track if trade was executed for signal history
             traded = False
             trade_ticket = None
-            
-            # Execute MT5 auto trade if enabled (independent of Telegram success)
+            skip_reason: Optional[str] = None
+            executed_entry = None
+
+            # Apply drawdown/compounding adjustments to lot size before MT5 execution
+            risk_mult = float(getattr(self, "_risk_multiplier", 1.0))
+            risk_bonus = float(getattr(self, "_risk_bonus", 0.0))
+            if signal.position_size and (risk_mult != 1.0 or risk_bonus > 0):
+                base_risk = float(self.settings.RISK_PER_TRADE)
+                effective_risk = (base_risk + risk_bonus) * risk_mult
+                if base_risk > 0:
+                    scale = effective_risk / base_risk
+                    original_lot = signal.position_size
+                    signal.position_size = round(original_lot * scale, 2)
+                    if signal.potential_loss:
+                        signal.potential_loss = signal.potential_loss * scale
+                    logger.info(
+                        f"📊 Risk adjustment {signal.pair} {signal.timeframe}: "
+                        f"lot {original_lot:.2f} → {signal.position_size:.2f} "
+                        f"(dd_mult={risk_mult:.2f}, bonus={risk_bonus:.3f})"
+                    )
+
+            # Execute MT5 FIRST, then notify Telegram with actual values
             if self.settings.MT5_AUTO_TRADE:
                 try:
                     trade_result = await mt5_trader.execute_signal(signal)
@@ -1279,16 +1482,47 @@ class MarketMonitor:
                         signal.trade_ticket = trade_result.get('ticket')
                         traded = True
                         trade_ticket = trade_result.get('ticket')
-                        self.last_signals[key] = signal
-                        self._save_active_signals()
+                        executed_entry = trade_result.get('price')  # MT5 returns 'price', not 'price_executed'
+                        # Update signal with actual MT5 values if available
+                        if executed_entry and executed_entry > 0:
+                            signal.mt5_executed_price = executed_entry
                         logger.info(f"🤖 MT5 Auto trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
                     else:
-                        logger.warning(f"MT5 trade failed: {trade_result.get('error')}")
+                        err = str(trade_result.get('error', 'Unknown'))
+                        reason_code = str(trade_result.get('reason', '') or '')
+                        if reason_code == 'duplicate':
+                            skip_reason = f"Position already open ({err})"
+                        elif reason_code == 'anti_hedge':
+                            skip_reason = f"Anti-hedge protection ({err})"
+                        elif 'STALE' in err.upper():
+                            skip_reason = f"Signal stale: {err}"
+                        elif 'DEVIATION' in err.upper():
+                            skip_reason = f"Price moved away (deviation): {err}"
+                        else:
+                            skip_reason = err
+                        logger.warning(f"MT5 trade failed: {err}")
                 except Exception as e:
+                    skip_reason = f"MT5 error: {e}"
                     logger.error(f"MT5 auto trade error: {e}")
-            
-            # Save signal to history file
-            self._save_signal_history(signal, traded=traded, trade_ticket=trade_ticket)
+            else:
+                skip_reason = "MT5 auto-trade disabled"
+
+            # Now send Telegram AFTER MT5 execution (with actual trade data)
+            sent = await send_signal_notification(signal, traded=traded, skip_reason=skip_reason)
+
+            signal.notified = True
+            self.last_signals[key] = signal
+            self._save_active_signals()
+
+            if sent:
+                self.signals_sent_today += 1
+                logger.info(f"Signal sent: {signal.pair} {signal.side.value} ({signal.confidence:.2%})")
+            else:
+                logger.warning(f"Telegram notification failed for {signal.pair} {signal.timeframe}")
+
+            # Save signal to history file (with skip reason if not traded)
+            self._save_signal_history(signal, traded=traded, trade_ticket=trade_ticket,
+                                      skip_reason=skip_reason)
     
     async def _retrain_models(self):
         """Periodic model retraining"""
@@ -1441,6 +1675,88 @@ class MarketMonitor:
                 )
             except:
                 pass
+    
+    async def _run_auto_tuner(self):
+        """Run the auto-tuner: adjust settings based on MT5 balance + trade history.
+
+        Runs every 6 hours. All changes are runtime-only (in-memory) and logged
+        to history/auto_tune_log.json for audit. Does not modify .env.
+        """
+        try:
+            from ..auto_tuner import run_auto_tune
+
+            # Run sync function in thread to avoid blocking the event loop
+            loop = asyncio.get_event_loop()
+            snapshot = await loop.run_in_executor(None, run_auto_tune)
+
+            applied = snapshot.get("applied_changes", {})
+            if applied:
+                logger.info(f"🎛️  Auto-tuner cycle complete: {len(applied)} setting(s) updated")
+            else:
+                logger.debug("[auto_tuner] Cycle complete: no changes")
+        except Exception as e:
+            logger.error(f"Auto-tuner cycle failed: {e}", exc_info=True)
+
+    async def _evaluate_pair_blacklist(self):
+        """Periodically evaluate pair performance and update blacklist.
+
+        Runs every 6 hours. Adds underperforming pairs to blacklist and
+        removes recovered pairs. Sends Telegram notifications on changes.
+        """
+        try:
+            if not getattr(self.settings, 'ENABLE_PAIR_BLACKLIST', True):
+                return
+
+            logger.info("📊 Evaluating pair performance blacklist...")
+
+            # Run evaluation (reads trade_history.json)
+            result = evaluate_pair_blacklist()
+
+            blacklisted = result.get('blacklisted_pairs', [])
+            added = result.get('added_pairs', [])
+            removed = result.get('removed_pairs', [])
+            reasons = result.get('reasons', {})
+
+            # Log summary
+            if blacklisted:
+                logger.warning(f"🚫 Blacklisted pairs ({len(blacklisted)}): {', '.join(blacklisted)}")
+            else:
+                logger.info("✅ No pairs blacklisted — all performing within thresholds")
+
+            # Send Telegram notification if there were changes
+            if (added or removed) and telegram_notifier._connected:
+                msg_parts = ["📊 *Pair Blacklist Update*\n"]
+
+                if added:
+                    msg_parts.append("🚫 *Newly Blacklisted:*")
+                    for pair in added:
+                        reason = reasons.get(pair, 'underperforming')
+                        msg_parts.append(f"  • {pair}: {reason}")
+                    msg_parts.append("")
+
+                if removed:
+                    msg_parts.append("✅ *Recovered (removed from blacklist):*")
+                    for pair in removed:
+                        msg_parts.append(f"  • {pair}")
+                    msg_parts.append("")
+
+                if blacklisted:
+                    msg_parts.append(f"📋 *Currently blacklisted:* {', '.join(blacklisted)}")
+                else:
+                    msg_parts.append("📋 *Currently blacklisted:* None")
+
+                try:
+                    await telegram_notifier.send_message('\n'.join(msg_parts))
+                except Exception as e:
+                    logger.warning(f"Failed to send blacklist notification: {e}")
+
+            logger.info(f"📊 Blacklist evaluation complete: {len(blacklisted)} blacklisted, "
+                       f"+{len(added)} added, -{len(removed)} removed")
+
+        except Exception as e:
+            logger.error(f"Error in pair blacklist evaluation: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
     
     async def _evaluate_timeframe_performance(self):
         """Periodically evaluate disabled timeframes and auto-enable them if criteria are met.
@@ -1632,7 +1948,7 @@ class MarketMonitor:
                 
                 # Register callback for consecutive loss tracking
                 mt5_trader.set_trade_close_callback(
-                    lambda is_loss, trade_info: self._update_consecutive_loss_count(is_loss)
+                    lambda is_loss, trade_info: self._update_consecutive_loss_count(is_loss, trade_info)
                 )
                 logger.info("📊 Consecutive loss tracking enabled")
                 
@@ -1735,6 +2051,36 @@ class MarketMonitor:
             coalesce=True,
             misfire_grace_time=600
         )
+
+        # Add auto-tuner job - adjust settings based on balance + history every 6 hours
+        self.scheduler.add_job(
+            self._run_auto_tuner,
+            IntervalTrigger(hours=6),
+            id='auto_tuner',
+            name='Auto-Tuner (adaptive settings)',
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=600
+        )
+
+        # Add pair blacklist evaluation job - re-evaluate every 6 hours
+        # Auto-disable consistently losing pairs and auto-recover when they improve
+        if getattr(self.settings, 'ENABLE_PAIR_BLACKLIST', True):
+            blacklist_hours = getattr(self.settings, 'BLACKLIST_COOLDOWN_HOURS', 24)
+            # Re-evaluate at most every BLACKLIST_COOLDOWN_HOURS, but no less often than 6 hours
+            blacklist_eval_interval = max(6, min(blacklist_hours, 24))
+            self.scheduler.add_job(
+                self._evaluate_pair_blacklist,
+                IntervalTrigger(hours=blacklist_eval_interval),
+                id='pair_blacklist_eval',
+                name='Pair Performance Blacklist Evaluation',
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=600
+            )
+            logger.info(f"📅 Pair blacklist evaluation scheduled every {blacklist_eval_interval}h")
         
         logger.info(f"📅 Retrain check scheduled every {retrain_check_hours}h (retrain if model > {self.settings.RETRAIN_INTERVAL_HOURS}h old)")
         
@@ -1742,6 +2088,19 @@ class MarketMonitor:
         self.is_running = True
         self.started_at = datetime.now()
         
+        # Run initial auto-tune so settings reflect balance + history before first trade
+        try:
+            await self._run_auto_tuner()
+        except Exception as e:
+            logger.warning(f"Initial auto-tuner run failed (non-fatal): {e}")
+
+        # Run initial blacklist evaluation so bad pairs are filtered before first signal
+        if getattr(self.settings, 'ENABLE_PAIR_BLACKLIST', True):
+            try:
+                await self._evaluate_pair_blacklist()
+            except Exception as e:
+                logger.warning(f"Initial blacklist evaluation failed (non-fatal): {e}")
+
         # Run initial analysis (positions first, then signals)
         await self._position_monitoring_loop()
         await self._signal_monitoring_loop()

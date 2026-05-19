@@ -21,7 +21,9 @@ class Settings(BaseSettings):
     # Confidence "sweet spot" upper cap. Empirically (2 weeks of live data),
     # signals with confidence > 0.82 produced negative expectancy (model overfit).
     # Set to 1.0 to disable the upper cap.
-    MAX_CONFIDENCE: float = 0.82
+    # Raised to 0.95: improved calibration (isotonic) makes very-high-confidence
+    # signals trustworthy again; previous 0.82 cap was discarding genuine wins.
+    MAX_CONFIDENCE: float = 0.95
     MONITOR_INTERVAL_SECONDS: int = 60  # Legacy - kept for compatibility
     POSITION_CHECK_INTERVAL: int = 30   # How often to check positions (trailing, breakeven, partial close)
     SIGNAL_CHECK_INTERVAL: int = 180    # How often to generate new signals (3 min for faster entry)
@@ -46,6 +48,16 @@ class Settings(BaseSettings):
     TP_STRATEGY: str = "AUTO"  # AUTO, AGGRESSIVE, HYBRID, or CONSERVATIVE
     AGGRESSIVE_THRESHOLD: float = 500.0   # AUTO mode: Below this = AGGRESSIVE
     PRO_TRADER_THRESHOLD: float = 1000.0  # AUTO mode: Above this = PRO_TRADER, between = HYBRID
+
+    # ===== Adaptive ATR Multipliers per Pair Type =====
+    # Tuned from live trading data: JPY pairs (EURJPY/GBPJPY/USDJPY) showed -$42.91
+    # combined PnL despite 57-74% WR — root cause: SL too tight for JPY noise.
+    # Wider SL on JPY reduces premature stops; trade-off is slightly lower RR which
+    # is compensated by JPY_RR_ADJUSTMENT below.
+    ATR_MULT_JPY_BONUS: float = 1.20      # Multiplier applied to JPY ATR multipliers (+20%)
+    ATR_MULT_GOLD_BONUS: float = 1.0      # Gold currently profitable; configurable but no change
+    MIN_SL_DISTANCE_GOLD_H1: float = 6.0  # Was 5.0 — extra breathing room during H1 spikes
+    JPY_RR_ADJUSTMENT: float = 0.85       # JPY pairs use 85% of standard RR (wider SL = closer TP)
     
     # Risk Management
     MAX_OPEN_POSITIONS: int = 4  # Max concurrent positions
@@ -54,7 +66,7 @@ class Settings(BaseSettings):
     BLOCK_CORRELATED_PAIRS: bool = True  # Don't open if correlated pair already open
     
     # ML Model Quality Safeguards
-    MIN_CV_ACCURACY: float = 0.45  # Minimum cross-validation accuracy (was 0.35; raised for stricter quality gate)
+    MIN_CV_ACCURACY: float = 0.50  # Minimum cross-validation accuracy (raised from 0.45 for stricter quality gate)
     MIN_REALISTIC_WIN_RATE: float = 0.50  # Minimum realistic backtest win rate to trust model (was 0.45)
     MAX_CONSECUTIVE_LOSSES: int = 3  # Stop trading after this many consecutive SL hits
     CONSECUTIVE_LOSS_COOLDOWN_HOURS: int = 4  # Hours to wait after hitting consecutive loss limit
@@ -72,12 +84,17 @@ class Settings(BaseSettings):
     
     # Disable specific timeframes from auto-trading (still used for confluence analysis)
     # Comma-separated, e.g. "H4" or "H4,M15"
-    DISABLED_TRADE_TIMEFRAMES: str = ""  # e.g. "H4" to disable H4 trading
+    # H4 disabled by default based on live performance data: 44 trades, 61% WR, -$29.79 PnL
+    # Will auto-re-enable when performance improves (see _evaluate_timeframe_performance)
+    DISABLED_TRADE_TIMEFRAMES: str = "H4"  # H4 disabled due to negative live expectancy
     
     # Trading Session Filter (UTC hours)
-    # Best trading hours for major pairs
-    TRADING_SESSION_START: int = 2   # 2 AM UTC (Asian session start)
+    # Optimized from 134 live trades: hours 02-06 UTC are net losers (-$73.74),
+    # while London open (07-08) and NY session (16-19) are profitable.
+    # D1 signals are less time-sensitive, so they get an earlier start window.
+    TRADING_SESSION_START: int = 7   # 7 AM UTC (London open — proven winning zone)
     TRADING_SESSION_END: int = 21    # 9 PM UTC (NY close + buffer)
+    TRADING_SESSION_EARLY_START: int = 5  # 5 AM UTC (D1 signals only — less time-sensitive)
     ENABLE_SESSION_FILTER: bool = True  # Enable/disable session filter
     
     # Weekend Protection
@@ -95,7 +112,7 @@ class Settings(BaseSettings):
     # Per-Timeframe LOOKBACK_BARS (optimal for each timeframe)
     LOOKBACK_BARS_H1: int = 3000   # H1: ~4 months of data (3000 hours)
     LOOKBACK_BARS_H4: int = 1800   # H4: ~10 months of data (7200 hours)
-    LOOKBACK_BARS_D1: int = 1000   # D1: ~4 years of data (1000 days)
+    LOOKBACK_BARS_D1: int = 1500   # D1: ~6 years of data (1500 days)
     
     RETRAIN_ON_STARTUP: bool = True  # Retrain outdated models before first signal (delays startup)
     FORCE_RETRAIN_AFTER_HOURS: int = 48  # FORCE retrain if model older than this (no signal until retrained)
@@ -104,7 +121,7 @@ class Settings(BaseSettings):
     # Larger windows = more reliable WR estimate (less noise) but slower & may include stale regime
     BACKTEST_DAYS_H1: int = 60    # H1: 2 months (was 14)
     BACKTEST_DAYS_H4: int = 120   # H4: 4 months (was 30)
-    BACKTEST_DAYS_D1: int = 365   # D1: 1 year (was 60)
+    BACKTEST_DAYS_D1: int = 730   # D1: 2 years (was 365 — more bars for stable WR)
 
     # Backtest Realism Settings
     BACKTEST_SPREAD_PIPS_DEFAULT: float = 1.5    # Average spread for FX majors (pips)
@@ -128,6 +145,19 @@ class Settings(BaseSettings):
     # because we don't yet have enough samples to trust the WR number.
     PROBATIONARY_ALLOW_NEGATIVE_PNL: bool = False  # If True, also allow models with avg_pnl_r <= 0 in probation
 
+    # ===== Pair Performance Blacklist =====
+    # Auto-disable pairs that are consistently losing money based on trade history.
+    # Pairs are re-enabled automatically when performance improves.
+    ENABLE_PAIR_BLACKLIST: bool = True
+    BLACKLIST_LOOKBACK_DAYS: int = 30       # Evaluate last 30 days of trades
+    BLACKLIST_MIN_TRADES: int = 5           # Need at least 5 trades to evaluate
+    BLACKLIST_WIN_RATE_THRESHOLD: float = 0.45   # Disable if WR < 45%
+    BLACKLIST_PNL_THRESHOLD: float = -10.0  # Disable if total PnL < -$10
+    BLACKLIST_COOLDOWN_HOURS: int = 24      # Re-check every 24 hours
+    BLACKLIST_RECOVERY_WIN_RATE: float = 0.50    # Re-enable if WR > 50%
+    BLACKLIST_RECOVERY_PNL: float = 0.0     # Re-enable if PnL > $0
+    BLACKLIST_EXEMPT_PAIRS: str = "XAUUSD"  # Comma-separated pairs that cannot be blacklisted
+
     # ===== Live Performance Tracker (Layer 4: Self-Correcting Feedback) =====
     # After enough live trades, auto-adjust lot size based on real WR vs backtest WR.
     # Models that consistently underperform vs backtest expectations get throttled
@@ -136,7 +166,42 @@ class Settings(BaseSettings):
     LIVE_PERFORMANCE_LOOKBACK_DAYS: int = 30      # Window of recent live history to evaluate
     MIN_LIVE_TRADES_FOR_ADJUSTMENT: int = 10      # Need ≥ N closed live trades before adjusting
     LIVE_PERF_BLOCK_RATIO: float = 0.50           # If live WR < 50% of backtest WR, BLOCK signals
-    
+
+    # ===== Data Source Settings =====
+    ENFORCE_MT5_FOR_TRAINING: bool = True  # Require MT5 data for model training (not yfinance)
+
+    # ===== News Event Filter =====
+    # Block trading around high-impact news events (NFP, CPI, FOMC, etc.)
+    ENABLE_NEWS_FILTER: bool = True
+    NEWS_BLOCK_MINUTES_BEFORE: int = 30   # Stop trading X minutes before news
+    NEWS_BLOCK_MINUTES_AFTER: int = 30    # Resume trading X minutes after news
+    NEWS_IMPACT_LEVELS: str = "high"      # Comma-separated: "high,medium" or "high" only
+
+    # ===== Drawdown Recovery =====
+    # Reduce risk when account is in drawdown, restore when recovered
+    ENABLE_DRAWDOWN_RECOVERY: bool = True
+    DRAWDOWN_THRESHOLD_PERCENT: float = 5.0      # Trigger when equity < balance - 5%
+    DRAWDOWN_RISK_MULTIPLIER: float = 0.5        # Use 50% of normal risk during drawdown
+    RECOVERY_THRESHOLD_PERCENT: float = 98.0     # Restore normal risk when equity ≥ 98% of balance
+
+    # ===== Compounding Boost =====
+    # Increase risk as account grows (profit-compounding)
+    ENABLE_COMPOUNDING_BOOST: bool = True
+    COMPOUNDING_GROWTH_TIERS: str = "20,40,60,100"   # % growth from baseline
+    COMPOUNDING_RISK_BONUS: str = "0.005,0.010,0.015,0.020"  # Risk bonus per tier
+    COMPOUNDING_INITIAL_BALANCE: float = 0.0     # 0 = auto-detect from first run
+
+    # ===== Time-of-Day Filter =====
+    # Block trading during historically unprofitable hours, boost during good hours
+    ENABLE_TIME_OF_DAY_FILTER: bool = True
+    TIME_TRACKER_MIN_TRADES: int = 5            # Need ≥ N trades per hour before evaluating
+    TIME_TRACKER_BLOCK_THRESHOLD: float = 0.30  # Block hour if WR < 30%
+    TIME_TRACKER_BOOST_THRESHOLD: float = 0.65  # Boost lot if WR > 65%
+
+    # ===== Auto-Tuner Lock =====
+    # Prevent auto-tuner from modifying these settings (comma-separated)
+    AUTO_TUNER_LOCKED_SETTINGS: str = "MAX_OPEN_POSITIONS,DISABLED_TRADE_TIMEFRAMES"
+
     # MT5 Auto Trading Configuration
     MT5_ACCOUNT: int = 0  # MT5 account number
     MT5_PASSWORD: str = ""  # MT5 password
@@ -146,7 +211,7 @@ class Settings(BaseSettings):
     # Early breakeven: lock SL to (entry + small buffer) once unrealized profit
     # reaches this many R-multiples (where 1R = SL distance), even before TP1.
     # 0.0 disables. 0.5 means: as soon as price moves 50% of the way to TP1, lock breakeven.
-    MT5_EARLY_BREAKEVEN_R: float = 0.5
+    MT5_EARLY_BREAKEVEN_R: float = 0.7
     MT5_EARLY_BREAKEVEN_BUFFER_PIPS: int = 2  # SL placed entry + 2 pips when early breakeven triggers
     MT5_PARTIAL_CLOSE: bool = True  # Enable partial close at TP levels
     MT5_TRAILING_STOP: bool = True  # Enable trailing stop
@@ -155,6 +220,22 @@ class Settings(BaseSettings):
     MT5_TRAILING_STOP_PIPS_D1: int = 50  # D1: much wider trailing for daily trades
     MT5_TRAILING_STEP_PIPS: int = 5  # Move trailing stop every X pips of profit
     MT5_TRAILING_AFTER_TP1: bool = True  # Only start trailing after TP1 hit
+
+    # ===== R-based Tiered Profit Lock & Trailing (anti-noise) =====
+    # After TP1 hits, instead of moving SL to TP1 price (which gets stopped out
+    # by spread/noise for tiny profit), lock SL at entry + (R fraction × initial risk).
+    # This locks a portion of the gain as profit while leaving room to breathe.
+    MT5_TP1_LOCK_R_H1: float = 0.3   # H1: lock 30% of risk as profit after TP1
+    MT5_TP1_LOCK_R_H4: float = 0.4   # H4: lock 40% (slightly more room for swing)
+    MT5_TP1_LOCK_R_D1: float = 0.5   # D1: lock 50% (most room for daily noise)
+
+    # R-based trailing distances (fraction of initial risk).
+    # Phase 1 (after early BE, before TP1): trail at entry + 0.2R (protect capital)
+    # Phase 2 (after TP1 hit): trail at MFE - PHASE2_R (lock half of run-up)
+    # Phase 3 (after TP2 hit): trail at MFE - PHASE3_R (tighter, lock more)
+    MT5_TRAIL_PHASE1_R: float = 0.2
+    MT5_TRAIL_PHASE2_R: float = 0.5
+    MT5_TRAIL_PHASE3_R: float = 0.3
     MT5_LOT_SIZE: float = 0.01  # Default lot size for trades
     MT5_LOT_SIZE_XAUUSD: float = 0.01  # Reduced lot for Gold (high volatility)
     MT5_CENT_ACCOUNT: bool = False  # True jika menggunakan akun Standard Cent (lot 1,000 units)
@@ -315,7 +396,7 @@ YFINANCE_TICKERS = {
     "EURAUD": "EURAUD=X",
     "EURJPY": "EURJPY=X",
     "GBPJPY": "GBPJPY=X",
-    "XAUUSD": "GC=F",  # Gold futures (CME)
+    "XAUUSD": "XAUUSD=X",  # Gold spot (was GC=F futures — spot ticker more reliable for FX brokers)
     "XAGUSD": "SI=F",  # Silver futures (CME)
 }
 
@@ -359,9 +440,25 @@ CORRELATED_PAIRS = {
 }
 
 
+def _parse_log_date(filename: str) -> datetime | None:
+    """Parse date from log filename (e.g. app_2026-04-29_14-31-30_470558.log).
+    
+    Using filename date is more reliable than mtime on Windows, where mtime
+    can be updated when a file is opened/read, making old files appear recent.
+    """
+    try:
+        # Format: app_YYYY-MM-DD_HH-MM-SS_microseconds.log
+        parts = filename.split("_")
+        date_str = parts[1]  # YYYY-MM-DD
+        return datetime.strptime(date_str, "%Y-%m-%d")
+    except (IndexError, ValueError):
+        return None
+
+
 def cleanup_old_logs(max_age_days: int = 3) -> int:
     """
-    Delete log files older than specified days
+    Delete log files older than specified days.
+    Uses filename date (not mtime) for reliable detection on Windows.
     
     Args:
         max_age_days: Maximum age of log files to keep (default 3 days)
@@ -376,19 +473,23 @@ def cleanup_old_logs(max_age_days: int = 3) -> int:
     try:
         # Clean up app logs (3 days retention)
         for log_file in LOGS_DIR.glob("app_*.log"):
-            # Get file modification time
-            file_mtime = datetime.fromtimestamp(log_file.stat().st_mtime)
+            file_date = _parse_log_date(log_file.name)
+            if file_date is None:
+                # Fallback to mtime if filename format is unexpected
+                file_date = datetime.fromtimestamp(log_file.stat().st_mtime)
             
-            if file_mtime < cutoff_date:
+            if file_date < cutoff_date:
                 log_file.unlink()
                 deleted_count += 1
                 logger.debug(f"Deleted old log: {log_file.name}")
         
         # Clean up error logs (7 days retention)
         for log_file in LOGS_DIR.glob("errors_*.log"):
-            file_mtime = datetime.fromtimestamp(log_file.stat().st_mtime)
+            file_date = _parse_log_date(log_file.name)
+            if file_date is None:
+                file_date = datetime.fromtimestamp(log_file.stat().st_mtime)
             
-            if file_mtime < cutoff_date_errors:
+            if file_date < cutoff_date_errors:
                 log_file.unlink()
                 deleted_count += 1
                 logger.debug(f"Deleted old error log: {log_file.name}")

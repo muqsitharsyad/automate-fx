@@ -161,7 +161,7 @@ class SignalGenerator:
         if not getattr(self.settings, 'ENABLE_MTF_CONFLUENCE', True):
             return True, "MTF confluence disabled"
         
-        min_agreement = getattr(self.settings, 'MTF_MIN_AGREEMENT', 2)
+        min_agreement = getattr(self.settings, 'MTF_MIN_AGREEMENT', 1)
         bias = self._get_higher_timeframe_bias(pair, current_tf)
         
         # Count agreements - ignore neutral/none (they have no opinion)
@@ -210,7 +210,7 @@ class SignalGenerator:
             'H1': {
                 'min_confidence': base_confidence,  # From .env
                 'max_confidence': max_confidence,
-                'min_adx': 12,           # Lowered from 15 - many pairs consolidating
+                'min_adx': 10,           # Relaxed from 12 - catch more trends
                 'min_market_health': 35, # Lowered - use as soft filter
                 'max_hold_candles': 24,  # 24 hours
                 'min_realistic_wr': 45,  # Trust model if > 45% WR
@@ -226,7 +226,7 @@ class SignalGenerator:
             'D1': {
                 'min_confidence': max(base_confidence - 0.05, 0.60),  # Slightly lower for D1
                 'max_confidence': max_confidence,
-                'min_adx': 10,           # Lowered from 12 - daily often ranges
+                'min_adx': 8,            # Relaxed from 10 - daily often ranges
                 'min_market_health': 30, # Lowered - D1 more reliable
                 'max_hold_candles': 5,   # 5 days
                 'min_realistic_wr': 45,
@@ -374,7 +374,7 @@ class SignalGenerator:
             elif strategy_mode == 'HYBRID':
                 max_sl_distance = {'M15': 0.20, 'M30': 0.30, 'H1': 0.50, 'H4': 0.80, 'D1': 1.10}.get(timeframe, 0.50)
             else:  # PRO_TRADER
-                max_sl_distance = {'M15': 0.25, 'M30': 0.40, 'H1': 0.60, 'H4': 1.00, 'D1': 1.40}.get(timeframe, 0.60)
+                max_sl_distance = {'M15': 0.25, 'M30': 0.40, 'H1': 0.60, 'H4': 1.00, 'D1': 1.80}.get(timeframe, 0.60)
                 
         elif is_gold:
             # Gold: $1 = 1 point — H1 caps widened to match increased atr_mult
@@ -402,7 +402,32 @@ class SignalGenerator:
             else:  # PRO_TRADER
                 max_sl_distance = {'M15': 0.0018, 'M30': 0.0025, 'H1': 0.0040, 'H4': 0.0065, 'D1': 0.0095}.get(timeframe, 0.0040)
         
+        # ====== MINIMUM SL FLOOR (prevent too-tight SL that gets swept by noise) ======
+        # Applied to ALL pairs uniformly (same structure as max_sl_distance).
+        # Higher TF needs wider min SL because each candle = larger range.
+        if is_jpy_pair:
+            # JPY: 0.01 = 1 pip
+            min_sl_distance = {'M15': 0.08, 'M30': 0.12, 'H1': 0.20, 'H4': 0.50, 'D1': 1.50}.get(timeframe, 0.20)
+        elif is_gold:
+            # Gold: $1 = 1 point
+            min_sl_distance = {'M15': 1.5, 'M30': 2.5, 'H1': 5.0, 'H4': 8.0, 'D1': 15.0}.get(timeframe, 5.0)
+        elif is_silver:
+            min_sl_distance = {'H1': 0.05, 'H4': 0.10, 'D1': 0.20}.get(timeframe, 0.05)
+        else:
+            # Regular pairs: 0.0001 = 1 pip
+            min_sl_distance = {'M15': 0.0008, 'M30': 0.0012, 'H1': 0.0018, 'H4': 0.0035, 'D1': 0.0060}.get(timeframe, 0.0018)
+        
         # ====== PAIR-SPECIFIC ATR MULTIPLIERS & RR RATIOS ======
+        # Adaptive bonuses from config (tuned from live trading data analysis)
+        _atr_jpy_bonus = getattr(self.settings, 'ATR_MULT_JPY_BONUS', 1.20)
+        _atr_gold_bonus = getattr(self.settings, 'ATR_MULT_GOLD_BONUS', 1.0)
+        _jpy_rr_adj = getattr(self.settings, 'JPY_RR_ADJUSTMENT', 0.85)
+        _min_sl_gold_h1 = getattr(self.settings, 'MIN_SL_DISTANCE_GOLD_H1', 6.0)
+
+        # Override min_sl_distance for Gold H1 from config
+        if is_gold and timeframe == 'H1':
+            min_sl_distance = _min_sl_gold_h1
+
         if is_gold:
             # Gold: ATR multipliers based on strategy mode
             # H1 widened (was 1.0/1.1/1.2) to prevent premature SL sweep from intraday spikes
@@ -416,7 +441,12 @@ class SignalGenerator:
                 atr_mult = {'M15': 1.0, 'M30': 1.2, 'H1': 1.5, 'H4': 1.8, 'D1': 2.2}.get(timeframe, 1.5)
                 rr_ratio = 1.8
             lookback = {'M15': 10, 'M30': 12, 'H1': 18, 'H4': 22, 'D1': 28}.get(timeframe, 18)
-            
+
+            # Apply gold ATR bonus (configurable, default 1.0 = no change)
+            if _atr_gold_bonus != 1.0:
+                atr_mult *= _atr_gold_bonus
+                logger.debug(f"📐 {pair} {timeframe}: applying {_atr_gold_bonus}x ATR bonus for Gold")
+
         elif is_silver:
             if strategy_mode == 'AGGRESSIVE':
                 atr_mult = {'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(timeframe, 1.0)
@@ -428,10 +458,13 @@ class SignalGenerator:
                 atr_mult = {'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(timeframe, 1.2)
                 rr_ratio = 1.8
             lookback = 15
-        
+
         elif is_jpy_pair:
-            # ====== JPY PAIRS: Reduced multipliers ======
-            # JPY pairs have large ATR values (1.0-2.0), need tighter multipliers
+            # ====== JPY PAIRS: Adaptive multipliers ======
+            # Live data shows JPY pairs losing money due to noise stops.
+            # Base multipliers are increased by ATR_MULT_JPY_BONUS (default +20%)
+            # to give wider SL breathing room. RR is reduced by JPY_RR_ADJUSTMENT
+            # (default 85%) to keep TP hit rate high with the wider SL.
             if strategy_mode == 'AGGRESSIVE':
                 atr_mult = {
                     'M15': 0.6,
@@ -441,6 +474,8 @@ class SignalGenerator:
                     'D1': 1.5
                 }.get(timeframe, 1.0)
                 rr_ratio = {'M15': 1.0, 'M30': 1.0, 'H1': 1.3, 'H4': 1.3, 'D1': 1.3}.get(timeframe, 1.3)
+                # AGGRESSIVE: +15% ATR bonus (slightly less than full bonus for tighter trades)
+                _jpy_mode_bonus = 1.0 + (_atr_jpy_bonus - 1.0) * 0.75  # 75% of bonus → ~1.15
             elif strategy_mode == 'HYBRID':
                 atr_mult = {
                     'M15': 0.7,
@@ -450,6 +485,8 @@ class SignalGenerator:
                     'D1': 1.8
                 }.get(timeframe, 1.1)
                 rr_ratio = {'M15': 1.2, 'M30': 1.3, 'H1': 1.6, 'H4': 1.6, 'D1': 1.6}.get(timeframe, 1.6)
+                # HYBRID: full ATR bonus (1.20x)
+                _jpy_mode_bonus = _atr_jpy_bonus
             else:  # PRO_TRADER
                 atr_mult = {
                     'M15': 0.8,
@@ -459,12 +496,30 @@ class SignalGenerator:
                     'D1': 2.0
                 }.get(timeframe, 1.2)
                 rr_ratio = {'M15': 1.5, 'M30': 1.5, 'H1': 2.0, 'H4': 2.0, 'D1': 2.0}.get(timeframe, 2.0)
-            
+                # PRO_TRADER: +25% ATR bonus (widest SL for swing trades)
+                _jpy_mode_bonus = 1.0 + (_atr_jpy_bonus - 1.0) * 1.25  # 125% of bonus → ~1.25
+
+            # Apply JPY ATR bonus
+            atr_mult *= _jpy_mode_bonus
+
+            # Apply JPY RR adjustment (reduce RR to keep TP closer with wider SL)
+            if isinstance(rr_ratio, dict):
+                rr_ratio = {k: v * _jpy_rr_adj for k, v in rr_ratio.items()}
+            else:
+                rr_ratio *= _jpy_rr_adj
+
+            # Also increase max_sl_distance for JPY by 15% to accommodate wider ATR
+            max_sl_distance *= 1.15
+
+            logger.info(f"📐 {pair} {timeframe} [{strategy_mode}]: applying {_jpy_mode_bonus:.2f}x ATR bonus for JPY pair (RR adj: {_jpy_rr_adj})")
+
             lookback = {'M15': 10, 'M30': 12, 'H1': 15, 'H4': 18, 'D1': 20}.get(timeframe, 15)
-            
+
         elif strategy_mode == 'AGGRESSIVE':
-            # ====== AGGRESSIVE MODE: Tight TP for all pairs ======
+            # ====== AGGRESSIVE MODE: Higher RR for small accounts ======
             # Best for: < $500 accounts, quick compound, high win rate
+            # RR raised from 1.3 → 1.5 (H1), 1.6 (H4/D1) so each win
+            # genuinely outweighs each loss when SL is hit.
             atr_mult = {
                 'M15': 1.0,
                 'M30': 1.2,
@@ -472,15 +527,15 @@ class SignalGenerator:
                 'H4': 1.8,
                 'D1': 2.2
             }.get(timeframe, 1.4)
-            
+
             rr_ratio = {
-                'M15': 1.0,
-                'M30': 1.0,
-                'H1': 1.3,
-                'H4': 1.3,
-                'D1': 1.3
-            }.get(timeframe, 1.3)
-            
+                'M15': 1.2,
+                'M30': 1.3,
+                'H1': 1.5,
+                'H4': 1.6,
+                'D1': 1.6
+            }.get(timeframe, 1.5)
+
             lookback = {
                 'M15': 10,
                 'M30': 12,
@@ -488,7 +543,7 @@ class SignalGenerator:
                 'H4': 20,
                 'D1': 25
             }.get(timeframe, 15)
-            
+
         elif strategy_mode == 'HYBRID':
             # ====== HYBRID MODE: Balanced approach ======
             # Best for: $500-$1000, balance between growth and protection
@@ -500,7 +555,7 @@ class SignalGenerator:
                 'H4': 2.0,   # Between 1.8 (aggressive) and 2.2 (pro)
                 'D1': 2.6    # Between 2.2 (aggressive) and 3.0 (pro)
             }.get(timeframe, 1.6)
-            
+
             rr_ratio = {
                 'M15': 1.2,
                 'M30': 1.3,
@@ -508,7 +563,7 @@ class SignalGenerator:
                 'H4': 1.6,
                 'D1': 1.6
             }.get(timeframe, 1.6)
-            
+
             lookback = {
                 'M15': 12,
                 'M30': 14,
@@ -516,7 +571,7 @@ class SignalGenerator:
                 'H4': 22,
                 'D1': 28
             }.get(timeframe, 18)
-            
+
         else:
             # ====== PRO TRADER MODE: Balanced TP ======
             # Best for: > $1000 accounts, patient swing trading
@@ -528,7 +583,7 @@ class SignalGenerator:
                 'H4': 2.2,
                 'D1': 3.0
             }.get(timeframe, 1.5)
-            
+
             rr_ratio = {
                 'M15': 1.5,
                 'M30': 1.5,
@@ -536,7 +591,7 @@ class SignalGenerator:
                 'H4': 2.0,
                 'D1': 2.0
             }.get(timeframe, 2.0)
-            
+
             lookback = {
                 'M15': 15,
                 'M30': 15,
@@ -545,9 +600,15 @@ class SignalGenerator:
                 'D1': 30
             }.get(timeframe, 20)
         
+        # ====== VALIDATE MIN/MAX SL CONSISTENCY ======
+        # Prevent anomaly where min_sl > max_sl (e.g. JPY D1 PRO_TRADER before fix)
+        if min_sl_distance > max_sl_distance:
+            logger.warning(f"⚠️ {pair} {timeframe}: min_sl ({min_sl_distance}) > max_sl ({max_sl_distance}), using min as max")
+            max_sl_distance = min_sl_distance * 1.2
+
         recent_low = float(df['low'].iloc[-lookback:].min())
         recent_high = float(df['high'].iloc[-lookback:].max())
-        
+
         # rr_ratio already set per-pair above - don't override here
         
         if side == SignalSide.LONG:
@@ -564,18 +625,30 @@ class SignalGenerator:
                 stop_loss = close - max_sl_distance
                 sl_distance = max_sl_distance
             
+            # ====== ENFORCE MIN SL DISTANCE ======
+            # Prevent too-tight SL that gets swept by normal market noise
+            if sl_distance < min_sl_distance:
+                logger.info(f"⚠️ SL too tight for {pair} {timeframe}: {sl_distance:.5f} -> widened to {min_sl_distance:.5f}")
+                stop_loss = close - min_sl_distance
+                sl_distance = min_sl_distance
+            
             risk = close - stop_loss
             take_profit = close + (risk * rr_ratio)
-            
-            # Adaptive TP R-multiples based on strategy mode
-            # Tighter TPs = higher hit rate, more consistent profits
+
+            # ===== Adaptive TP R-multiples based on strategy mode ======
+            # Key fix for small accounts: TP1 at 1.0R (not 0.8R) ensures
+            # minimum win = 1R even if stopped at BE after TP1.
+            # This reverses the negative R:R ratio problem.
             if strategy_mode == 'AGGRESSIVE':
-                tp_r = [0.5, 1.0, 1.8]  # Tight TP1 (high hit rate) + wider runners
+                # Small account: lock profit early, TP1=1.0R for guaranteed +1R minimum
+                tp_r = [1.0, 1.5, 2.2]
             elif strategy_mode == 'HYBRID':
-                tp_r = [0.6, 1.0, 1.6]
+                # Medium account: balanced approach
+                tp_r = [0.9, 1.4, 2.0]
             else:  # PRO_TRADER
-                tp_r = [0.7, 1.2, 2.0]
-            
+                # Large account: can afford to let runners work
+                tp_r = [0.8, 1.3, 2.0]
+
             tp_levels = [
                 {'r': tp_r[0], 'price': close + (risk * tp_r[0]), 'size': 0.40},
                 {'r': tp_r[1], 'price': close + (risk * tp_r[1]), 'size': 0.35},
@@ -594,18 +667,30 @@ class SignalGenerator:
                 stop_loss = close + max_sl_distance
                 sl_distance = max_sl_distance
             
+            # ====== ENFORCE MIN SL DISTANCE ======
+            # Prevent too-tight SL that gets swept by normal market noise
+            if sl_distance < min_sl_distance:
+                logger.info(f"⚠️ SL too tight for {pair} {timeframe}: {sl_distance:.5f} -> widened to {min_sl_distance:.5f}")
+                stop_loss = close + min_sl_distance
+                sl_distance = min_sl_distance
+            
             risk = stop_loss - close
             take_profit = close - (risk * rr_ratio)
-            
-            # Adaptive TP R-multiples based on strategy mode
-            # Tight TP1 = high hit rate, TP2/TP3 as bonus runners
+
+            # ===== Adaptive TP R-multiples based on strategy mode ======
+            # Key fix for small accounts: TP1 at 1.0R (not 0.8R) ensures
+            # minimum win = 1R even if stopped at BE after TP1.
+            # This reverses the negative R:R ratio problem.
             if strategy_mode == 'AGGRESSIVE':
-                tp_r = [0.5, 1.0, 1.8]  # Tight TP1 (high hit rate) + wider runners
+                # Small account: lock profit early, TP1=1.0R for guaranteed +1R minimum
+                tp_r = [1.0, 1.5, 2.2]
             elif strategy_mode == 'HYBRID':
-                tp_r = [0.6, 1.0, 1.6]
+                # Medium account: balanced approach
+                tp_r = [0.9, 1.4, 2.0]
             else:  # PRO_TRADER
-                tp_r = [0.7, 1.2, 2.0]
-            
+                # Large account: can afford to let runners work
+                tp_r = [0.8, 1.3, 2.0]
+
             tp_levels = [
                 {'r': tp_r[0], 'price': close - (risk * tp_r[0]), 'size': 0.40},
                 {'r': tp_r[1], 'price': close - (risk * tp_r[1]), 'size': 0.35},
@@ -1180,6 +1265,36 @@ class SignalGenerator:
                 f"✅ {pair} {timeframe} LIVE OK - {live_perf.get('reason', '')}"
             )
 
+        # ========== NEWS EVENT FILTER ==========
+        # Block trades 30 min before/after high-impact news (NFP, FOMC, ECB, CPI, etc.)
+        if getattr(self.settings, 'ENABLE_NEWS_FILTER', True):
+            try:
+                from ..monitor.news_filter import news_filter
+                blocked, reason = news_filter.is_blocked(pair)
+                if blocked:
+                    logger.warning(f"📰 {pair} {timeframe} BLOCKED by NEWS FILTER: {reason}")
+                    return None
+            except Exception as e:
+                logger.debug(f"News filter check failed: {e}")
+
+        # ========== TIME-OF-DAY FILTER ==========
+        # Use historical hourly WR per pair to weight (or block) signal confidence
+        time_multiplier = 1.0
+        if getattr(self.settings, 'ENABLE_TIME_OF_DAY_FILTER', True):
+            try:
+                from ..monitor.time_tracker import time_of_day_tracker
+                from datetime import timezone
+                hour_utc = datetime.now(timezone.utc).hour
+                time_multiplier, time_reason = time_of_day_tracker.get_hour_multiplier(pair, hour_utc)
+                if time_multiplier <= 0:
+                    logger.warning(f"⏰ {pair} {timeframe} BLOCKED by TIME FILTER (hour {hour_utc}): {time_reason}")
+                    return None
+                elif time_multiplier < 1.0:
+                    logger.info(f"⏰ {pair} {timeframe} TIME THROTTLE (hour {hour_utc}): {time_reason}")
+            except Exception as e:
+                logger.debug(f"Time-of-day check failed: {e}")
+                time_multiplier = 1.0
+
         # Check model reliability before generating signal
         model_reliability = trainer.get_reliability_score()
         realistic_wr = model_reliability.get('realistic_win_rate') or 0
@@ -1197,6 +1312,15 @@ class SignalGenerator:
         except Exception as e:
             logger.error(f"Prediction error: {e}")
             return None
+
+        # Apply time-of-day multiplier to confidence (from earlier check)
+        if time_multiplier < 1.0:
+            original_conf = confidence
+            confidence = confidence * time_multiplier
+            logger.debug(
+                f"⏰ {pair} {timeframe} confidence adjusted: "
+                f"{original_conf:.1%} × {time_multiplier:.2f} = {confidence:.1%}"
+            )
         
         # ========== CANDLE MATURITY FILTER ==========
         # Prevent entry on newly opened candles where price is still noisy
@@ -1321,16 +1445,17 @@ class SignalGenerator:
         # ========== RSI EXTREME FILTER ==========
         # Block entries at RSI extremes (buying overbought / selling oversold)
         rsi = float(indicators['rsi14'].iloc[-1]) if 'rsi14' in indicators else 50
-        if prediction == 1 and rsi > 75:
-            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - LONG at RSI overbought ({rsi:.1f} > 75)")
+        if prediction == 1 and rsi > 78:
+            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - LONG at RSI overbought ({rsi:.1f} > 78)")
             return None
-        if prediction == -1 and rsi < 25:
-            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT at RSI oversold ({rsi:.1f} < 25)")
+        if prediction == -1 and rsi < 22:
+            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT at RSI oversold ({rsi:.1f} < 22)")
             return None
         
         # ========== BOLLINGER BAND EXTREME FILTER ==========
         # Block entries when price is at the extreme of Bollinger Bands
-        if 'bb_upper' in indicators and 'bb_lower' in indicators:
+        # Disabled for D1 - daily candles often trend beyond BB extremes
+        if 'bb_upper' in indicators and 'bb_lower' in indicators and timeframe != 'D1':
             close_val = float(df['close'].iloc[-1])
             bb_upper = float(indicators['bb_upper'].iloc[-1])
             bb_lower = float(indicators['bb_lower'].iloc[-1])
@@ -1447,21 +1572,33 @@ class SignalGenerator:
                     entry_price = mt5_price
                     logger.info(f"📊 {pair} Using MT5 real-time tick: {mt5_price:.5f} (adjusted SL/TP)")
         
-        # Pip value calculation
+        # Pip value calculation (display/risk math)
+        # XAU/XAG: industry standard 1 pip = $1 movement (price digit before decimal)
         pip_value = 0.01 if 'JPY' in pair else 0.0001
-        if pair in ['XAUUSD', 'XAGUSD']:
-            pip_value = 0.01  # Gold/Silver uses 0.01
+        if pair == 'XAUUSD':
+            pip_value = 1.0  # Gold: $1 = 1 pip (standard)
+        elif pair == 'XAGUSD':
+            pip_value = 0.01  # Silver: $0.01 = 1 pip (standard)
+        
+        # Smaller "zone unit" for entry zone calculation (must stay tight)
+        # XAU pip_value=1.0 is too large for ±10 pip zones → use 0.10 (10 cents) for zone math
+        if pair == 'XAUUSD':
+            zone_unit = 0.10
+        elif pair == 'XAGUSD':
+            zone_unit = 0.001
+        else:
+            zone_unit = pip_value
         
         # Calculate entry zone based on ATR and timeframe
         atr = df['atr'].iloc[-1] if 'atr' in df.columns and not pd.isna(df['atr'].iloc[-1]) else 0
         
         # Entry zone: ±0.3 ATR or minimum 5-10 pips based on timeframe
         zone_multiplier = {'M15': 0.2, 'M30': 0.25, 'H1': 0.3, 'H4': 0.35, 'D1': 0.4}.get(timeframe, 0.3)
-        zone_buffer = atr * zone_multiplier if atr > 0 else pip_value * 10  # Fallback to 10 pips
+        zone_buffer = atr * zone_multiplier if atr > 0 else zone_unit * 10  # Fallback to 10 pips
         
         # Minimum zone based on timeframe (in pips)
         min_zone_pips = {'M15': 5, 'M30': 7, 'H1': 10, 'H4': 15, 'D1': 20}.get(timeframe, 10)
-        min_zone = min_zone_pips * pip_value
+        min_zone = min_zone_pips * zone_unit
         zone_buffer = max(zone_buffer, min_zone)
         
         # For LONG: entry zone below current price, for SHORT: above current price
@@ -1490,10 +1627,11 @@ class SignalGenerator:
         )
         
         # Calculate potential profit/loss
+        # USD value per 1 pip per 1 lot (must match pip_value definition above)
         if pair == 'XAUUSD':
-            pip_value_usd = 1  # $1 per pip per lot for gold
+            pip_value_usd = 100  # 1 pip = $1 move × 100 oz contract = $100 per lot
         elif pair == 'XAGUSD':
-            pip_value_usd = 5  # $5 per pip per lot for silver (5000 oz contract)
+            pip_value_usd = 50  # 1 pip = $0.01 move × 5000 oz contract = $50 per lot
         elif 'JPY' in pair:
             pip_value_usd = 10  # ~$10 per pip per lot
         else:

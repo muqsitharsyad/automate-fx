@@ -1,0 +1,34 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \"import py_compile; py_compile.compile\\('app/config.py', doraise=True\\); print\\('config.py OK'\\)\")",
+      "Bash(python -c \"import py_compile; py_compile.compile\\('app/trading/mt5_trader.py', doraise=True\\); print\\('mt5_trader.py OK'\\)\")",
+      "Bash(python -c \"from app.config import get_settings; s = get_settings\\(\\); print\\('EARLY_BE_R=', s.MT5_EARLY_BREAKEVEN_R\\); print\\('TP1_LOCK_H1=', s.MT5_TP1_LOCK_R_H1\\); print\\('TP1_LOCK_H4=', s.MT5_TP1_LOCK_R_H4\\); print\\('TP1_LOCK_D1=', s.MT5_TP1_LOCK_R_D1\\); print\\('TRAIL_P1=', s.MT5_TRAIL_PHASE1_R\\); print\\('TRAIL_P2=', s.MT5_TRAIL_PHASE2_R\\); print\\('TRAIL_P3=', s.MT5_TRAIL_PHASE3_R\\)\")",
+      "Bash(python -c ' *)",
+      "Bash(python -c \"from app.config import settings; print\\('Config loaded OK'\\); print\\(f'EARLY_BE_R: {settings.MT5_EARLY_BREAKEVEN_R}'\\); print\\(f'TP1_LOCK_H1: {settings.MT5_TP1_LOCK_R_H1}'\\); print\\(f'SESSION_START: {settings.TRADING_SESSION_START}'\\); print\\(f'DISABLED_TF: {settings.DISABLED_TRADE_TIMEFRAMES}'\\); print\\(f'BLACKLIST: {settings.ENABLE_PAIR_BLACKLIST}'\\)\")",
+      "Bash(python -c \"import app.signals.generator; import app.auto_tuner; print\\('Imports OK'\\)\")",
+      "Bash(curl -s http://127.0.0.1:8000/api/signals)",
+      "Bash(python -m json.tool)",
+      "Bash(curl -s http://127.0.0.1:8000/api/history)",
+      "Bash(taskkill /F /FI \"WINDOWTITLE eq *uvicorn*\")",
+      "Bash(.venv/Scripts/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload)",
+      "Bash(curl -s http://127.0.0.1:8000/api/health)",
+      "Bash(curl -s http://127.0.0.1:8000/api/trade-history?limit=5)",
+      "Bash(curl -s \"http://127.0.0.1:8000/api/trades/history?limit=5\")",
+      "Bash(curl -s http://127.0.0.1:8000/api/signal/EURUSD)",
+      "Bash(tasklist)",
+      "Bash(taskkill /F /PID 21568)",
+      "Bash(.venv/Scripts/python -c ' *)",
+      "Bash(taskkill /F /PID 16112)",
+      "Bash(netstat -ano)",
+      "Bash(powershell -Command \"Stop-Process -Id 21568 -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 3; Get-Process -Id 21568 -ErrorAction SilentlyContinue\")",
+      "Bash(.venv/Scripts/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000)",
+      "Bash(curl -s \"http://127.0.0.1:8000/api/trades/history?limit=3\")",
+      "Bash(curl -s \"http://127.0.0.1:8000/api/mt5/status\")",
+      "Bash(curl -s \"http://127.0.0.1:8000/api/models/reliability-summary\")",
+      "Bash(curl -s http://127.0.0.1:8000/ -o /dev/null -w \"%{http_code}\")",
+      "Bash(curl -s \"http://127.0.0.1:8000/api/trades/history?limit=10\")",
+      "Bash(curl -s http://127.0.0.1:8000/api/status)"
+    ]
+  }
+}

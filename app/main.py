@@ -666,6 +666,59 @@ async def get_all_models_reliability(refresh: bool = False):
     }
 
 
+# ============== Auto-Tuner Endpoints ==============
+
+@app.post("/api/auto-tune/run")
+async def run_auto_tuner_endpoint():
+    """Manually trigger an auto-tuning cycle. Returns the snapshot of changes."""
+    from .auto_tuner import run_auto_tune
+    import asyncio as _asyncio
+    loop = _asyncio.get_event_loop()
+    snapshot = await loop.run_in_executor(None, run_auto_tune)
+    return {
+        "message": "Auto-tune cycle complete",
+        "applied_count": len(snapshot.get("applied_changes", {})),
+        "snapshot": snapshot,
+    }
+
+
+@app.get("/api/auto-tune/log")
+async def get_auto_tune_log(limit: int = 10):
+    """Return the last N auto-tuning cycle snapshots for audit/inspection."""
+    from .auto_tuner import get_last_tune_log
+    return {"entries": get_last_tune_log(limit=limit)}
+
+
+@app.get("/api/auto-tune/current")
+async def get_current_tuned_settings():
+    """Return the current effective values of all auto-tuned settings."""
+    from .config import get_settings
+    s = get_settings()
+    keys = [
+        # Balance-tier driven
+        "ACCOUNT_SIZE",
+        "RISK_PER_TRADE",
+        "MAX_OPEN_POSITIONS",
+        "MAX_DAILY_LOSS_PERCENT",
+        "MAX_SIGNALS_PER_DAY",
+        "MAX_CONSECUTIVE_LOSSES",
+        "CONSECUTIVE_LOSS_COOLDOWN_HOURS",
+        "PROBATIONARY_LOT_MULTIPLIER",
+        "TP_STRATEGY",
+        # History driven
+        "MIN_CONFIDENCE",
+        "MAX_CONFIDENCE",
+        "MTF_MIN_AGREEMENT",
+        "MT5_EARLY_BREAKEVEN_R",
+        "MT5_TRAILING_STOP_PIPS",
+        "MT5_TRAILING_STOP_PIPS_H4",
+        "MT5_TRAILING_STOP_PIPS_D1",
+        "LIVE_PERF_BLOCK_RATIO",
+        "DISABLED_TRADE_TIMEFRAMES",
+    ]
+    return {"current": {k: getattr(s, k, None) for k in keys}}
+
+
 # ============== Monitor Endpoints ==============
 
 @app.post("/api/monitor/start")

@@ -586,6 +586,14 @@ class EnsembleTrainer:
             cv_std = all_metrics[name]['cv_std']
             cv_f1_val = all_metrics[name]['cv_f1']
             logger.info(f"{name} CV Accuracy: {cv_acc:.4f} (+/- {cv_std:.4f}), CV F1: {cv_f1_val:.4f}, folds: {len(cv_scores)}")
+
+            # Warn if too few folds completed (signals unstable model — usually
+            # means the training set lacked class diversity in early splits).
+            if 0 < len(cv_scores) < 3:
+                logger.warning(
+                    f"⚠️ {name}: only {len(cv_scores)}/5 CV folds completed — "
+                    f"metrics may be unreliable. Consider increasing lookback bars."
+                )
         
         # Create voting ensemble
         # Note: Use n_jobs=1 for VotingClassifier to avoid joblib worker issues on Windows
@@ -1501,10 +1509,10 @@ class EnsembleTrainer:
                     
                     # ========== FILTER: ADX TRENDING CHECK ==========
                     # Skip if market not trending (timeframe-specific threshold)
-                    # H1: 12, H4: 12, D1: 10 (lowered to catch more signals in consolidating markets)
+                    # Aligned with generator.py: H1=10, H4=12, D1=8 (relaxed for productivity)
                     if only_trade_trending:
                         adx_val = df['adx'].iloc[pos] if 'adx' in df.columns else 25
-                        adx_threshold = {'H1': 12, 'H4': 12, 'D1': 10}.get(timeframe, 12)
+                        adx_threshold = {'H1': 10, 'H4': 12, 'D1': 8}.get(timeframe, 12)
                         if not pd.isna(adx_val) and adx_val < adx_threshold:
                             filtered_by_adx += 1
                             continue  # Skip this trade
@@ -1580,19 +1588,20 @@ class EnsembleTrainer:
                             filtered_by_mtf += 1
                             continue
                     
-                    # ========== FILTER: RSI EXTREME (matching generator.py) ==========
+                    # ========== FILTER: RSI EXTREME (matching generator.py: 78/22) ==========
                     if not disable_filters and 'rsi14' in df.columns:
                         rsi_val = df['rsi14'].iloc[pos]
                         if not pd.isna(rsi_val):
-                            if pred == 2 and rsi_val > 75:  # LONG at overbought
+                            if pred == 2 and rsi_val > 78:  # LONG at overbought
                                 filtered_by_rsi += 1
                                 continue
-                            if pred == 0 and rsi_val < 25:  # SHORT at oversold
+                            if pred == 0 and rsi_val < 22:  # SHORT at oversold
                                 filtered_by_rsi += 1
                                 continue
                     
                     # ========== FILTER: BOLLINGER BAND EXTREME (matching generator.py) ==========
-                    if not disable_filters and 'bb_upper' in df.columns and 'bb_lower' in df.columns:
+                    # Disabled for D1: daily candles often sit at BB edges in trending markets
+                    if not disable_filters and timeframe != 'D1' and 'bb_upper' in df.columns and 'bb_lower' in df.columns:
                         close_val = df['close'].iloc[pos]
                         bb_upper = df['bb_upper'].iloc[pos]
                         bb_lower = df['bb_lower'].iloc[pos]

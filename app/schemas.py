@@ -156,6 +156,7 @@ class Signal(BaseModel):
     notified: bool = False
     traded: bool = False  # True if trade was actually executed in MT5
     trade_ticket: Optional[int] = None  # MT5 trade ticket number
+    mt5_executed_price: Optional[float] = None  # Actual fill price from MT5
     # ===== Reliability / lot-sizing context (Layer 3 + Layer 4) =====
     is_probationary: bool = False              # Model in probation → reduced lot
     live_perf_ratio: Optional[float] = None    # live_WR / backtest_WR (None if N/A)

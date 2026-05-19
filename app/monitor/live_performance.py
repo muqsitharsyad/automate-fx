@@ -313,3 +313,290 @@ def invalidate_cache() -> None:
         _CACHE['mtime'] = 0.0
         _CACHE['stats_at'] = 0.0
         _CACHE['by_key'] = {}
+
+
+# =============================================================================
+# Pair Performance Blacklist
+# =============================================================================
+
+BLACKLIST_FILE = Path(__file__).resolve().parent.parent.parent / "data" / "pair_blacklist.json"
+
+
+def _load_blacklist() -> Dict[str, Any]:
+    """Load the persisted blacklist from disk."""
+    if not BLACKLIST_FILE.exists():
+        return {"blacklisted_pairs": [], "last_updated": None, "reasons": {}}
+    try:
+        with open(BLACKLIST_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning(f"PairBlacklist: failed to load {BLACKLIST_FILE}: {e}")
+        return {"blacklisted_pairs": [], "last_updated": None, "reasons": {}}
+
+
+def _save_blacklist(data: Dict[str, Any]) -> None:
+    """Persist blacklist to disk."""
+    try:
+        BLACKLIST_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(BLACKLIST_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, default=str)
+    except OSError as e:
+        logger.error(f"PairBlacklist: failed to save {BLACKLIST_FILE}: {e}")
+
+
+def get_pair_performance_stats(pair: str, lookback_days: Optional[int] = None) -> Dict[str, Any]:
+    """Get detailed performance stats for a single pair across ALL timeframes.
+
+    Unlike get_live_stats() which is per (pair, timeframe), this aggregates
+    all timeframes for the pair to give an overall pair-level view.
+
+    Args:
+        pair: e.g. 'NZDUSD'
+        lookback_days: evaluation window (default from settings)
+
+    Returns:
+        dict with: total_trades, wins, losses, win_rate, total_pnl, avg_pnl,
+                   lookback_days, trades_by_tf
+    """
+    settings = get_settings()
+    if lookback_days is None:
+        lookback_days = int(getattr(settings, 'BLACKLIST_LOOKBACK_DAYS', 30))
+
+    trades = _load_trade_history()
+    cutoff = datetime.now() - timedelta(days=lookback_days)
+    pair_u = pair.upper()
+
+    matched: List[Dict[str, Any]] = []
+    for t in trades:
+        if str(t.get('pair', '')).upper() != pair_u:
+            continue
+        if not t.get('close_reason'):
+            continue
+        closed_at = _parse_iso(t.get('closed_at') or t.get('opened_at'))
+        if closed_at is None or closed_at < cutoff:
+            continue
+        matched.append(t)
+
+    n = len(matched)
+    if n == 0:
+        return {
+            'pair': pair_u,
+            'total_trades': 0,
+            'wins': 0,
+            'losses': 0,
+            'win_rate': 0.0,
+            'total_pnl': 0.0,
+            'avg_pnl': 0.0,
+            'lookback_days': lookback_days,
+            'trades_by_tf': {},
+        }
+
+    wins = 0
+    losses = 0
+    total_pnl = 0.0
+    trades_by_tf: Dict[str, int] = {}
+
+    for t in matched:
+        profit = float(t.get('total_profit', 0) or 0)
+        total_pnl += profit
+
+        tf = str(t.get('timeframe', 'unknown')).upper()
+        trades_by_tf[tf] = trades_by_tf.get(tf, 0) + 1
+
+        close_reason = str(t.get('close_reason', '')).upper()
+        if close_reason == 'SL' and not t.get('tp1_hit', False):
+            losses += 1
+        elif profit > 0:
+            wins += 1
+        elif profit < 0:
+            losses += 1
+
+    decided = wins + losses
+    win_rate = (wins / decided) if decided > 0 else 0.0
+
+    return {
+        'pair': pair_u,
+        'total_trades': n,
+        'wins': wins,
+        'losses': losses,
+        'win_rate': float(win_rate),
+        'total_pnl': round(float(total_pnl), 2),
+        'avg_pnl': round(float(total_pnl / n), 3) if n > 0 else 0.0,
+        'lookback_days': lookback_days,
+        'trades_by_tf': trades_by_tf,
+    }
+
+
+def evaluate_pair_blacklist() -> Dict[str, Any]:
+    """Evaluate all trading pairs and determine which should be blacklisted.
+
+    Criteria for blacklisting:
+    - At least BLACKLIST_MIN_TRADES trades in the lookback window
+    - Win rate < BLACKLIST_WIN_RATE_THRESHOLD (default 45%)
+    - OR total PnL < BLACKLIST_PNL_THRESHOLD (default -$10)
+
+    Criteria for recovery (removal from blacklist):
+    - Win rate > BLACKLIST_RECOVERY_WIN_RATE (default 50%)
+    - AND total PnL > BLACKLIST_RECOVERY_PNL (default $0)
+
+    Returns:
+        dict with:
+            blacklisted_pairs: list of pair names
+            removed_pairs: list of pairs removed from blacklist this cycle
+            added_pairs: list of pairs added to blacklist this cycle
+            reasons: dict of pair -> reason string
+            all_stats: dict of pair -> performance stats
+    """
+    settings = get_settings()
+
+    if not getattr(settings, 'ENABLE_PAIR_BLACKLIST', True):
+        return {
+            'blacklisted_pairs': [],
+            'removed_pairs': [],
+            'added_pairs': [],
+            'reasons': {},
+            'all_stats': {},
+        }
+
+    lookback_days = int(getattr(settings, 'BLACKLIST_LOOKBACK_DAYS', 30))
+    min_trades = int(getattr(settings, 'BLACKLIST_MIN_TRADES', 5))
+    wr_threshold = float(getattr(settings, 'BLACKLIST_WIN_RATE_THRESHOLD', 0.45))
+    pnl_threshold = float(getattr(settings, 'BLACKLIST_PNL_THRESHOLD', -10.0))
+    recovery_wr = float(getattr(settings, 'BLACKLIST_RECOVERY_WIN_RATE', 0.50))
+    recovery_pnl = float(getattr(settings, 'BLACKLIST_RECOVERY_PNL', 0.0))
+
+    # Parse exempt pairs
+    exempt_str = getattr(settings, 'BLACKLIST_EXEMPT_PAIRS', 'XAUUSD')
+    exempt_pairs = {p.strip().upper() for p in exempt_str.split(',') if p.strip()}
+
+    # Load current blacklist
+    current_bl = _load_blacklist()
+    current_blacklisted = set(current_bl.get('blacklisted_pairs', []))
+
+    # Get all trading pairs
+    from ..config import TRADING_PAIRS
+
+    new_blacklisted = set()
+    reasons: Dict[str, str] = {}
+    all_stats: Dict[str, Dict[str, Any]] = {}
+    added_pairs: List[str] = []
+    removed_pairs: List[str] = []
+
+    for pair in TRADING_PAIRS:
+        pair_u = pair.upper()
+
+        # Skip exempt pairs
+        if pair_u in exempt_pairs:
+            continue
+
+        stats = get_pair_performance_stats(pair_u, lookback_days=lookback_days)
+        all_stats[pair_u] = stats
+
+        # Not enough trades to evaluate
+        if stats['total_trades'] < min_trades:
+            # If currently blacklisted but no longer enough data, keep blacklisted
+            # (don't remove without evidence of recovery)
+            if pair_u in current_blacklisted:
+                new_blacklisted.add(pair_u)
+                reasons[pair_u] = current_bl.get('reasons', {}).get(pair_u, 'insufficient data to re-evaluate')
+            continue
+
+        # Check if pair should be REMOVED from blacklist (recovery)
+        if pair_u in current_blacklisted:
+            if stats['win_rate'] > recovery_wr and stats['total_pnl'] > recovery_pnl:
+                # Recovered! Remove from blacklist
+                removed_pairs.append(pair_u)
+                logger.info(
+                    f"✅ BLACKLIST REMOVED: {pair_u} recovered — "
+                    f"WR {stats['win_rate']:.1%} > {recovery_wr:.0%}, "
+                    f"PnL ${stats['total_pnl']:.2f} > ${recovery_pnl:.2f}"
+                )
+            else:
+                # Still underperforming, keep blacklisted
+                new_blacklisted.add(pair_u)
+                reason_parts = []
+                if stats['win_rate'] < wr_threshold:
+                    reason_parts.append(f"WR {stats['win_rate']:.0%} < {wr_threshold:.0%} threshold")
+                if stats['total_pnl'] < pnl_threshold:
+                    reason_parts.append(f"PnL ${stats['total_pnl']:.2f} < ${pnl_threshold:.2f} threshold")
+                reasons[pair_u] = ', '.join(reason_parts) if reason_parts else 'still underperforming'
+            continue
+
+        # Check if pair should be ADDED to blacklist
+        should_blacklist = False
+        reason_parts = []
+
+        if stats['win_rate'] < wr_threshold:
+            should_blacklist = True
+            reason_parts.append(f"WR {stats['win_rate']:.0%} < {wr_threshold:.0%} threshold")
+
+        if stats['total_pnl'] < pnl_threshold:
+            should_blacklist = True
+            reason_parts.append(f"PnL ${stats['total_pnl']:.2f} < ${pnl_threshold:.2f} threshold")
+
+        if should_blacklist:
+            new_blacklisted.add(pair_u)
+            reasons[pair_u] = ', '.join(reason_parts)
+            added_pairs.append(pair_u)
+            logger.warning(
+                f"🚫 BLACKLISTED: {pair_u} — {reasons[pair_u]} "
+                f"(trades={stats['total_trades']}, last {lookback_days}d)"
+            )
+
+    # Save updated blacklist
+    blacklist_data = {
+        'blacklisted_pairs': sorted(list(new_blacklisted)),
+        'last_updated': datetime.now().isoformat(),
+        'reasons': reasons,
+    }
+    _save_blacklist(blacklist_data)
+
+    return {
+        'blacklisted_pairs': sorted(list(new_blacklisted)),
+        'removed_pairs': removed_pairs,
+        'added_pairs': added_pairs,
+        'reasons': reasons,
+        'all_stats': all_stats,
+    }
+
+
+def get_blacklisted_pairs() -> set:
+    """Get the current set of blacklisted pairs (from persisted file).
+
+    This is a fast read-only check used by the monitor before signal generation.
+    Does NOT re-evaluate — just reads the last saved state.
+
+    Returns:
+        set of blacklisted pair names (uppercase)
+    """
+    settings = get_settings()
+    if not getattr(settings, 'ENABLE_PAIR_BLACKLIST', True):
+        return set()
+
+    data = _load_blacklist()
+    return set(data.get('blacklisted_pairs', []))
+
+
+def get_blacklist_info() -> Dict[str, Any]:
+    """Get full blacklist info for API/dashboard display."""
+    data = _load_blacklist()
+    settings = get_settings()
+    exempt_str = getattr(settings, 'BLACKLIST_EXEMPT_PAIRS', 'XAUUSD')
+    exempt_pairs = [p.strip().upper() for p in exempt_str.split(',') if p.strip()]
+
+    return {
+        'enabled': getattr(settings, 'ENABLE_PAIR_BLACKLIST', True),
+        'blacklisted_pairs': data.get('blacklisted_pairs', []),
+        'last_updated': data.get('last_updated'),
+        'reasons': data.get('reasons', {}),
+        'exempt_pairs': exempt_pairs,
+        'config': {
+            'lookback_days': getattr(settings, 'BLACKLIST_LOOKBACK_DAYS', 30),
+            'min_trades': getattr(settings, 'BLACKLIST_MIN_TRADES', 5),
+            'win_rate_threshold': getattr(settings, 'BLACKLIST_WIN_RATE_THRESHOLD', 0.45),
+            'pnl_threshold': getattr(settings, 'BLACKLIST_PNL_THRESHOLD', -10.0),
+            'recovery_win_rate': getattr(settings, 'BLACKLIST_RECOVERY_WIN_RATE', 0.50),
+            'recovery_pnl': getattr(settings, 'BLACKLIST_RECOVERY_PNL', 0.0),
+        },
+    }
