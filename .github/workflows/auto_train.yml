@@ -22,17 +22,10 @@ jobs:
         python-version: '3.11'
         cache: 'pip'
         
-    - name: Install System Dependencies (TA-Lib)
+    - name: Install System Dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y build-essential wget
-        wget http://prdownloads.sourceforge.net/ta-lib/ta-lib-0.4.0-src.tar.gz
-        tar -xzf ta-lib-0.4.0-src.tar.gz
-        cd ta-lib
-        ./configure --prefix=/usr
-        make
-        sudo make install
-        cd ..
+        sudo apt-get install -y build-essential
         
     - name: Install Python Dependencies
       run: |
@@ -40,7 +33,7 @@ jobs:
         # Remove Windows-only/local dependencies from the Linux cloud runner.
         grep -viE "ta_lib|MetaTrader5" requirements.txt > req_linux.txt
         pip install -r req_linux.txt
-        pip install TA-Lib==0.4.24
+        pip install "TA-Lib>=0.6.3" || pip install --no-build-isolation "TA-Lib==0.4.28"
 
     - name: Download Latest MT5 Training Data
       env:
