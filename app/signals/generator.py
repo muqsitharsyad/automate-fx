@@ -64,7 +64,10 @@ class SignalGenerator:
         minute = now.minute
         hour = now.hour
         
-        if timeframe == 'M15':
+        if timeframe == 'M5':
+            elapsed = minute % 5
+            return elapsed / 5.0
+        elif timeframe == 'M15':
             elapsed = minute % 15
             return elapsed / 15.0
         elif timeframe == 'M30':
@@ -207,6 +210,22 @@ class SignalGenerator:
         max_confidence = getattr(self.settings, 'MAX_CONFIDENCE', 1.0)  # Sweet-spot upper cap
 
         params = {
+            'M5': {
+                'min_confidence': max(base_confidence + 0.05, 0.65),
+                'max_confidence': max_confidence,
+                'min_adx': 12,
+                'min_market_health': 40,
+                'max_hold_candles': 24,
+                'min_realistic_wr': 48,
+            },
+            'M15': {
+                'min_confidence': base_confidence,
+                'max_confidence': max_confidence,
+                'min_adx': 11,
+                'min_market_health': 38,
+                'max_hold_candles': 24,
+                'min_realistic_wr': 46,
+            },
             'H1': {
                 'min_confidence': base_confidence,  # From .env
                 'max_confidence': max_confidence,
