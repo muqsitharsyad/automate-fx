@@ -28,6 +28,7 @@ from .monitor.monitor import market_monitor
 from .notifications.telegram import telegram_notifier
 from .data.fetcher import data_fetcher
 from .ml.trainer import train_model, get_trainer, get_all_models_info
+from .monitor.pair_timeframe_score import evaluate_pair_timeframe_scores, load_pair_timeframe_scores
 
 
 class NaNSafeJSONEncoder(json.JSONEncoder):
@@ -463,6 +464,31 @@ async def retrain_outdated_models(background_tasks: BackgroundTasks):
         "outdated_count": len(outdated),
         "models": [{"pair": m['pair'], "timeframe": m['timeframe'], "age_hours": m['age_hours']} for m in outdated]
     }
+
+
+@app.get("/api/cloud-training/status")
+async def get_cloud_training_status():
+    """Get cloud training pipeline status for one-click Windows operation."""
+    return market_monitor.get_cloud_training_status()
+
+
+@app.post("/api/cloud-training/start")
+async def start_cloud_training():
+    """Trigger cloud training in the background."""
+    result = await market_monitor.trigger_cloud_training()
+    return result
+
+
+@app.get("/api/pair-timeframe/scores")
+async def get_pair_timeframe_scores():
+    """Get pair/timeframe operational scores used by the signal gate."""
+    return load_pair_timeframe_scores()
+
+
+@app.post("/api/pair-timeframe/evaluate")
+async def evaluate_pair_timeframe_scores_endpoint():
+    """Refresh pair/timeframe operational scores now."""
+    return evaluate_pair_timeframe_scores()
 
 
 @app.get("/api/scheduler/status")

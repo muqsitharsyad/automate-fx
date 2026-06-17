@@ -590,6 +590,32 @@
       </div>
     </div>
 
+    <!-- Automation -->
+    <div class="card full-width">
+      <div class="card-header">
+        <span class="card-title">Automation</span>
+        <button onclick="startCloudTraining()" class="btn-refresh">Cloud Train</button>
+      </div>
+      <div class="metrics">
+        <div class="metric">
+          <div id="auto-cloud-state" class="metric-value">--</div>
+          <div class="metric-label">Cloud</div>
+        </div>
+        <div class="metric">
+          <div id="auto-next-train" class="metric-value">--</div>
+          <div class="metric-label">Next Train</div>
+        </div>
+        <div class="metric">
+          <div id="auto-blocked" class="metric-value">--</div>
+          <div class="metric-label">Blocked TF</div>
+        </div>
+        <div class="metric">
+          <div id="auto-target" class="metric-value">$5</div>
+          <div class="metric-label">Daily Target</div>
+        </div>
+      </div>
+    </div>
+
     <!-- Controls -->
     <div class="card full-width">
       <div class="controls">
@@ -787,6 +813,29 @@
       }).join('');
     }
 
+    async function fetchAutomation() {
+      const [cloud, scores] = await Promise.all([
+        api('/api/cloud-training/status'),
+        api('/api/pair-timeframe/scores')
+      ]);
+
+      if (cloud) {
+        const state = cloud.in_progress ? 'RUNNING' : (cloud.status?.state || (cloud.enabled ? 'READY' : 'OFF'));
+        const stateEl = document.getElementById('auto-cloud-state');
+        stateEl.textContent = state.toUpperCase();
+        stateEl.className = 'metric-value ' + (state === 'failed' ? 'text-red' : cloud.in_progress ? 'text-amber' : 'text-green');
+
+        const next = cloud.next_run ? new Date(cloud.next_run) : null;
+        document.getElementById('auto-next-train').textContent = next
+          ? next.toLocaleString([], { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+          : '--';
+      }
+
+      if (scores) {
+        document.getElementById('auto-blocked').textContent = (scores.blocked || []).length;
+      }
+    }
+
     // History pagination state
     let historyData = [];
     let historyPage = 1;
@@ -937,12 +986,16 @@
       setTimeout(() => { fetchStatus(); fetchSignals(); }, 3000);
     }
     async function trainAllModels() {
-      showToast('Training started...', '');
-      await api('/api/train', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({timeframes:['H1','H4','D1']}) });
-      setTimeout(fetchModels, 3000);
+      await startCloudTraining();
+    }
+    async function startCloudTraining() {
+      showToast('Starting cloud training...', '');
+      const result = await api('/api/cloud-training/start', { method: 'POST' });
+      showToast(result?.message || 'Cloud training requested', result?.started === false ? '' : 'success');
+      setTimeout(() => { fetchAutomation(); fetchModels(); }, 3000);
     }
     function refreshAll() {
-      fetchStatus(); fetchPositions(); fetchSignals(); fetchModels(); fetchHistory();
+      fetchStatus(); fetchPositions(); fetchSignals(); fetchModels(); fetchHistory(); fetchAutomation();
       showToast('Refreshed', 'success');
     }
 
@@ -953,6 +1006,7 @@
       fetchSignals();
       fetchModels();
       fetchHistory();
+      fetchAutomation();
     })();
 
     // Polling
@@ -961,6 +1015,7 @@
     setInterval(fetchSignals, 30000);
     setInterval(fetchModels, 60000);
     setInterval(fetchHistory, 30000);
+    setInterval(fetchAutomation, 30000);
   </script>
 </body>
 </html>

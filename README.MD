@@ -1,5 +1,15 @@
 # Automate Analysis Forex - Real-Time Trading Signal System
 
+## Current Automation Update
+
+- **One-click Windows start:** use `start_windows.bat` to check/download cloud models, start FastAPI, and open monitoring at `http://localhost:8000`.
+- **Cloud training:** local Windows MT5 exports broker OHLCV data, GitHub Actions trains models, then the PC downloads trained models back into `models/`.
+- **Training schedule:** cloud training runs every 24 hours by default (`CLOUD_TRAINING_INTERVAL_HOURS=24`).
+- **Active timeframes:** `M15`, `M30`, `H1`, `H4`, and `D1`.
+- **Signal safeguards:** pair-timeframe scoring blocks weak combinations, model promotion prevents worse cloud models from overwriting better local models, and daily profit target guard stops new entries after the configured daily target.
+- **Dashboard monitoring:** the dashboard includes an `Automation` panel and a `Cloud Train` button for manual cloud training.
+- **Secret handling:** `.env` is ignored by git and must not be committed. Keep GitHub tokens, Telegram tokens, and MT5 credentials only in `.env`.
+
 🚀 **Automated Forex Analysis & Trading Signal Generator with Telegram Notifications**
 
 This is an enhanced, optimized version of the analisis-fx project with higher forecasting accuracy and real-time market monitoring.
@@ -45,6 +55,8 @@ This is an enhanced, optimized version of the analisis-fx project with higher fo
 
 ## Quick Start (Windows)
 
+Current pair note: XAG/USD is supported by the current cloud-training setup, but it should be treated as a high-volatility metal. Keep lot sizing conservative and make sure the symbol is visible in MT5 Market Watch.
+
 1. **Clone the repository and navigate to the project folder**
 
 2. **Create and configure `.env` file:**
@@ -72,6 +84,77 @@ TRADING_SESSION_END=20
 .\start_windows.bat
 ```
 
+Keep MT5 open and logged in before running `start_windows.bat`. The application reads broker data from the local MT5 terminal, but heavy model training is handled by GitHub Actions so the office PC does not need to train models locally.
+
+## Cloud Training Workflow
+
+The recommended unattended flow is:
+
+1. Run `start_windows.bat`.
+2. The app checks the GitHub `latest-models` release and downloads newer models when available.
+3. FastAPI starts the web dashboard at `http://localhost:8000`.
+4. The scheduler exports fresh MT5 broker data and triggers GitHub Actions every 24 hours.
+5. GitHub Actions trains models in the cloud.
+6. The Windows PC downloads trained models back to `models/`.
+7. The model cache is cleared so updated models can be used without manual setup.
+
+Manual cloud training is also available:
+
+```powershell
+.\run_cloud_training_one_click.bat
+```
+
+The dashboard `Automation` panel also has a `Cloud Train` button.
+
+Required `.env` values for cloud training:
+
+```env
+GITHUB_TOKEN=your_github_token_here
+GITHUB_USERNAME=your_github_username_here
+GITHUB_REPO=your_repo_name_here
+GITHUB_WORKFLOW_REF=main
+ENABLE_CLOUD_TRAINING=true
+CLOUD_TRAINING_INTERVAL_HOURS=24
+CLOUD_TRAINING_RUN_ON_STARTUP=false
+CLOUD_TRAINING_TIMEOUT_MINUTES=120
+```
+
+Important:
+
+- Do not commit `.env`. It contains secrets and is ignored by git.
+- Cloud MT5 data is uploaded to GitHub Release tag `latest-mt5-data`.
+- Cloud models are downloaded from GitHub Release tag `latest-models`.
+- New cloud models are promoted only when their score is not significantly worse than the current local model.
+- Promotion history is stored locally in `data/model_promotion_log.json`.
+
+## Active Timeframes and Signal Gate
+
+Active signal timeframes:
+
+```text
+M15, M30, H1, H4, D1
+```
+
+M15 and M30 increase signal opportunities, while H1/H4/D1 keep higher-timeframe context. M5 support exists in code, but it is not enabled by default because spread and noise risk are higher.
+
+Pair-timeframe scoring evaluates each pair/timeframe combination using recent live trade history and model backtest metadata. Weak combinations are blocked before entry.
+
+Relevant settings:
+
+```env
+ENABLE_PAIR_TIMEFRAME_SCORING=true
+PAIR_TF_MIN_SCORE=45.0
+PAIR_TF_MIN_LIVE_TRADES=4
+DAILY_PROFIT_TARGET_USD=5.0
+STOP_TRADING_AFTER_DAILY_TARGET=true
+ENABLE_MODEL_PROMOTION=true
+MODEL_PROMOTION_MIN_SCORE_DELTA=-5.0
+RETRAIN_INTERVAL_HOURS=30
+FORCE_RETRAIN_AFTER_HOURS=72
+```
+
+The `$5/day` target is a risk-control target, not a guaranteed result. The system stops opening new trades after realized daily profit reaches the configured target.
+
 ## API Endpoints
 
 | Method | Endpoint                        | Description                            |
@@ -82,6 +165,10 @@ TRADING_SESSION_END=20
 | GET    | `/api/signal/{pair}`            | Get signal for specific pair           |
 | POST   | `/api/train`                    | Train/retrain models                   |
 | POST   | `/api/train/{pair}`             | Train model for specific pair          |
+| GET    | `/api/cloud-training/status`    | Cloud training status and next run     |
+| POST   | `/api/cloud-training/start`     | Trigger cloud training in background   |
+| GET    | `/api/pair-timeframe/scores`    | Pair/timeframe scoring state           |
+| POST   | `/api/pair-timeframe/evaluate`  | Refresh pair/timeframe scores          |
 | GET    | `/api/health/{pair}`            | Get market health for pair             |
 | GET    | `/api/history`                  | Signal history                         |
 | POST   | `/api/telegram/test`            | Test Telegram connection               |
@@ -448,6 +535,20 @@ Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting. Th
 > 💡 The TA-Lib wheel `ta_lib-0.6.3-cp311-cp311-win_amd64.whl` is included and will be installed automatically by `install_windows.bat`
 
 ## Changelog
+
+### v2.6.0 (June 17, 2026)
+- Added one-click cloud training workflow for Windows + MT5 + GitHub Actions.
+- `start_windows.bat` now checks/downloads cloud models before starting the server.
+- Added `run_cloud_training_one_click.bat` for manual cloud training.
+- Added GitHub Release based MT5 data upload/download pipeline.
+- Added cloud model promotion gate so weaker cloud models do not blindly overwrite stronger local models.
+- Added M15 and M30 to active signal timeframes.
+- Added XAGUSD model/timeframe support.
+- Added pair-timeframe scoring with automatic blocking for weak combinations.
+- Added daily profit target guard via `DAILY_PROFIT_TARGET_USD`.
+- Added dashboard Automation panel and `Cloud Train` button.
+- Added API endpoints for cloud training status/start and pair-timeframe scoring.
+- Updated model freshness policy to `RETRAIN_INTERVAL_HOURS=30` and `FORCE_RETRAIN_AFTER_HOURS=72` for the 24-hour cloud training cycle.
 
 ### v2.5.0 (April 13, 2026)
 - ✅ **Weekend Protection** - Block new entries near Friday close to avoid gap risk

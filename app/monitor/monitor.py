@@ -19,6 +19,10 @@ from ..data.fetcher import data_fetcher
 from ..trading import mt5_trader
 from ..config import HISTORY_DIR
 from ..monitor.live_performance import get_blacklisted_pairs, evaluate_pair_blacklist, get_blacklist_info
+from ..monitor.pair_timeframe_score import (
+    evaluate_pair_timeframe_scores,
+    should_block_pair_timeframe,
+)
 
 
 # File path for persisting active signals
@@ -43,6 +47,7 @@ class MarketMonitor:
         self._needs_background_retrain = False  # Flag for background retrain
         self._weekend_skipped_retrain = False  # Flag: retrain skipped during weekend
         self._was_market_closed = False  # Track market state for transition detection
+        self._cloud_training_in_progress = False
         
         # Consecutive loss tracking
         self._consecutive_losses = 0
@@ -925,6 +930,27 @@ class MarketMonitor:
             logger.error(f"Error checking daily loss limit: {e}")
             return False
     
+    def _check_daily_profit_target(self) -> bool:
+        """Return True when realized daily profit target is reached."""
+        try:
+            if not getattr(self.settings, 'STOP_TRADING_AFTER_DAILY_TARGET', True):
+                return False
+            if not mt5_trader.connected:
+                return False
+
+            target = float(getattr(self.settings, 'DAILY_PROFIT_TARGET_USD', 5.0))
+            if target <= 0:
+                return False
+
+            today_pnl = mt5_trader.get_today_pnl()
+            if today_pnl >= target:
+                logger.warning(f"Daily profit target reached: ${today_pnl:.2f} >= ${target:.2f}; blocking new entries")
+                return True
+            return False
+        except Exception as e:
+            logger.error(f"Error checking daily profit target: {e}")
+            return False
+
     def _should_send_signal(self, signal: Signal) -> bool:
         """Determine if signal should be sent to Telegram
 
@@ -982,6 +1008,21 @@ class MarketMonitor:
             logger.warning(f"🛑 Daily loss limit reached - no more signals today")
             return False
         
+        # Check daily profit target
+        if self._check_daily_profit_target():
+            logger.warning("Daily profit target reached - no more new signals today")
+            return False
+
+        # Check pair-timeframe operational score
+        if getattr(self.settings, 'ENABLE_PAIR_TIMEFRAME_SCORING', True):
+            score_record = should_block_pair_timeframe(signal.pair, signal.timeframe)
+            if score_record.get("blocked"):
+                logger.info(
+                    f"Skipping {signal.pair} {signal.timeframe}: pair-timeframe score "
+                    f"{score_record.get('score')} blocked ({score_record.get('reason')})"
+                )
+                return False
+
         # Check daily limit (adaptive based on strategy mode)
         self._reset_daily_counter()
         max_signals = limits['max_signals_per_day']
@@ -1355,7 +1396,9 @@ class MarketMonitor:
     async def _collect_signal(self, pair: str, timeframe: str) -> Optional[Signal]:
         """Collect signal for a pair/timeframe without processing"""
         try:
-            signal = signal_generator.generate_signal(pair, timeframe)
+            # Run the heavy synchronous CPU/IO signal generation in a background thread 
+            # so it doesn't block the main asyncio event loop!
+            signal = await asyncio.to_thread(signal_generator.generate_signal, pair, timeframe)
             return signal
         except Exception as e:
             logger.error(f"Error collecting signal for {pair} {timeframe}: {e}")
@@ -1558,6 +1601,125 @@ class MarketMonitor:
             import traceback
             logger.error(traceback.format_exc())
     
+    async def _refresh_news_task(self):
+        """Update economic calendar from FMP API safely"""
+        if not getattr(self.settings, 'ENABLE_NEWS_FILTER', False):
+            return
+            
+        logger.info("📰 Fetching latest economic calendar...")
+        try:
+            from .news_filter import get_news_filter
+            nf = get_news_filter()
+            await nf.refresh_schedule()
+        except Exception as e:
+            logger.error(f"❌ Failed to refresh news schedule: {e}")
+
+    async def _download_cloud_models_task(self):
+        """Download trained models from the configured GitHub release."""
+        logger.info("Checking for cloud-trained model updates...")
+        try:
+            from download_cloud_models import download_latest_models
+            downloaded = await asyncio.to_thread(download_latest_models)
+            if downloaded:
+                from ..ml.trainer import _trainers
+                _trainers.clear()
+                logger.info("Cloud models updated; in-memory model cache cleared")
+        except Exception as e:
+            logger.error(f"Failed to download cloud models: {e}")
+
+    async def _evaluate_pair_timeframe_scores_task(self):
+        """Refresh pair/timeframe scores used by the signal gate."""
+        if not getattr(self.settings, 'ENABLE_PAIR_TIMEFRAME_SCORING', True):
+            return
+        try:
+            result = await asyncio.to_thread(evaluate_pair_timeframe_scores)
+            logger.info(f"Pair-timeframe scoring refreshed; blocked={len(result.get('blocked', []))}")
+        except Exception as e:
+            logger.error(f"Failed to evaluate pair-timeframe scores: {e}")
+
+    def get_cloud_training_status(self) -> Dict[str, Any]:
+        """Return cloud training status for dashboard/API monitoring."""
+        status_file = DATA_DIR / "cloud_training_status.json"
+        status: Dict[str, Any] = {}
+        if status_file.exists():
+            try:
+                status = json.loads(status_file.read_text(encoding="utf-8"))
+            except Exception:
+                status = {}
+
+        next_run = None
+        if self.scheduler:
+            job = self.scheduler.get_job('cloud_training')
+            if job and job.next_run_time:
+                next_run = job.next_run_time.isoformat()
+
+        version_file = DATA_DIR / "cloud_model_version.txt"
+        model_version = version_file.read_text(encoding="utf-8").strip() if version_file.exists() else None
+
+        return {
+            "enabled": bool(getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True)),
+            "in_progress": self._cloud_training_in_progress,
+            "interval_hours": int(getattr(self.settings, 'CLOUD_TRAINING_INTERVAL_HOURS', 24)),
+            "next_run": next_run,
+            "status": status,
+            "model_version": model_version,
+        }
+
+    async def trigger_cloud_training(self) -> Dict[str, Any]:
+        """Trigger cloud training in the background."""
+        if self._cloud_training_in_progress:
+            return {"started": False, "message": "Cloud training already in progress"}
+        asyncio.create_task(self._cloud_training_task())
+        return {"started": True, "message": "Cloud training started"}
+
+    async def _cloud_training_task(self):
+        """Export MT5 data, train models in GitHub Actions, then download models."""
+        if not getattr(self.settings, 'ENABLE_CLOUD_TRAINING', False):
+            return
+        if self._cloud_training_in_progress:
+            logger.info("Cloud training already in progress; skipping duplicate run")
+            return
+        self._cloud_training_in_progress = True
+        logger.info("Starting scheduled cloud training pipeline...")
+        try:
+            import sys
+            timeout_minutes = int(getattr(self.settings, 'CLOUD_TRAINING_TIMEOUT_MINUTES', 120))
+            cmd = [
+                sys.executable,
+                "upload_mt5_training_data.py",
+                "--wait",
+                "--download-models",
+                "--timeout-minutes",
+                str(timeout_minutes),
+            ]
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(Path(__file__).resolve().parents[2]),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+
+            if process.stdout:
+                while True:
+                    line = await process.stdout.readline()
+                    if not line:
+                        break
+                    text = line.decode(errors="replace").strip()
+                    if text:
+                        logger.info(f"[cloud-training] {text}")
+
+            return_code = await process.wait()
+            if return_code == 0:
+                from ..ml.trainer import _trainers
+                _trainers.clear()
+                logger.success("Scheduled cloud training completed; model cache cleared")
+            else:
+                logger.error(f"Scheduled cloud training failed with exit code {return_code}")
+        except Exception as e:
+            logger.error(f"Scheduled cloud training error: {e}")
+        finally:
+            self._cloud_training_in_progress = False
+
     def _train_single_model_sync(self, pair: str, timeframe: str) -> dict:
         """Train a single model synchronously (to be run in thread pool)"""
         from ..ml.trainer import train_model
@@ -1581,6 +1743,11 @@ class MarketMonitor:
         """Check for outdated models and retrain them - runs in background thread"""
         from ..ml.trainer import get_outdated_models, is_training_allowed
         
+        # Check if auto-retrain is enabled in settings
+        if not getattr(self.settings, 'ENABLE_AUTO_RETRAIN', True):
+            logger.info("⏸️ Auto-retrain is disabled in settings. Skipping model retrain.")
+            return
+
         # Check if shutdown is in progress
         if not is_training_allowed():
             logger.warning("🛑 Skipping retrain check - shutdown in progress")
@@ -2001,6 +2168,17 @@ class MarketMonitor:
             }
         )
         
+        # Add News Schedule Refresh - Check every 4 hours (consumes 6 calls/day out of 250 limit)
+        self.scheduler.add_job(
+            self._refresh_news_task,
+            IntervalTrigger(hours=4),
+            id='refresh_news',
+            name='Refresh News Schedule',
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True
+        )
+        
         # Add position monitoring job (frequent - for trailing stop, breakeven, partial close)
         position_interval = getattr(self.settings, 'POSITION_CHECK_INTERVAL', 30)
         self.scheduler.add_job(
@@ -2039,6 +2217,56 @@ class MarketMonitor:
             coalesce=True,
             misfire_grace_time=300  # Allow 5 minutes grace for retrain job
         )
+        
+        # Check cloud model release periodically. The downloader skips unchanged assets.
+        self.scheduler.add_job(
+            self._download_cloud_models_task,
+            IntervalTrigger(hours=6),
+            id='download_cloud_models',
+            name='Download Cloud Models',
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True
+        )
+
+        # Add cloud training job. This exports MT5 broker data locally, trains in
+        # GitHub Actions, downloads the resulting models, then clears model cache.
+        if getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True):
+            cloud_training_hours = getattr(self.settings, 'CLOUD_TRAINING_INTERVAL_HOURS', 24)
+            self.scheduler.add_job(
+                self._cloud_training_task,
+                IntervalTrigger(hours=cloud_training_hours),
+                id='cloud_training',
+                name='Cloud Model Training',
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=1800
+            )
+
+            if getattr(self.settings, 'CLOUD_TRAINING_RUN_ON_STARTUP', False):
+                self.scheduler.add_job(
+                    self._cloud_training_task,
+                    id='cloud_training_startup',
+                    name='Cloud Model Training Startup',
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=1800
+                )
+
+        # Add pair-timeframe scoring job - keeps signal gate aligned with live/model performance
+        if getattr(self.settings, 'ENABLE_PAIR_TIMEFRAME_SCORING', True):
+            self.scheduler.add_job(
+                self._evaluate_pair_timeframe_scores_task,
+                IntervalTrigger(hours=6),
+                id='pair_timeframe_scoring',
+                name='Pair-Timeframe Scoring',
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=600
+            )
         
         # Add timeframe performance evaluation job - check every 6 hours
         self.scheduler.add_job(
@@ -2100,6 +2328,13 @@ class MarketMonitor:
                 await self._evaluate_pair_blacklist()
             except Exception as e:
                 logger.warning(f"Initial blacklist evaluation failed (non-fatal): {e}")
+
+        # Run initial pair-timeframe scoring before first signal gate decisions
+        if getattr(self.settings, 'ENABLE_PAIR_TIMEFRAME_SCORING', True):
+            try:
+                await self._evaluate_pair_timeframe_scores_task()
+            except Exception as e:
+                logger.warning(f"Initial pair-timeframe scoring failed (non-fatal): {e}")
 
         # Run initial analysis (positions first, then signals)
         await self._position_monitoring_loop()

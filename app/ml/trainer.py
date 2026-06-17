@@ -360,6 +360,7 @@ class EnsembleTrainer:
         Returns: (n_bars, threshold)
         """
         params = {
+            'M5':  (8, 0.00025),  # 8 candles = 40 minutes, tighter scalping threshold
             'M15': (6, 0.0004),   # 6 candles = 1.5 hours, 0.04% threshold
             'M30': (5, 0.0005),   # 5 candles = 2.5 hours, 0.05% threshold
             'H1':  (5, 0.0008),   # 5 candles = 5 hours, 0.08% threshold (reduced neutral)
@@ -410,7 +411,7 @@ class EnsembleTrainer:
                 adapted = base_n_bars
             
             # Clamp to reasonable range per timeframe
-            max_n_bars = {'M15': 10, 'M30': 8, 'H1': 8, 'H4': 7, 'D1': 8}.get(timeframe, 8)
+            max_n_bars = {'M5': 12, 'M15': 10, 'M30': 8, 'H1': 8, 'H4': 7, 'D1': 8}.get(timeframe, 8)
             adapted = min(adapted, max_n_bars)
             
             if adapted != base_n_bars:
@@ -451,6 +452,7 @@ class EnsembleTrainer:
         
         # Minimum samples varies by timeframe (D1 has much less data than H1)
         min_samples = {
+            'M5': 500,
             'M15': 300,
             'M30': 250,
             'H1': 200,
@@ -1058,7 +1060,16 @@ class EnsembleTrainer:
         settings = get_settings()
         
         # Get days from settings
-        if timeframe == 'H1':
+        if timeframe == 'M5':
+            days = getattr(settings, 'BACKTEST_DAYS_M5', 7)
+            bars_per_day = 288
+        elif timeframe == 'M15':
+            days = getattr(settings, 'BACKTEST_DAYS_M15', 14)
+            bars_per_day = 96
+        elif timeframe == 'M30':
+            days = getattr(settings, 'BACKTEST_DAYS_M30', 21)
+            bars_per_day = 48
+        elif timeframe == 'H1':
             days = getattr(settings, 'BACKTEST_DAYS_H1', 14)
             bars_per_day = 24
         elif timeframe == 'H4':
@@ -2184,9 +2195,11 @@ class EnsembleTrainer:
         }
 
 
-# Global trainers cache
-_trainers: Dict[str, EnsembleTrainer] = {}
+from collections import OrderedDict
 
+# Global trainers cache (LRU cache to prevent memory bloat on low spec PCs)
+MAX_CACHED_MODELS = 10
+_trainers: OrderedDict[str, EnsembleTrainer] = OrderedDict()
 
 def get_trainer(pair: str, timeframe: str, force_reload: bool = False) -> EnsembleTrainer:
     """Get or create trainer for pair/timeframe
@@ -2199,10 +2212,18 @@ def get_trainer(pair: str, timeframe: str, force_reload: bool = False) -> Ensemb
     key = f"{pair}_{timeframe}"
     
     if force_reload or key not in _trainers:
-        _trainers[key] = EnsembleTrainer()
+        trainer = EnsembleTrainer()
         # Load from file (includes latest backtest_results)
-        _trainers[key].load(pair, timeframe)
-    
+        trainer.load(pair, timeframe)
+        _trainers[key] = trainer
+    else:
+        # Move to end to mark as recently used
+        _trainers.move_to_end(key)
+        
+    # Evict oldest if cache is too large (saves RAM)
+    while len(_trainers) > MAX_CACHED_MODELS:
+        _trainers.popitem(last=False)
+        
     return _trainers[key]
 
 
@@ -2270,7 +2291,13 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
                     logger.info(f"✅ Model saved with backtest results for {pair} {timeframe}")
                 
                 # NOW update cache - after backtest is complete and saved
-                _trainers[f"{pair}_{timeframe}"] = trainer
+                key = f"{pair}_{timeframe}"
+                _trainers[key] = trainer
+                _trainers.move_to_end(key)
+                
+                # Enforce LRU cache limit
+                while len(_trainers) > MAX_CACHED_MODELS:
+                    _trainers.popitem(last=False)
                 
                 # Show realistic metrics - win rate N/A when 0 trades
                 win_rate_str = f"{result['trading_win_rate']:.1%}" if result['total_trades'] > 0 else "N/A"

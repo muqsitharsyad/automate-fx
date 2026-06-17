@@ -1,0 +1,64 @@
+name: Weekly Model Training Cloud
+
+permissions:
+  contents: write
+
+on:
+  schedule:
+    - cron: '0 0 * * 6'  # Berjalan otomatis setiap Sabtu jam 00:00 UTC
+  workflow_dispatch:      # Tombol manual untuk menjalankan kapan saja
+
+jobs:
+  build-and-train:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+      
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+        cache: 'pip'
+        
+    - name: Install System Dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential
+        
+    - name: Install Python Dependencies
+      run: |
+        python -m pip install --upgrade pip
+        # Remove Windows-only/local dependencies from the Linux cloud runner.
+        grep -viE "ta_lib|MetaTrader5" requirements.txt > req_linux.txt
+        pip install -r req_linux.txt
+        pip install "TA-Lib>=0.6.3" || pip install --no-build-isolation "TA-Lib==0.4.28"
+
+    - name: Download Latest MT5 Training Data
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GITHUB_USERNAME: ${{ github.repository_owner }}
+        GITHUB_REPO: ${{ github.event.repository.name }}
+      run: |
+        python download_mt5_training_data.py
+        
+    - name: Run Model Training
+      run: |
+        echo "Starting training process on Cloud CPU..."
+        python train_models_manual.py
+        
+    - name: Zip Models
+      run: |
+        zip -r latest_models.zip models/
+        
+    - name: Create or Update Release
+      uses: softprops/action-gh-release@v1
+      with:
+        tag_name: latest-models
+        name: "Auto-Trained Models"
+        body: "Automated machine learning models trained over the weekend."
+        files: latest_models.zip
+        prerelease: false
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

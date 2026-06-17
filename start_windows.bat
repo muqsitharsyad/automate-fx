@@ -24,6 +24,11 @@ if not exist "models" mkdir models
 if not exist "logs" mkdir logs
 if not exist "history" mkdir history
 
+:: Download latest cloud models if available. Safe to skip when offline/unchanged.
+echo Checking latest cloud models...
+".venv\Scripts\python.exe" download_cloud_models.py
+echo.
+
 :: Start the server
 echo Starting FastAPI server...
 echo.
@@ -33,5 +38,5 @@ echo.
 echo Press Ctrl+C to stop
 echo.
 
-:: Use cmd /k to keep the environment and run in same process
-cmd /k ".venv\Scripts\python.exe" -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+:: Run without --reload for unattended operation.
+cmd /k ".venv\Scripts\python.exe" -m uvicorn app.main:app --host 0.0.0.0 --port 8000
