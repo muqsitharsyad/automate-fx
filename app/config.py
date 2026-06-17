@@ -15,9 +15,14 @@ class Settings(BaseSettings):
     # Telegram Configuration
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
+    GITHUB_TOKEN: str = ""
+    GITHUB_USERNAME: str = ""
+    GITHUB_REPO: str = ""
+    GITHUB_WORKFLOW_REF: str = "main"
+    FMP_API_KEY: str = ""
     
     # Trading Configuration
-    MIN_CONFIDENCE: float = 0.70
+    MIN_CONFIDENCE: float = 0.60  # Lowered from 0.70 to get more daily trades (compensated by smaller lots)
     # Confidence "sweet spot" upper cap. Empirically (2 weeks of live data),
     # signals with confidence > 0.82 produced negative expectancy (model overfit).
     # Set to 1.0 to disable the upper cap.
@@ -26,7 +31,7 @@ class Settings(BaseSettings):
     MAX_CONFIDENCE: float = 0.95
     MONITOR_INTERVAL_SECONDS: int = 60  # Legacy - kept for compatibility
     POSITION_CHECK_INTERVAL: int = 30   # How often to check positions (trailing, breakeven, partial close)
-    SIGNAL_CHECK_INTERVAL: int = 180    # How often to generate new signals (3 min for faster entry)
+    SIGNAL_CHECK_INTERVAL: int = 60    # Check every 1 min (was 3) to not miss fast entries
     ACCOUNT_SIZE: float = 10000.0
     RISK_PER_TRADE: float = 0.015  # 1.5% per trade (was 1.0%) - balanced for $10/day target
 
@@ -38,9 +43,9 @@ class Settings(BaseSettings):
     # Sweet-spot signals (75-80%) get a multiplier; outside-band signals get reduced lot.
     # Set 1.0 to disable scaling (uniform lot from risk calc).
     LOT_SWEET_SPOT_MULTIPLIER: float = 1.5   # 75-80% confidence = 1.5x lot
-    LOT_LOW_CONFIDENCE_MULTIPLIER: float = 0.7  # 70-75% confidence = 0.7x lot (smaller bet)
-    LOT_SWEET_SPOT_MIN: float = 0.75   # Lower bound of sweet spot
-    LOT_SWEET_SPOT_MAX: float = 0.80   # Upper bound of sweet spot
+    LOT_LOW_CONFIDENCE_MULTIPLIER: float = 0.5  # 60-70% confidence = 0.5x lot (play safe on weak signals)
+    LOT_SWEET_SPOT_MIN: float = 0.70   # Lower bound of sweet spot
+    LOT_SWEET_SPOT_MAX: float = 0.85   # Upper bound of sweet spot
     
     # Signal Settings
     RR_RATIO: float = 2.0  # Legacy - each strategy mode now has own RR values
@@ -66,11 +71,11 @@ class Settings(BaseSettings):
     BLOCK_CORRELATED_PAIRS: bool = True  # Don't open if correlated pair already open
     
     # ML Model Quality Safeguards
-    MIN_CV_ACCURACY: float = 0.50  # Minimum cross-validation accuracy (raised from 0.45 for stricter quality gate)
-    MIN_REALISTIC_WIN_RATE: float = 0.50  # Minimum realistic backtest win rate to trust model (was 0.45)
-    MAX_CONSECUTIVE_LOSSES: int = 3  # Stop trading after this many consecutive SL hits
+    MIN_CV_ACCURACY: float = 0.45  # Minimum cross-validation accuracy (lowered to 0.45 to allow more models)
+    MIN_REALISTIC_WIN_RATE: float = 0.45  # Minimum realistic backtest win rate (45% + RR 1:2 = Profitable)
+    MAX_CONSECUTIVE_LOSSES: int = 4  # Stop trading after this many consecutive SL hits
     CONSECUTIVE_LOSS_COOLDOWN_HOURS: int = 4  # Hours to wait after hitting consecutive loss limit
-    REQUIRE_TREND_ALIGNMENT: bool = True  # Only trade in direction of major trend
+    REQUIRE_TREND_ALIGNMENT: bool = False  # Disabled to allow reversal/counter-trend signals (more entries)
 
     # ML Training Enhancements
     ENABLE_PROBABILITY_CALIBRATION: bool = True  # Calibrate ensemble probabilities (isotonic) on a holdout slice
@@ -84,9 +89,7 @@ class Settings(BaseSettings):
     
     # Disable specific timeframes from auto-trading (still used for confluence analysis)
     # Comma-separated, e.g. "H4" or "H4,M15"
-    # H4 disabled by default based on live performance data: 44 trades, 61% WR, -$29.79 PnL
-    # Will auto-re-enable when performance improves (see _evaluate_timeframe_performance)
-    DISABLED_TRADE_TIMEFRAMES: str = "H4"  # H4 disabled due to negative live expectancy
+    DISABLED_TRADE_TIMEFRAMES: str = ""  # Re-enabled all timeframes for maximum entry opportunities
     
     # Trading Session Filter (UTC hours)
     # Optimized from 134 live trades: hours 02-06 UTC are net losers (-$73.74),
@@ -110,15 +113,20 @@ class Settings(BaseSettings):
     LOOKBACK_BARS: int = 1000  # Legacy fallback
     
     # Per-Timeframe LOOKBACK_BARS (optimal for each timeframe)
+    LOOKBACK_BARS_M5: int = 8000   # M5: ~27 days of data (scalping)
+    LOOKBACK_BARS_M15: int = 5000  # M15: ~52 days of data (intraday)
     LOOKBACK_BARS_H1: int = 3000   # H1: ~4 months of data (3000 hours)
     LOOKBACK_BARS_H4: int = 1800   # H4: ~10 months of data (7200 hours)
     LOOKBACK_BARS_D1: int = 1500   # D1: ~6 years of data (1500 days)
     
-    RETRAIN_ON_STARTUP: bool = True  # Retrain outdated models before first signal (delays startup)
+    RETRAIN_ON_STARTUP: bool = False  # Retrain outdated models before first signal (delays startup, disabled by default to save PC resources)
     FORCE_RETRAIN_AFTER_HOURS: int = 48  # FORCE retrain if model older than this (no signal until retrained)
+    ENABLE_AUTO_RETRAIN: bool = False # Enable/disable automatic background retraining (disable to save PC resources)
     
     # Backtest Settings (days of recent data to test)
     # Larger windows = more reliable WR estimate (less noise) but slower & may include stale regime
+    BACKTEST_DAYS_M5: int = 7     # M5: 1 week
+    BACKTEST_DAYS_M15: int = 14   # M15: 2 weeks
     BACKTEST_DAYS_H1: int = 60    # H1: 2 months (was 14)
     BACKTEST_DAYS_H4: int = 120   # H4: 4 months (was 30)
     BACKTEST_DAYS_D1: int = 730   # D1: 2 years (was 365 — more bars for stable WR)
@@ -149,9 +157,9 @@ class Settings(BaseSettings):
     # Auto-disable pairs that are consistently losing money based on trade history.
     # Pairs are re-enabled automatically when performance improves.
     ENABLE_PAIR_BLACKLIST: bool = True
-    BLACKLIST_LOOKBACK_DAYS: int = 30       # Evaluate last 30 days of trades
-    BLACKLIST_MIN_TRADES: int = 5           # Need at least 5 trades to evaluate
-    BLACKLIST_WIN_RATE_THRESHOLD: float = 0.45   # Disable if WR < 45%
+    BLACKLIST_LOOKBACK_DAYS: int = 14       # Evaluate last 14 days of trades (Faster learning)
+    BLACKLIST_MIN_TRADES: int = 3           # Need at least 3 trades to evaluate
+    BLACKLIST_WIN_RATE_THRESHOLD: float = 0.40   # Disable if WR < 40%
     BLACKLIST_PNL_THRESHOLD: float = -10.0  # Disable if total PnL < -$10
     BLACKLIST_COOLDOWN_HOURS: int = 24      # Re-check every 24 hours
     BLACKLIST_RECOVERY_WIN_RATE: float = 0.50    # Re-enable if WR > 50%
@@ -163,9 +171,9 @@ class Settings(BaseSettings):
     # Models that consistently underperform vs backtest expectations get throttled
     # automatically; models meeting expectations stay at full lot.
     ENABLE_LIVE_PERFORMANCE_ADJUSTMENT: bool = True
-    LIVE_PERFORMANCE_LOOKBACK_DAYS: int = 30      # Window of recent live history to evaluate
-    MIN_LIVE_TRADES_FOR_ADJUSTMENT: int = 10      # Need ≥ N closed live trades before adjusting
-    LIVE_PERF_BLOCK_RATIO: float = 0.50           # If live WR < 50% of backtest WR, BLOCK signals
+    LIVE_PERFORMANCE_LOOKBACK_DAYS: int = 14      # Window of recent live history to evaluate (Faster learning)
+    MIN_LIVE_TRADES_FOR_ADJUSTMENT: int = 5       # Need ≥ 5 closed live trades before adjusting
+    LIVE_PERF_BLOCK_RATIO: float = 0.60           # If live WR < 60% of backtest WR, BLOCK signals
 
     # ===== Data Source Settings =====
     ENFORCE_MT5_FOR_TRAINING: bool = True  # Require MT5 data for model training (not yfinance)
@@ -261,6 +269,7 @@ class Settings(BaseSettings):
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
+        extra = "ignore"
     
     def update_account_size(self, new_size: float):
         """Update account size dynamically (from MT5 balance)"""
@@ -323,7 +332,11 @@ def get_lookback_bars(timeframe: str) -> int:
     
     timeframe_upper = timeframe.upper()
     
-    if timeframe_upper == "H1":
+    if timeframe_upper == "M5":
+        return getattr(settings, 'LOOKBACK_BARS_M5', 8000)
+    elif timeframe_upper == "M15":
+        return getattr(settings, 'LOOKBACK_BARS_M15', 5000)
+    elif timeframe_upper == "H1":
         return getattr(settings, 'LOOKBACK_BARS_H1', 3000)
     elif timeframe_upper == "H4":
         return getattr(settings, 'LOOKBACK_BARS_H4', 1500)
@@ -402,6 +415,7 @@ YFINANCE_TICKERS = {
 
 # Timeframes for analysis
 TIMEFRAMES = {
+    "M5": "5m",
     "M15": "15m",
     "M30": "30m",
     "H1": "1h",
@@ -412,16 +426,17 @@ TIMEFRAMES = {
 # Primary timeframe for signals
 PRIMARY_TIMEFRAME = "H1"
 
-# Timeframes used for signal generation
-SIGNAL_TIMEFRAMES = ["H1", "H4", "D1"]
+# Active Timeframes for Monitoring (Added M5 and M15 for scalping)
+SIGNAL_TIMEFRAMES = ["M5", "M15", "H1", "H4", "D1"]
 
 # Timeframe weights for confluence
 TIMEFRAME_WEIGHTS = {
+    "M5": 0.05,
     "M15": 0.10,
     "M30": 0.15,
     "H1": 0.30,
     "H4": 0.25,
-    "D1": 0.20,
+    "D1": 0.15,
 }
 
 # Correlated pairs - avoid trading highly correlated pairs simultaneously
