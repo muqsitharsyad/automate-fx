@@ -9,6 +9,8 @@ directly and therefore never falls back silently.
 from __future__ import annotations
 
 from datetime import datetime
+import threading
+import time
 from typing import Dict, Optional, Tuple
 
 import pandas as pd
@@ -22,6 +24,7 @@ class DataFetcher:
         self.settings = get_settings()
         self._cache: Dict[Tuple[str, str, int], Tuple[datetime, pd.DataFrame]] = {}
         self._cache_ttl_seconds = 60
+        self._mt5_lock = threading.RLock()
 
     def clear_cache(self, pair: Optional[str] = None) -> None:
         if pair is None:
@@ -67,27 +70,36 @@ class DataFetcher:
             logger.warning(f"Unsupported MT5 timeframe: {timeframe}")
             return pd.DataFrame()
 
-        if not self._ensure_mt5_initialized(mt5):
-            return pd.DataFrame()
-
-        symbol = self._resolve_mt5_symbol(mt5, pair)
-        if not symbol:
-            logger.warning(f"MT5 symbol not found for {pair}")
-            return pd.DataFrame()
-
-        try:
-            rates = mt5.copy_rates_from_pos(symbol, tf, 0, int(limit))
-            if rates is None or len(rates) == 0:
-                logger.warning(f"No MT5 rates returned for {symbol} {timeframe}: {mt5.last_error()}")
+        with self._mt5_lock:
+            if not self._ensure_mt5_initialized(mt5):
                 return pd.DataFrame()
 
-            df = pd.DataFrame(rates)
-            df["time"] = pd.to_datetime(df["time"], unit="s")
-            df.set_index("time", inplace=True)
-            df.rename(columns={"tick_volume": "volume"}, inplace=True)
-            return self._normalize_ohlcv(df)
-        except Exception as e:
-            logger.error(f"MT5 fetch failed for {pair} {timeframe}: {e}")
+            symbol = self._resolve_mt5_symbol(mt5, pair)
+            if not symbol:
+                logger.warning(f"MT5 symbol not found for {pair}")
+                return pd.DataFrame()
+
+            for attempt in range(1, 4):
+                try:
+                    rates = mt5.copy_rates_from_pos(symbol, tf, 0, int(limit))
+                    if rates is not None and len(rates) > 0:
+                        df = pd.DataFrame(rates)
+                        df["time"] = pd.to_datetime(df["time"], unit="s")
+                        df.set_index("time", inplace=True)
+                        df.rename(columns={"tick_volume": "volume"}, inplace=True)
+                        return self._normalize_ohlcv(df)
+
+                    last_error = mt5.last_error()
+                    logger.warning(
+                        f"No MT5 rates returned for {symbol} {timeframe} "
+                        f"(attempt {attempt}/3): {last_error}"
+                    )
+                    time.sleep(0.35 * attempt)
+                except Exception as e:
+                    logger.warning(f"MT5 fetch attempt {attempt}/3 failed for {pair} {timeframe}: {e}")
+                    time.sleep(0.35 * attempt)
+
+            logger.error(f"MT5 fetch failed for {pair} {timeframe} after retries")
             return pd.DataFrame()
 
     def _fetch_from_yfinance(self, pair: str, timeframe: str = "H1", limit: int = 500) -> pd.DataFrame:
