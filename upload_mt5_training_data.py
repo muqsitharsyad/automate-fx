@@ -21,6 +21,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from app.config import SIGNAL_TIMEFRAMES, TRADING_PAIRS, get_lookback_bars, get_settings
 from app.data.fetcher import data_fetcher
+from app.github_config import resolve_github_config
 
 
 ASSET_NAME = "latest_mt5_data.zip"
@@ -50,29 +51,6 @@ def write_status(state: str, message: str, **extra) -> None:
     }
     STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATUS_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-
-def _infer_repo_from_git_remote() -> tuple[str, str]:
-    try:
-        result = subprocess.run(
-            ["git", "remote", "get-url", "origin"],
-            cwd=ROOT_DIR,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        remote = result.stdout.strip()
-        if remote.endswith(".git"):
-            remote = remote[:-4]
-        if "github.com/" not in remote:
-            return "", ""
-        path = remote.split("github.com/", 1)[1].strip("/")
-        if ":" in path and "/" in path:
-            path = path.split(":", 1)[1]
-        owner, repo = path.split("/", 1)
-        return owner, repo
-    except Exception:
-        return "", ""
 
 
 def _infer_current_branch(default: str = "main") -> str:
@@ -340,10 +318,7 @@ def main():
     args = parser.parse_args()
 
     settings = get_settings()
-    inferred_owner, inferred_repo = _infer_repo_from_git_remote()
-    owner = settings.GITHUB_USERNAME or os.getenv("GITHUB_USERNAME", "") or inferred_owner
-    repo = settings.GITHUB_REPO or os.getenv("GITHUB_REPO", "") or inferred_repo
-    token = settings.GITHUB_TOKEN or os.getenv("GITHUB_TOKEN", "")
+    owner, repo, token = resolve_github_config(settings, ROOT_DIR)
     ref = settings.GITHUB_WORKFLOW_REF or os.getenv("GITHUB_WORKFLOW_REF", "") or _infer_current_branch()
 
     output_dir = Path(args.output_dir)
