@@ -613,7 +613,12 @@
           <div id="auto-target" class="metric-value">$5</div>
           <div class="metric-label">Daily Target</div>
         </div>
+        <div class="metric">
+          <div id="auto-risk" class="metric-value">--</div>
+          <div class="metric-label">Risk Cap</div>
+        </div>
       </div>
+      <div id="auto-cloud-message" class="text-dim" style="margin-top:10px;font-size:12px">Cloud status loading...</div>
     </div>
 
     <!-- Controls -->
@@ -829,6 +834,22 @@
         document.getElementById('auto-next-train').textContent = next
           ? next.toLocaleString([], { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' })
           : '--';
+
+        const msg = cloud.status?.message || (cloud.enabled ? 'Cloud scheduler ready' : 'Cloud training disabled');
+        const updated = cloud.status?.updated_at ? new Date(cloud.status.updated_at).toLocaleString() : '';
+        const safety = cloud.safety_mode ? 'Safety mode ON' : 'Safety mode OFF';
+        const targetAction = cloud.daily_target_action ? `/${cloud.daily_target_action}` : '';
+        const targetMode = cloud.daily_target_mode ? `Target ${cloud.daily_target_mode}${targetAction}` : 'Target';
+        document.getElementById('auto-cloud-message').textContent = updated ? `${msg} (${updated}) · ${safety}` : `${msg} · ${safety}`;
+        document.getElementById('auto-cloud-message').textContent = updated ? `${msg} (${updated}) - ${safety} - ${targetMode}` : `${msg} - ${safety} - ${targetMode}`;
+        if (cloud.daily_target_usd != null) {
+          document.getElementById('auto-target').textContent = '$' + Number(cloud.daily_target_usd).toFixed(0);
+        }
+        if (cloud.safety_limits?.max_risk_per_trade != null) {
+          const riskPct = Number(cloud.safety_limits.max_risk_per_trade) * 100;
+          const maxPos = cloud.safety_limits.max_open_positions ?? '--';
+          document.getElementById('auto-risk').textContent = riskPct.toFixed(2) + '% / ' + maxPos;
+        }
       }
 
       if (scores) {

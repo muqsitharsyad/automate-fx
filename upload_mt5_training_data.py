@@ -397,4 +397,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+        if code:
+            write_status("failed", str(e) or "Cloud training exited with an error")
+        raise
+    except Exception as e:
+        write_status("failed", f"Unhandled cloud training error: {e}")
+        raise

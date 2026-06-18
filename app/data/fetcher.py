@@ -1,0 +1,236 @@
+"""
+Market data fetcher.
+
+Primary source is the local MetaTrader 5 terminal so training and live signals
+use broker-aligned candles. yfinance is kept as a best-effort fallback for
+manual analysis when MT5 is unavailable; cloud training calls _fetch_from_mt5
+directly and therefore never falls back silently.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Dict, Optional, Tuple
+
+import pandas as pd
+from loguru import logger
+
+from ..config import TIMEFRAMES, YFINANCE_TICKERS, get_settings
+
+
+class DataFetcher:
+    def __init__(self):
+        self.settings = get_settings()
+        self._cache: Dict[Tuple[str, str, int], Tuple[datetime, pd.DataFrame]] = {}
+        self._cache_ttl_seconds = 60
+
+    def clear_cache(self, pair: Optional[str] = None) -> None:
+        if pair is None:
+            self._cache.clear()
+            return
+        pair_u = pair.upper().replace("/", "")
+        for key in list(self._cache.keys()):
+            if key[0] == pair_u:
+                self._cache.pop(key, None)
+
+    def fetch_ohlcv(self, pair: str, timeframe: str = "H1", limit: int = 500, use_cache: bool = True) -> pd.DataFrame:
+        pair = pair.upper().replace("/", "")
+        timeframe = timeframe.upper()
+        key = (pair, timeframe, int(limit))
+
+        if use_cache:
+            cached = self._cache.get(key)
+            if cached:
+                ts, df = cached
+                if (datetime.now() - ts).total_seconds() < self._cache_ttl_seconds:
+                    return df.copy()
+
+        df = self._fetch_from_mt5(pair, timeframe, limit)
+        if df.empty and bool(getattr(self.settings, "ENABLE_YFINANCE_FALLBACK", False)):
+            logger.warning(f"MT5 data unavailable for {pair} {timeframe}; trying yfinance fallback")
+            df = self._fetch_from_yfinance(pair, timeframe, limit)
+
+        if not df.empty:
+            df = self._normalize_ohlcv(df).tail(limit)
+            if use_cache:
+                self._cache[key] = (datetime.now(), df.copy())
+        return df
+
+    def _fetch_from_mt5(self, pair: str, timeframe: str = "H1", limit: int = 500) -> pd.DataFrame:
+        try:
+            import MetaTrader5 as mt5
+        except ImportError:
+            logger.debug("MetaTrader5 package not installed")
+            return pd.DataFrame()
+
+        tf = self._mt5_timeframe(mt5, timeframe)
+        if tf is None:
+            logger.warning(f"Unsupported MT5 timeframe: {timeframe}")
+            return pd.DataFrame()
+
+        if not self._ensure_mt5_initialized(mt5):
+            return pd.DataFrame()
+
+        symbol = self._resolve_mt5_symbol(mt5, pair)
+        if not symbol:
+            logger.warning(f"MT5 symbol not found for {pair}")
+            return pd.DataFrame()
+
+        try:
+            rates = mt5.copy_rates_from_pos(symbol, tf, 0, int(limit))
+            if rates is None or len(rates) == 0:
+                logger.warning(f"No MT5 rates returned for {symbol} {timeframe}: {mt5.last_error()}")
+                return pd.DataFrame()
+
+            df = pd.DataFrame(rates)
+            df["time"] = pd.to_datetime(df["time"], unit="s")
+            df.set_index("time", inplace=True)
+            df.rename(columns={"tick_volume": "volume"}, inplace=True)
+            return self._normalize_ohlcv(df)
+        except Exception as e:
+            logger.error(f"MT5 fetch failed for {pair} {timeframe}: {e}")
+            return pd.DataFrame()
+
+    def _fetch_from_yfinance(self, pair: str, timeframe: str = "H1", limit: int = 500) -> pd.DataFrame:
+        ticker = YFINANCE_TICKERS.get(pair)
+        if not ticker:
+            return pd.DataFrame()
+
+        try:
+            import yfinance as yf
+        except ImportError:
+            logger.debug("yfinance package not installed")
+            return pd.DataFrame()
+
+        interval = TIMEFRAMES.get(timeframe.upper(), "1h")
+        yf_interval = "1h" if timeframe.upper() == "H4" else interval
+        fetch_limit = int(limit) * 4 if timeframe.upper() == "H4" else int(limit)
+        period = self._yfinance_period(timeframe.upper(), fetch_limit)
+
+        try:
+            df = yf.download(ticker, period=period, interval=yf_interval, progress=False, auto_adjust=False)
+            if df is None or df.empty:
+                return pd.DataFrame()
+
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = [c[0] for c in df.columns]
+
+            df = df.rename(columns={
+                "Open": "open",
+                "High": "high",
+                "Low": "low",
+                "Close": "close",
+                "Volume": "volume",
+            })
+            df = self._normalize_ohlcv(df)
+
+            if timeframe.upper() == "H4" and not df.empty:
+                df = df.resample("4H").agg({
+                    "open": "first",
+                    "high": "max",
+                    "low": "min",
+                    "close": "last",
+                    "volume": "sum",
+                }).dropna()
+
+            return df.tail(limit)
+        except Exception as e:
+            logger.error(f"yfinance fetch failed for {pair} {timeframe}: {e}")
+            return pd.DataFrame()
+
+    def _ensure_mt5_initialized(self, mt5) -> bool:
+        try:
+            if mt5.terminal_info() is not None:
+                return True
+
+            kwargs = {}
+            if self.settings.MT5_ACCOUNT:
+                kwargs["login"] = int(self.settings.MT5_ACCOUNT)
+            if self.settings.MT5_PASSWORD:
+                kwargs["password"] = self.settings.MT5_PASSWORD
+            if self.settings.MT5_SERVER:
+                kwargs["server"] = self.settings.MT5_SERVER
+
+            ok = mt5.initialize(**kwargs) if kwargs else mt5.initialize()
+            if not ok:
+                logger.warning(f"MT5 initialize failed: {mt5.last_error()}")
+            return bool(ok)
+        except Exception as e:
+            logger.warning(f"MT5 initialize error: {e}")
+            return False
+
+    def _resolve_mt5_symbol(self, mt5, pair: str) -> Optional[str]:
+        candidates = [
+            pair,
+            f"{pair}m",
+            f"{pair}.m",
+            f"{pair}.s",
+            f"{pair}pro",
+            f"{pair}.pro",
+        ]
+
+        for symbol in candidates:
+            info = mt5.symbol_info(symbol)
+            if info:
+                mt5.symbol_select(symbol, True)
+                return symbol
+
+        try:
+            matches = mt5.symbols_get(f"*{pair}*") or []
+            for item in matches:
+                name = getattr(item, "name", "")
+                if pair in name.upper().replace("/", ""):
+                    mt5.symbol_select(name, True)
+                    return name
+        except Exception:
+            pass
+
+        return None
+
+    @staticmethod
+    def _mt5_timeframe(mt5, timeframe: str):
+        mapping = {
+            "M5": getattr(mt5, "TIMEFRAME_M5", None),
+            "M15": getattr(mt5, "TIMEFRAME_M15", None),
+            "M30": getattr(mt5, "TIMEFRAME_M30", None),
+            "H1": getattr(mt5, "TIMEFRAME_H1", None),
+            "H4": getattr(mt5, "TIMEFRAME_H4", None),
+            "D1": getattr(mt5, "TIMEFRAME_D1", None),
+        }
+        return mapping.get(timeframe.upper())
+
+    @staticmethod
+    def _yfinance_period(timeframe: str, limit: int) -> str:
+        if timeframe == "M5":
+            return "30d"
+        if timeframe in {"M15", "M30"}:
+            return "60d"
+        if timeframe in {"H1", "H4"}:
+            days = max(60, min(730, int(limit / 24) + 30))
+            return f"{days}d"
+        if timeframe == "D1":
+            days = max(365, min(3650, int(limit) + 30))
+            return f"{days}d"
+        return "730d"
+
+    @staticmethod
+    def _normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
+        if df is None or df.empty:
+            return pd.DataFrame()
+
+        df = df.copy()
+        df.columns = [str(c).lower() for c in df.columns]
+        if "volume" not in df.columns:
+            df["volume"] = 0
+
+        required = ["open", "high", "low", "close", "volume"]
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            logger.warning(f"OHLCV data missing columns: {missing}")
+            return pd.DataFrame()
+
+        df = df[required].apply(pd.to_numeric, errors="coerce").dropna()
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        return df
+
+
+data_fetcher = DataFetcher()

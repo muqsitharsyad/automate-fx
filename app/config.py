@@ -65,11 +65,25 @@ class Settings(BaseSettings):
     JPY_RR_ADJUSTMENT: float = 0.85       # JPY pairs use 85% of standard RR (wider SL = closer TP)
     
     # Risk Management
+    REAL_TRADING_SAFETY_MODE: bool = True  # First real-account phase: cap risk/entries until live stats prove stable
+    SAFETY_MODE_AUTO_SCALE: bool = True  # Scale safety caps from current MT5 balance
+    SAFETY_MAX_RISK_PER_TRADE: float = 0.005  # 0.5% max risk per trade while safety mode is active
+    SAFETY_MAX_OPEN_POSITIONS: int = 2
+    SAFETY_MAX_SIGNALS_PER_DAY: int = 5
+    SAFETY_MAX_DAILY_LOSS_PERCENT: float = 1.5
+    SAFETY_MIN_CONFIDENCE: float = 0.70
     MAX_OPEN_POSITIONS: int = 4  # Max concurrent positions
     MAX_DAILY_RISK_PERCENT: float = 5.0  # Max daily risk as % of account
     MAX_DAILY_LOSS_PERCENT: float = 3.0  # Stop trading after this % loss in a day
-    DAILY_PROFIT_TARGET_USD: float = 5.0  # Stop opening new trades after this realized daily profit
-    STOP_TRADING_AFTER_DAILY_TARGET: bool = True
+    DAILY_PROFIT_TARGET_MODE: str = "AUTO"  # AUTO = percentage of balance, FIXED = DAILY_PROFIT_TARGET_USD
+    DAILY_PROFIT_TARGET_PERCENT: float = 0.5  # AUTO target as % of current balance per day
+    DAILY_PROFIT_TARGET_MIN_USD: float = 8.0  # Minimum AUTO target
+    DAILY_PROFIT_TARGET_MAX_USD: float = 250.0  # Maximum AUTO target; 0 disables cap
+    DAILY_PROFIT_TARGET_USD: float = 8.0  # FIXED fallback target
+    DAILY_TARGET_ACTION: str = "PROTECT"  # PROTECT = keep trading stronger setups, STOP = stop new entries
+    POST_TARGET_MIN_CONFIDENCE: float = 0.80
+    POST_TARGET_RISK_MULTIPLIER: float = 0.5
+    STOP_TRADING_AFTER_DAILY_TARGET: bool = False  # Legacy override; prefer DAILY_TARGET_ACTION=STOP
     BLOCK_CORRELATED_PAIRS: bool = True  # Don't open if correlated pair already open
     
     # ML Model Quality Safeguards
@@ -194,6 +208,7 @@ class Settings(BaseSettings):
 
     # ===== Data Source Settings =====
     ENFORCE_MT5_FOR_TRAINING: bool = True  # Require MT5 data for model training (not yfinance)
+    ENABLE_YFINANCE_FALLBACK: bool = False  # Keep live signals broker-aligned; fallback only for manual research
 
     # ===== News Event Filter =====
     # Block trading around high-impact news events (NFP, CPI, FOMC, etc.)
@@ -299,6 +314,65 @@ def get_settings() -> Settings:
     return Settings()
 
 
+def get_dynamic_daily_profit_target(account_size: float | None = None) -> float:
+    """Return the active daily profit target based on account balance."""
+    settings = get_settings()
+    mode = str(getattr(settings, "DAILY_PROFIT_TARGET_MODE", "AUTO")).upper()
+    fixed_target = float(getattr(settings, "DAILY_PROFIT_TARGET_USD", 8.0))
+
+    if mode != "AUTO":
+        return round(max(fixed_target, 0.0), 2)
+
+    balance = float(account_size if account_size is not None else getattr(settings, "ACCOUNT_SIZE", 0.0))
+    percent = max(float(getattr(settings, "DAILY_PROFIT_TARGET_PERCENT", 0.5)), 0.0)
+    target = balance * percent / 100.0
+    target = max(target, float(getattr(settings, "DAILY_PROFIT_TARGET_MIN_USD", 8.0)))
+
+    max_target = float(getattr(settings, "DAILY_PROFIT_TARGET_MAX_USD", 250.0))
+    if max_target > 0:
+        target = min(target, max_target)
+
+    return round(max(target, 0.0), 2)
+
+
+def get_balance_scaled_safety_limits(account_size: float | None = None) -> dict:
+    """Return safety caps scaled to the current account balance.
+
+    Values are caps, not targets. Larger balances get more room, but the
+    highest tier protects capital by avoiding unlimited risk growth.
+    """
+    settings = get_settings()
+    if not bool(getattr(settings, "SAFETY_MODE_AUTO_SCALE", True)):
+        return {
+            "max_risk_per_trade": float(getattr(settings, "SAFETY_MAX_RISK_PER_TRADE", 0.005)),
+            "max_open_positions": int(getattr(settings, "SAFETY_MAX_OPEN_POSITIONS", 2)),
+            "max_signals_per_day": int(getattr(settings, "SAFETY_MAX_SIGNALS_PER_DAY", 5)),
+            "max_daily_loss_percent": float(getattr(settings, "SAFETY_MAX_DAILY_LOSS_PERCENT", 1.5)),
+            "min_confidence": float(getattr(settings, "SAFETY_MIN_CONFIDENCE", 0.70)),
+        }
+
+    balance = float(account_size if account_size is not None else getattr(settings, "ACCOUNT_SIZE", 0.0))
+    if balance < 200:
+        limits = (0.003, 1, 3, 1.0, 0.75)
+    elif balance < 500:
+        limits = (0.005, 2, 5, 1.5, 0.70)
+    elif balance < 1000:
+        limits = (0.0075, 3, 7, 2.0, 0.68)
+    elif balance < 5000:
+        limits = (0.010, 4, 10, 2.5, 0.67)
+    else:
+        limits = (0.010, 5, 12, 2.0, 0.68)
+
+    risk, positions, signals, daily_loss, min_confidence = limits
+    return {
+        "max_risk_per_trade": risk,
+        "max_open_positions": positions,
+        "max_signals_per_day": signals,
+        "max_daily_loss_percent": daily_loss,
+        "min_confidence": min_confidence,
+    }
+
+
 def sync_account_size_from_mt5():
     """Sync account size from MT5 balance if connected
     
@@ -392,6 +466,12 @@ TRADING_PAIRS = [
     "EURAUD",  # EUR/AUD - Low SL (~117 pips)
     "EURJPY",  # EUR/JPY - Liquid, bagus untuk account kecil
     "GBPJPY",  # GBP/JPY - Volatile tapi liquid, good RR
+    "EURCHF",  # EUR/CHF - Cross defensif, relatif stabil
+    "EURCAD",  # EUR/CAD - Cross EUR commodity currency
+    "AUDJPY",  # AUD/JPY - Risk sentiment cross
+    "CADJPY",  # CAD/JPY - Oil/risk sentiment cross
+    "NZDJPY",  # NZD/JPY - Risk sentiment cross
+    "GBPAUD",  # GBP/AUD - Volatile cross, filtered by scoring gate
     "XAUUSD",  # XAU/USD (Gold) - Lot 0.01 saja untuk account kecil
     "XAGUSD",  # XAG/USD (Silver) - available on this Exness MT5, lot capped like gold
 ]
@@ -410,6 +490,12 @@ PAIR_NAMES = {
     "EURAUD": "EUR/AUD",
     "EURJPY": "EUR/JPY",
     "GBPJPY": "GBP/JPY",
+    "EURCHF": "EUR/CHF",
+    "EURCAD": "EUR/CAD",
+    "AUDJPY": "AUD/JPY",
+    "CADJPY": "CAD/JPY",
+    "NZDJPY": "NZD/JPY",
+    "GBPAUD": "GBP/AUD",
     "XAUUSD": "XAU/USD",
     "XAGUSD": "XAG/USD",
 }
@@ -428,6 +514,12 @@ YFINANCE_TICKERS = {
     "EURAUD": "EURAUD=X",
     "EURJPY": "EURJPY=X",
     "GBPJPY": "GBPJPY=X",
+    "EURCHF": "EURCHF=X",
+    "EURCAD": "EURCAD=X",
+    "AUDJPY": "AUDJPY=X",
+    "CADJPY": "CADJPY=X",
+    "NZDJPY": "NZDJPY=X",
+    "GBPAUD": "GBPAUD=X",
     "XAUUSD": "XAUUSD=X",  # Gold spot (was GC=F futures — spot ticker more reliable for FX brokers)
     "XAGUSD": "SI=F",  # Silver futures (CME)
 }
@@ -462,16 +554,24 @@ TIMEFRAME_WEIGHTS = {
 # Correlated pairs - avoid trading highly correlated pairs simultaneously
 # Correlation coefficient > 0.75 considered high
 CORRELATED_PAIRS = {
-    "EURUSD": ["GBPUSD", "EURGBP", "EURAUD"],
-    "GBPUSD": ["EURUSD", "EURGBP"],
-    "AUDUSD": ["NZDUSD", "AUDNZD", "EURAUD"],
-    "NZDUSD": ["AUDUSD", "AUDNZD"],
-    "USDCAD": ["USDCHF"],
-    "USDCHF": ["USDCAD"],
-    "USDJPY": [],  # Low correlation with others
+    "EURUSD": ["GBPUSD", "EURGBP", "EURAUD", "EURCHF", "EURCAD"],
+    "GBPUSD": ["EURUSD", "EURGBP", "GBPAUD"],
+    "AUDUSD": ["NZDUSD", "AUDNZD", "EURAUD", "AUDJPY", "GBPAUD"],
+    "NZDUSD": ["AUDUSD", "AUDNZD", "NZDJPY"],
+    "USDCAD": ["USDCHF", "EURCAD", "CADJPY"],
+    "USDCHF": ["USDCAD", "EURCHF"],
+    "USDJPY": ["EURJPY", "GBPJPY", "AUDJPY", "CADJPY", "NZDJPY"],
     "EURGBP": ["EURUSD", "GBPUSD"],
     "AUDNZD": ["AUDUSD", "NZDUSD"],
-    "EURAUD": ["EURUSD", "AUDUSD"],
+    "EURAUD": ["EURUSD", "AUDUSD", "GBPAUD"],
+    "EURJPY": ["USDJPY", "GBPJPY", "AUDJPY", "CADJPY", "NZDJPY"],
+    "GBPJPY": ["USDJPY", "EURJPY", "AUDJPY", "CADJPY", "NZDJPY"],
+    "EURCHF": ["EURUSD", "USDCHF"],
+    "EURCAD": ["EURUSD", "USDCAD"],
+    "AUDJPY": ["USDJPY", "EURJPY", "GBPJPY", "NZDJPY", "AUDUSD"],
+    "CADJPY": ["USDJPY", "EURJPY", "GBPJPY", "USDCAD"],
+    "NZDJPY": ["USDJPY", "EURJPY", "GBPJPY", "AUDJPY", "NZDUSD"],
+    "GBPAUD": ["GBPUSD", "AUDUSD", "EURAUD"],
 }
 
 

@@ -16,7 +16,14 @@ except ImportError:
     HAS_TELEGRAM = False
     logger.warning("python-telegram-bot not installed")
 
-from ..config import get_settings, PAIR_NAMES
+from ..config import (
+    get_settings,
+    get_balance_scaled_safety_limits,
+    get_dynamic_daily_profit_target,
+    PAIR_NAMES,
+    TRADING_PAIRS,
+    SIGNAL_TIMEFRAMES,
+)
 from ..schemas import Signal, SignalSide, ConfidenceLevel
 
 
@@ -356,34 +363,50 @@ _⚠️ Not financial advice_
             return False
     
     async def send_startup_message(self) -> bool:
-        """Send startup notification"""
-        # Prefer SIGNAL_CHECK_INTERVAL (current setting) and fall back to legacy field
+        """Send startup notification with current automation settings."""
         interval = getattr(self.settings, 'SIGNAL_CHECK_INTERVAL', None) \
             or getattr(self.settings, 'MONITOR_INTERVAL_SECONDS', 60)
+        pair_list = ", ".join(PAIR_NAMES.get(pair, pair) for pair in TRADING_PAIRS)
+        timeframe_list = ", ".join(SIGNAL_TIMEFRAMES)
+        cloud_state = "ON" if getattr(self.settings, "ENABLE_CLOUD_TRAINING", True) else "OFF"
+        cloud_hours = getattr(self.settings, "CLOUD_TRAINING_INTERVAL_HOURS", 24)
+        target = get_dynamic_daily_profit_target(self.settings.ACCOUNT_SIZE)
+        safety_limits = get_balance_scaled_safety_limits(self.settings.ACCOUNT_SIZE)
+        target_mode = str(getattr(self.settings, "DAILY_PROFIT_TARGET_MODE", "AUTO")).upper()
+        target_action = str(getattr(self.settings, "DAILY_TARGET_ACTION", "PROTECT")).upper()
+        safety_state = "ON" if getattr(self.settings, "REAL_TRADING_SAFETY_MODE", True) else "OFF"
+
         message = """
-🚀 *Automate Analysis Forex Started*
+*Automate Analysis Forex Started*
 
-✅ System is now monitoring:
-• EUR/USD
-• GBP/USD
-• USD/JPY
-• AUD/USD
-• USD/CAD
-• USD/CHF
-• XAU/USD
+*Monitoring:* {pairs}
+*Timeframes:* {timeframes}
+*Cloud training:* {cloud_state} / every {cloud_hours}h
+*Daily minimum target:* ${target:.2f} ({target_mode}/{target_action})
+*Safety mode:* {safety_state} / max risk {risk:.2%}, max positions {positions}
 
-📊 Real-time analysis active
-🔔 Notifications enabled
+Real-time analysis active.
+Telegram notifications enabled.
 
 _Signal check interval: {interval}s_
 _Min confidence: {confidence:.0%}_
 """.format(
+            pairs=pair_list,
+            timeframes=timeframe_list,
+            cloud_state=cloud_state,
+            cloud_hours=cloud_hours,
+            target=target,
+            target_mode=target_mode,
+            target_action=target_action,
+            safety_state=safety_state,
+            risk=safety_limits["max_risk_per_trade"],
+            positions=safety_limits["max_open_positions"],
             interval=interval,
             confidence=self.settings.MIN_CONFIDENCE
         )
-        
+
         return await self.send_message(message)
-    
+
     async def send_daily_summary(self, signals_today: list) -> bool:
         """Send daily summary of signals"""
         if not signals_today:

@@ -718,7 +718,7 @@ async def get_auto_tune_log(limit: int = 10):
 @app.get("/api/auto-tune/current")
 async def get_current_tuned_settings():
     """Return the current effective values of all auto-tuned settings."""
-    from .config import get_settings
+    from .config import get_balance_scaled_safety_limits, get_dynamic_daily_profit_target, get_settings
     s = get_settings()
     keys = [
         # Balance-tier driven
@@ -729,6 +729,21 @@ async def get_current_tuned_settings():
         "MAX_SIGNALS_PER_DAY",
         "MAX_CONSECUTIVE_LOSSES",
         "CONSECUTIVE_LOSS_COOLDOWN_HOURS",
+        "REAL_TRADING_SAFETY_MODE",
+        "SAFETY_MODE_AUTO_SCALE",
+        "SAFETY_MAX_RISK_PER_TRADE",
+        "SAFETY_MAX_OPEN_POSITIONS",
+        "SAFETY_MAX_SIGNALS_PER_DAY",
+        "SAFETY_MAX_DAILY_LOSS_PERCENT",
+        "SAFETY_MIN_CONFIDENCE",
+        "DAILY_PROFIT_TARGET_MODE",
+        "DAILY_PROFIT_TARGET_PERCENT",
+        "DAILY_PROFIT_TARGET_MIN_USD",
+        "DAILY_PROFIT_TARGET_MAX_USD",
+        "DAILY_PROFIT_TARGET_USD",
+        "DAILY_TARGET_ACTION",
+        "POST_TARGET_MIN_CONFIDENCE",
+        "POST_TARGET_RISK_MULTIPLIER",
         "PROBATIONARY_LOT_MULTIPLIER",
         "TP_STRATEGY",
         # History driven
@@ -742,7 +757,10 @@ async def get_current_tuned_settings():
         "LIVE_PERF_BLOCK_RATIO",
         "DISABLED_TRADE_TIMEFRAMES",
     ]
-    return {"current": {k: getattr(s, k, None) for k in keys}}
+    current = {k: getattr(s, k, None) for k in keys}
+    current["DAILY_PROFIT_TARGET_CURRENT_USD"] = get_dynamic_daily_profit_target(s.ACCOUNT_SIZE)
+    current["SAFETY_LIMITS_CURRENT"] = get_balance_scaled_safety_limits(s.ACCOUNT_SIZE)
+    return {"current": current}
 
 
 # ============== Monitor Endpoints ==============

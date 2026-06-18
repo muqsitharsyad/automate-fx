@@ -24,6 +24,7 @@ if not exist "models" mkdir models
 if not exist "logs" mkdir logs
 if not exist "history" mkdir history
 
+:START_SERVER
 :: Download latest cloud models if available. Safe to skip when offline/unchanged.
 echo Checking latest cloud models...
 ".venv\Scripts\python.exe" download_cloud_models.py
@@ -35,8 +36,14 @@ echo.
 echo Dashboard: http://localhost:8000
 echo API Docs:  http://localhost:8000/docs
 echo.
-echo Press Ctrl+C to stop
+echo This window will auto-restart the server if it crashes.
+echo Press Ctrl+C to stop.
 echo.
 
 :: Run without --reload for unattended operation.
-cmd /k ".venv\Scripts\python.exe" -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+".venv\Scripts\python.exe" -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+echo.
+echo Server stopped or crashed. Restarting in 15 seconds...
+timeout /t 15 /nobreak
+goto START_SERVER

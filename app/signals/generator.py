@@ -8,7 +8,16 @@ from datetime import datetime, timedelta
 import uuid
 from loguru import logger
 
-from ..config import get_settings, TRADING_PAIRS, PAIR_NAMES, TIMEFRAMES, TIMEFRAME_WEIGHTS, PRIMARY_TIMEFRAME
+from ..config import (
+    get_settings,
+    get_balance_scaled_safety_limits,
+    get_dynamic_daily_profit_target,
+    TRADING_PAIRS,
+    PAIR_NAMES,
+    TIMEFRAMES,
+    TIMEFRAME_WEIGHTS,
+    PRIMARY_TIMEFRAME,
+)
 from ..schemas import (
     Signal, SignalSide, ConfidenceLevel, MarketHealth, MultiTimeframeSignal,
     IndicatorValues, TechnicalAnalysis, CandlestickPattern
@@ -832,6 +841,12 @@ class SignalGenerator:
             # Conservative risk to protect capital
             risk_per_trade = min(base_risk, 0.01)  # Max 1%
 
+        if getattr(self.settings, 'REAL_TRADING_SAFETY_MODE', True):
+            safety_cap = float(get_balance_scaled_safety_limits(account_size)['max_risk_per_trade'])
+            if risk_per_trade > safety_cap:
+                logger.info(f"[{pair}] Real safety mode: risk capped {risk_per_trade:.2%} -> {safety_cap:.2%}")
+            risk_per_trade = min(risk_per_trade, safety_cap)
+
         # ====== CONFIDENCE-BASED RISK SCALING ======
         # Scale the *risk amount* (not lot directly) so position-size formula
         # remains internally consistent with caps & cent-account math.
@@ -873,7 +888,22 @@ class SignalGenerator:
                 f"[{pair}] 📉 LIVE PERF throttle → lot multiplier {live_mult:.0%}"
             )
 
-        risk_amount = account_size * risk_per_trade * confidence_mult * prob_mult * live_mult
+        post_target_mult = 1.0
+        target_action = str(getattr(self.settings, 'DAILY_TARGET_ACTION', 'PROTECT')).upper()
+        if target_action == 'PROTECT' and mt5_trader and mt5_trader.connected:
+            try:
+                today_pnl = mt5_trader.get_today_pnl()
+                target = get_dynamic_daily_profit_target(account_size)
+                if target > 0 and today_pnl >= target:
+                    post_target_mult = float(getattr(self.settings, 'POST_TARGET_RISK_MULTIPLIER', 0.5))
+                    logger.info(
+                        f"[{pair}] Daily minimum target reached (${today_pnl:.2f}/${target:.2f}) "
+                        f"- profit protection risk multiplier {post_target_mult:.0%}"
+                    )
+            except Exception as exc:
+                logger.debug(f"[{pair}] Could not evaluate post-target risk multiplier: {exc}")
+
+        risk_amount = account_size * risk_per_trade * confidence_mult * prob_mult * live_mult * post_target_mult
         
         distance = abs(entry - stop_loss)
         if distance <= 0:

@@ -2,13 +2,15 @@
 
 ## Current Automation Update
 
-- **One-click Windows start:** use `start_windows.bat` to check/download cloud models, start FastAPI, and open monitoring at `http://localhost:8000`.
+- **One-click Windows start:** use `start_windows.bat` to check/download cloud models, start FastAPI, open monitoring at `http://localhost:8000`, and auto-restart the server if it crashes.
 - **Cloud training:** local Windows MT5 exports broker OHLCV data, GitHub Actions trains models, then the PC downloads trained models back into `models/`.
 - **Training schedule:** cloud training runs every 24 hours by default (`CLOUD_TRAINING_INTERVAL_HOURS=24`).
+- **Active universe:** 20 instruments across major FX, selected liquid crosses, Gold, and Silver.
 - **Active timeframes:** `M15`, `M30`, `H1`, `H4`, and `D1`.
 - **Signal safeguards:** pair-timeframe scoring blocks weak combinations, model promotion prevents worse cloud models from overwriting better local models, and daily profit target guard stops new entries after the configured daily target.
 - **Dashboard monitoring:** the dashboard includes an `Automation` panel and a `Cloud Train` button for manual cloud training.
 - **Secret handling:** `.env` is ignored by git and must not be committed. Keep GitHub tokens, Telegram tokens, and MT5 credentials only in `.env`.
+- **Broker-aligned data:** live signals use MT5 data by default. yfinance fallback is disabled unless `ENABLE_YFINANCE_FALLBACK=true`.
 
 🚀 **Automated Forex Analysis & Trading Signal Generator with Telegram Notifications**
 
@@ -92,7 +94,7 @@ The recommended unattended flow is:
 
 1. Run `start_windows.bat`.
 2. The app checks the GitHub `latest-models` release and downloads newer models when available.
-3. FastAPI starts the web dashboard at `http://localhost:8000`.
+3. FastAPI starts the web dashboard at `http://localhost:8000` and the batch file restarts it automatically if the process exits.
 4. The scheduler exports fresh MT5 broker data and triggers GitHub Actions every 24 hours.
 5. GitHub Actions trains models in the cloud.
 6. The Windows PC downloads trained models back to `models/`.
@@ -127,7 +129,29 @@ Important:
 - New cloud models are promoted only when their score is not significantly worse than the current local model.
 - Promotion history is stored locally in `data/model_promotion_log.json`.
 
+## Backtest Strategy
+
+Backtest is part of cloud training. Each model is trained and then auto-backtested before it is saved into the model artifact. This means the heavy validation work runs in GitHub Actions together with training, not on the office PC.
+
+Use local backtest only for manual checks from the dashboard/API when you want to inspect a specific pair/timeframe. For unattended operation, the normal flow is:
+
+1. MT5 exports broker candles locally.
+2. GitHub Actions trains and backtests every model.
+3. The model artifact stores `backtest_results`.
+4. The Windows app downloads the model and uses those stored results for reliability gates, pair-timeframe scoring, and dashboard summaries.
+
+Daily cloud training is intentionally conservative. It is frequent enough to adapt to market changes, but not so frequent that it wastes GitHub Actions minutes or constantly churns models.
+
 ## Active Timeframes and Signal Gate
+
+Active signal universe:
+
+```text
+EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, USDCHF, NZDUSD,
+EURGBP, AUDNZD, EURAUD, EURJPY, GBPJPY,
+EURCHF, EURCAD, AUDJPY, CADJPY, NZDJPY, GBPAUD,
+XAUUSD, XAGUSD
+```
 
 Active signal timeframes:
 
@@ -137,6 +161,8 @@ M15, M30, H1, H4, D1
 
 M15 and M30 increase signal opportunities, while H1/H4/D1 keep higher-timeframe context. M5 support exists in code, but it is not enabled by default because spread and noise risk are higher.
 
+The additional crosses are a phase-1 expansion. They increase opportunity count, but every new pair must still pass model reliability, backtest, pair-timeframe score, correlation, risk, and MT5 data availability checks before any entry is allowed.
+
 Pair-timeframe scoring evaluates each pair/timeframe combination using recent live trade history and model backtest metadata. Weak combinations are blocked before entry.
 
 Relevant settings:
@@ -145,15 +171,39 @@ Relevant settings:
 ENABLE_PAIR_TIMEFRAME_SCORING=true
 PAIR_TF_MIN_SCORE=45.0
 PAIR_TF_MIN_LIVE_TRADES=4
-DAILY_PROFIT_TARGET_USD=5.0
-STOP_TRADING_AFTER_DAILY_TARGET=true
+DAILY_PROFIT_TARGET_MODE=AUTO
+DAILY_PROFIT_TARGET_PERCENT=0.5
+DAILY_PROFIT_TARGET_MIN_USD=8.0
+DAILY_PROFIT_TARGET_MAX_USD=250.0
+DAILY_PROFIT_TARGET_USD=8.0
+DAILY_TARGET_ACTION=PROTECT
+POST_TARGET_MIN_CONFIDENCE=0.80
+POST_TARGET_RISK_MULTIPLIER=0.5
+STOP_TRADING_AFTER_DAILY_TARGET=false
 ENABLE_MODEL_PROMOTION=true
 MODEL_PROMOTION_MIN_SCORE_DELTA=-5.0
+ENABLE_YFINANCE_FALLBACK=false
 RETRAIN_INTERVAL_HOURS=30
 FORCE_RETRAIN_AFTER_HOURS=72
 ```
 
-The `$5/day` target is a risk-control target, not a guaranteed result. The system stops opening new trades after realized daily profit reaches the configured target.
+The daily target guard can follow balance automatically. With the default `AUTO` mode, the app uses `0.5%` of the current MT5 balance, with an `$8` minimum and `$250` maximum cap. Examples: `$1,000` balance = `$8/day`, `$5,000` balance = `$25/day`, `$10,000` balance = `$50/day`. This is a minimum target objective, not a guaranteed result. With `DAILY_TARGET_ACTION=PROTECT`, the app can keep trading after the minimum target is reached, but only accepts stronger setups and reduces risk using `POST_TARGET_RISK_MULTIPLIER`.
+
+## Real Account Safety Mode
+
+Before testing on a real account, keep safety mode enabled:
+
+```env
+REAL_TRADING_SAFETY_MODE=true
+SAFETY_MODE_AUTO_SCALE=true
+SAFETY_MAX_RISK_PER_TRADE=0.005
+SAFETY_MAX_OPEN_POSITIONS=2
+SAFETY_MAX_SIGNALS_PER_DAY=5
+SAFETY_MAX_DAILY_LOSS_PERCENT=1.5
+SAFETY_MIN_CONFIDENCE=0.70
+```
+
+This keeps the app automatic but caps risk while live data is still being collected. When `SAFETY_MODE_AUTO_SCALE=true`, the caps follow the current MT5 balance: small balances trade with tighter limits, while larger balances can open more signals/positions with controlled risk. Do not disable safety mode just to force more entries; more entries only help when the model, spread, pair-timeframe score, and live performance are healthy.
 
 ## API Endpoints
 
@@ -545,7 +595,7 @@ Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting. Th
 - Added M15 and M30 to active signal timeframes.
 - Added XAGUSD model/timeframe support.
 - Added pair-timeframe scoring with automatic blocking for weak combinations.
-- Added daily profit target guard via `DAILY_PROFIT_TARGET_USD`.
+- Added balance-scaled daily profit target guard via `DAILY_PROFIT_TARGET_MODE=AUTO`.
 - Added dashboard Automation panel and `Cloud Train` button.
 - Added API endpoints for cloud training status/start and pair-timeframe scoring.
 - Updated model freshness policy to `RETRAIN_INTERVAL_HOURS=30` and `FORCE_RETRAIN_AFTER_HOURS=72` for the 24-hour cloud training cycle.

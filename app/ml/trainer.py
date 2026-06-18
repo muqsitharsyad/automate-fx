@@ -85,6 +85,9 @@ def _on_shutdown():
     """Mark shutdown to prevent new training tasks"""
     global _is_shutting_down
     _is_shutting_down = True
+    # Avoid logging at interpreter shutdown; test runners may already have
+    # closed stderr, which causes Loguru sink errors.
+    return
     logger.info("🛑 Trainer shutdown initiated - no new training will be started")
 
 atexit.register(_on_shutdown)

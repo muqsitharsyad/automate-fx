@@ -11,7 +11,17 @@ from loguru import logger
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from ..config import get_settings, TRADING_PAIRS, TIMEFRAMES, PRIMARY_TIMEFRAME, SIGNAL_TIMEFRAMES, DATA_DIR, CORRELATED_PAIRS
+from ..config import (
+    get_settings,
+    get_balance_scaled_safety_limits,
+    get_dynamic_daily_profit_target,
+    TRADING_PAIRS,
+    TIMEFRAMES,
+    PRIMARY_TIMEFRAME,
+    SIGNAL_TIMEFRAMES,
+    DATA_DIR,
+    CORRELATED_PAIRS,
+)
 from ..schemas import Signal, SignalSide, MonitorStatus
 from ..signals.generator import signal_generator
 from ..notifications.telegram import telegram_notifier, send_signal_notification
@@ -513,7 +523,7 @@ class MarketMonitor:
         if strategy_mode == 'AGGRESSIVE':
             # AGGRESSIVE: More trades to compound faster
             # Small account needs volume - tight SL keeps risk per trade low
-            return {
+            limits = {
                 'max_signals_per_day': max(base_signals, 20),      # At least 20 signals
                 'max_open_positions': max(base_positions, 6),       # At least 6 positions
                 'max_daily_risk_percent': max(base_risk, 12.0),     # At least 12% daily risk
@@ -521,7 +531,7 @@ class MarketMonitor:
             }
         elif strategy_mode == 'HYBRID':
             # HYBRID: Balanced limits
-            return {
+            limits = {
                 'max_signals_per_day': max(base_signals, 12),       # At least 12 signals
                 'max_open_positions': max(base_positions, 4),        # At least 4 positions
                 'max_daily_risk_percent': max(base_risk, 7.5),      # At least 7.5% daily risk
@@ -529,12 +539,31 @@ class MarketMonitor:
             }
         else:
             # PRO_TRADER: Conservative limits (use settings as-is or lower)
-            return {
+            limits = {
                 'max_signals_per_day': min(base_signals, 10),       # Max 10 signals
                 'max_open_positions': min(base_positions, 4),        # Max 4 positions
                 'max_daily_risk_percent': min(base_risk, 5.0),      # Max 5% daily risk
                 'strategy_mode': 'PRO_TRADER'
             }
+
+        if getattr(self.settings, 'REAL_TRADING_SAFETY_MODE', True):
+            safety_limits = get_balance_scaled_safety_limits(self.settings.ACCOUNT_SIZE)
+            limits['max_signals_per_day'] = min(
+                limits['max_signals_per_day'],
+                int(safety_limits['max_signals_per_day'])
+            )
+            limits['max_open_positions'] = min(
+                limits['max_open_positions'],
+                int(safety_limits['max_open_positions'])
+            )
+            limits['max_daily_risk_percent'] = min(
+                limits['max_daily_risk_percent'],
+                float(safety_limits['max_daily_loss_percent'])
+            )
+            limits['strategy_mode'] = f"{limits['strategy_mode']}_SAFE"
+            limits['safety_limits'] = safety_limits
+
+        return limits
 
     def _is_signal_cooldown(self, pair: str, timeframe: str, new_side: SignalSide) -> bool:
         """Check if signal is in cooldown period based on validity time and strategy
@@ -918,6 +947,9 @@ class MarketMonitor:
             
             loss_percent = abs(today_pnl) / account_size * 100
             max_loss = self.settings.MAX_DAILY_LOSS_PERCENT
+            if getattr(self.settings, 'REAL_TRADING_SAFETY_MODE', True):
+                safety_limits = get_balance_scaled_safety_limits(account_size)
+                max_loss = min(max_loss, float(safety_limits['max_daily_loss_percent']))
             
             if loss_percent >= max_loss:
                 logger.warning(f"🛑 Daily loss limit reached: -{loss_percent:.2f}% (max: -{max_loss}%)")
@@ -930,26 +962,39 @@ class MarketMonitor:
             logger.error(f"Error checking daily loss limit: {e}")
             return False
     
-    def _check_daily_profit_target(self) -> bool:
-        """Return True when realized daily profit target is reached."""
+    def _get_daily_profit_target_state(self) -> dict:
+        """Return today's realized PnL target state."""
         try:
-            if not getattr(self.settings, 'STOP_TRADING_AFTER_DAILY_TARGET', True):
-                return False
             if not mt5_trader.connected:
-                return False
+                return {"reached": False, "target": 0.0, "today_pnl": 0.0, "action": "OFF"}
 
-            target = float(getattr(self.settings, 'DAILY_PROFIT_TARGET_USD', 5.0))
+            target = get_dynamic_daily_profit_target(self.settings.ACCOUNT_SIZE)
             if target <= 0:
-                return False
+                return {"reached": False, "target": target, "today_pnl": 0.0, "action": "OFF"}
 
             today_pnl = mt5_trader.get_today_pnl()
-            if today_pnl >= target:
-                logger.warning(f"Daily profit target reached: ${today_pnl:.2f} >= ${target:.2f}; blocking new entries")
-                return True
-            return False
+            legacy_stop = bool(getattr(self.settings, 'STOP_TRADING_AFTER_DAILY_TARGET', False))
+            action = "STOP" if legacy_stop else str(getattr(self.settings, 'DAILY_TARGET_ACTION', 'PROTECT')).upper()
+            return {
+                "reached": today_pnl >= target,
+                "target": target,
+                "today_pnl": today_pnl,
+                "action": action,
+            }
         except Exception as e:
-            logger.error(f"Error checking daily profit target: {e}")
-            return False
+            logger.error(f"Error checking daily profit target state: {e}")
+            return {"reached": False, "target": 0.0, "today_pnl": 0.0, "action": "OFF"}
+
+    def _check_daily_profit_target(self) -> bool:
+        """Return True only when target policy requires stopping new entries."""
+        state = self._get_daily_profit_target_state()
+        if state["reached"] and state["action"] == "STOP":
+            logger.warning(
+                f"Daily profit target reached: ${state['today_pnl']:.2f} >= "
+                f"${state['target']:.2f}; blocking new entries"
+            )
+            return True
+        return False
 
     def _should_send_signal(self, signal: Signal) -> bool:
         """Determine if signal should be sent to Telegram
@@ -1008,8 +1053,9 @@ class MarketMonitor:
             logger.warning(f"🛑 Daily loss limit reached - no more signals today")
             return False
         
-        # Check daily profit target
-        if self._check_daily_profit_target():
+        # Check daily profit target policy.
+        target_state = self._get_daily_profit_target_state()
+        if target_state["reached"] and target_state["action"] == "STOP":
             logger.warning("Daily profit target reached - no more new signals today")
             return False
 
@@ -1034,8 +1080,21 @@ class MarketMonitor:
         if signal.side in [SignalSide.NONE, SignalSide.WAIT]:
             return False
         
-        if signal.confidence < self.settings.MIN_CONFIDENCE:
-            logger.debug(f"Signal confidence {signal.confidence:.2%} below minimum {self.settings.MIN_CONFIDENCE:.2%}")
+        min_confidence = self.settings.MIN_CONFIDENCE
+        if getattr(self.settings, 'REAL_TRADING_SAFETY_MODE', True):
+            safety_limits = get_balance_scaled_safety_limits(self.settings.ACCOUNT_SIZE)
+            min_confidence = max(min_confidence, float(safety_limits['min_confidence']))
+        if target_state["reached"] and target_state["action"] == "PROTECT":
+            post_target_min = float(getattr(self.settings, 'POST_TARGET_MIN_CONFIDENCE', 0.80))
+            min_confidence = max(min_confidence, post_target_min)
+            logger.info(
+                f"Daily minimum target reached (${target_state['today_pnl']:.2f}/"
+                f"${target_state['target']:.2f}); profit protection requires "
+                f"{min_confidence:.0%}+ confidence"
+            )
+
+        if signal.confidence < min_confidence:
+            logger.debug(f"Signal confidence {signal.confidence:.2%} below minimum {min_confidence:.2%}")
             return False
         
         # Check market health
@@ -1663,6 +1722,15 @@ class MarketMonitor:
             "next_run": next_run,
             "status": status,
             "model_version": model_version,
+            "daily_target_usd": get_dynamic_daily_profit_target(self.settings.ACCOUNT_SIZE),
+            "daily_target_mode": str(getattr(self.settings, 'DAILY_PROFIT_TARGET_MODE', 'AUTO')).upper(),
+            "daily_target_percent": float(getattr(self.settings, 'DAILY_PROFIT_TARGET_PERCENT', 0.5)),
+            "daily_target_action": str(getattr(self.settings, 'DAILY_TARGET_ACTION', 'PROTECT')).upper(),
+            "post_target_min_confidence": float(getattr(self.settings, 'POST_TARGET_MIN_CONFIDENCE', 0.80)),
+            "post_target_risk_multiplier": float(getattr(self.settings, 'POST_TARGET_RISK_MULTIPLIER', 0.5)),
+            "safety_mode": bool(getattr(self.settings, 'REAL_TRADING_SAFETY_MODE', True)),
+            "safety_auto_scale": bool(getattr(self.settings, 'SAFETY_MODE_AUTO_SCALE', True)),
+            "safety_limits": get_balance_scaled_safety_limits(self.settings.ACCOUNT_SIZE),
         }
 
     async def trigger_cloud_training(self) -> Dict[str, Any]:
@@ -1681,6 +1749,14 @@ class MarketMonitor:
             return
         self._cloud_training_in_progress = True
         logger.info("Starting scheduled cloud training pipeline...")
+        if telegram_notifier._connected:
+            try:
+                await telegram_notifier.send_message(
+                    "*Cloud Training Started*\n\n"
+                    "MT5 data export and GitHub Actions training pipeline is running."
+                )
+            except Exception:
+                pass
         try:
             import sys
             timeout_minutes = int(getattr(self.settings, 'CLOUD_TRAINING_TIMEOUT_MINUTES', 120))
@@ -1713,10 +1789,32 @@ class MarketMonitor:
                 from ..ml.trainer import _trainers
                 _trainers.clear()
                 logger.success("Scheduled cloud training completed; model cache cleared")
+                if telegram_notifier._connected:
+                    try:
+                        await telegram_notifier.send_message(
+                            "*Cloud Training Completed*\n\n"
+                            "Models were checked/downloaded and the in-memory model cache was cleared."
+                        )
+                    except Exception:
+                        pass
             else:
                 logger.error(f"Scheduled cloud training failed with exit code {return_code}")
+                if telegram_notifier._connected:
+                    try:
+                        await telegram_notifier.send_message(
+                            f"*Cloud Training Failed*\n\nExit code: `{return_code}`"
+                        )
+                    except Exception:
+                        pass
         except Exception as e:
             logger.error(f"Scheduled cloud training error: {e}")
+            if telegram_notifier._connected:
+                try:
+                    await telegram_notifier.send_message(
+                        f"*Cloud Training Error*\n\n`{str(e)[:300]}`"
+                    )
+                except Exception:
+                    pass
         finally:
             self._cloud_training_in_progress = False
 
@@ -2372,7 +2470,7 @@ class MarketMonitor:
         """Get current monitor status"""
         next_check = None
         if self.scheduler and self.is_running:
-            job = self.scheduler.get_job('monitor_markets')
+            job = self.scheduler.get_job('monitor_signals')
             if job:
                 next_check = job.next_run_time
         

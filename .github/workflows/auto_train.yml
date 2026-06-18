@@ -1,4 +1,4 @@
-name: Weekly Model Training Cloud
+name: Cloud Model Training
 
 permissions:
   contents: write
@@ -8,9 +8,14 @@ on:
     - cron: '0 0 * * 6'  # Berjalan otomatis setiap Sabtu jam 00:00 UTC
   workflow_dispatch:      # Tombol manual untuk menjalankan kapan saja
 
+concurrency:
+  group: cloud-model-training
+  cancel-in-progress: false
+
 jobs:
   build-and-train:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     
     steps:
     - name: Checkout Repository

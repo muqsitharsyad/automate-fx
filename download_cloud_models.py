@@ -144,7 +144,7 @@ def download_latest_models():
     url = f"https://api.github.com/repos/{github_username}/{github_repo}/releases/tags/latest-models"
     
     try:
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=30)
         if response.status_code != 200:
             logger.warning(f"Belum ada model terbaru di Cloud. Status: {response.status_code}")
             return False
@@ -176,11 +176,13 @@ def download_latest_models():
         
         # Download ZIP file using asset endpoint (needs specific accept header)
         headers["Accept"] = "application/octet-stream"
-        zip_response = requests.get(selected_asset["url"], headers=headers)
+        zip_response = requests.get(selected_asset["url"], headers=headers, timeout=120)
         
         if zip_response.status_code == 200:
             # Extract to a temporary folder
             temp_dir = Path("models_temp")
+            if temp_dir.exists():
+                shutil.rmtree(temp_dir)
             temp_dir.mkdir(exist_ok=True)
             
             with zipfile.ZipFile(io.BytesIO(zip_response.content)) as z:

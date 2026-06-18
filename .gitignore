@@ -36,11 +36,11 @@ env/
 *.swp
 *.swo
 
-# Project specific - Data directories
-data/
-models/
-logs/
-history/
+# Project specific - root runtime directories
+/data/
+/models/
+/logs/
+/history/
 
 # ML Training artifacts
 catboost_info/
