@@ -1011,6 +1011,21 @@ class MarketMonitor:
         if getattr(self.settings, 'ENABLE_PAIR_BLACKLIST', True):
             blacklisted = get_blacklisted_pairs()
             if signal.pair.upper() in blacklisted:
+                score_record = should_block_pair_timeframe(signal.pair, signal.timeframe)
+                allow_override = (
+                    bool(getattr(self.settings, 'BLACKLIST_ALLOW_HIGH_SCORE_OVERRIDE', True))
+                    and not score_record.get("blocked")
+                    and signal.confidence >= float(getattr(self.settings, 'BLACKLIST_OVERRIDE_MIN_CONFIDENCE', 0.85))
+                    and float(score_record.get("score") or 0) >= float(getattr(self.settings, 'BLACKLIST_OVERRIDE_MIN_PAIR_TF_SCORE', 80.0))
+                )
+                if allow_override:
+                    logger.warning(
+                        f"{signal.pair} is pair-blacklisted but override allowed: "
+                        f"confidence={signal.confidence:.2%}, pair-tf score={score_record.get('score')}"
+                    )
+                    blacklisted = set(blacklisted)
+                    blacklisted.discard(signal.pair.upper())
+            if signal.pair.upper() in blacklisted:
                 logger.info(f"🚫 {signal.pair} blacklisted (underperforming) — skipping signal")
                 return False
 
