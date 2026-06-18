@@ -1,13 +1,14 @@
-import os
 import json
+import os
 import requests
 import zipfile
 import io
 import shutil
-import subprocess
 from datetime import datetime
 from pathlib import Path
 from loguru import logger
+
+from app.github_config import resolve_github_config
 
 
 PROMOTION_LOG = Path("data/model_promotion_log.json")
@@ -90,41 +91,13 @@ def _should_promote_model(candidate: Path, existing: Path) -> tuple[bool, dict]:
     }
 
 
-def _infer_repo_from_git_remote() -> tuple[str, str]:
-    try:
-        result = subprocess.run(
-            ["git", "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        remote = result.stdout.strip()
-        if remote.endswith(".git"):
-            remote = remote[:-4]
-        if "github.com/" not in remote:
-            return "", ""
-        path = remote.split("github.com/", 1)[1].strip("/")
-        if ":" in path and "/" in path:
-            path = path.split(":", 1)[1]
-        owner, repo = path.split("/", 1)
-        return owner, repo
-    except Exception:
-        return "", ""
-
-
 def _github_config() -> tuple[str, str, str]:
-    owner, repo = _infer_repo_from_git_remote()
-    token = os.getenv("GITHUB_TOKEN", "")
     try:
         from app.config import get_settings
         settings = get_settings()
-        owner = settings.GITHUB_USERNAME or owner
-        repo = settings.GITHUB_REPO or repo
-        token = settings.GITHUB_TOKEN or token
     except Exception:
-        owner = os.getenv("GITHUB_USERNAME", owner)
-        repo = os.getenv("GITHUB_REPO", repo)
-    return owner, repo, token
+        settings = None
+    return resolve_github_config(settings)
 
 def download_latest_models():
     """Mengambil file model hasil training terbaru dari GitHub Release"""

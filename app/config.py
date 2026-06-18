@@ -143,6 +143,9 @@ class Settings(BaseSettings):
     CLOUD_TRAINING_INTERVAL_HOURS: int = 24
     CLOUD_TRAINING_RUN_ON_STARTUP: bool = False
     CLOUD_TRAINING_TIMEOUT_MINUTES: int = 120
+    REQUIRE_ALL_MODELS_ON_STARTUP: bool = True
+    STARTUP_TRAIN_MISSING_MODELS: bool = True
+    STARTUP_ALLOW_MISSING_MODELS: bool = False
     
     # Backtest Settings (days of recent data to test)
     # Larger windows = more reliable WR estimate (less noise) but slower & may include stale regime
@@ -187,6 +190,9 @@ class Settings(BaseSettings):
     BLACKLIST_RECOVERY_WIN_RATE: float = 0.50    # Re-enable if WR > 50%
     BLACKLIST_RECOVERY_PNL: float = 0.0     # Re-enable if PnL > $0
     BLACKLIST_EXEMPT_PAIRS: str = "XAUUSD"  # Comma-separated pairs that cannot be blacklisted
+    BLACKLIST_ALLOW_HIGH_SCORE_OVERRIDE: bool = True
+    BLACKLIST_OVERRIDE_MIN_CONFIDENCE: float = 0.85
+    BLACKLIST_OVERRIDE_MIN_PAIR_TF_SCORE: float = 80.0
 
     # ===== Live Performance Tracker (Layer 4: Self-Correcting Feedback) =====
     # After enough live trades, auto-adjust lot size based on real WR vs backtest WR.

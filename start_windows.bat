@@ -25,9 +25,16 @@ if not exist "logs" mkdir logs
 if not exist "history" mkdir history
 
 :START_SERVER
-:: Download latest cloud models if available. Safe to skip when offline/unchanged.
-echo Checking latest cloud models...
-".venv\Scripts\python.exe" download_cloud_models.py
+:: Ensure all required pair/timeframe models exist before monitoring starts.
+echo Checking required cloud models...
+".venv\Scripts\python.exe" ensure_cloud_models_ready.py
+if errorlevel 1 (
+    echo.
+    echo Required models are still missing. Server will retry in 60 seconds.
+    echo Check GitHub token, workflow status, MT5 connection, and Market Watch symbols.
+    timeout /t 60 /nobreak
+    goto START_SERVER
+)
 echo.
 
 :: Start the server

@@ -1,5 +1,4 @@
 import io
-import os
 import shutil
 import zipfile
 from pathlib import Path
@@ -7,15 +6,15 @@ from pathlib import Path
 import requests
 from loguru import logger
 
+from app.github_config import resolve_github_config
+
 
 ASSET_NAME = "latest_mt5_data.zip"
 RELEASE_TAG = "latest-mt5-data"
 
 
 def download_mt5_training_data(output_dir: str = "data/cloud_training") -> bool:
-    owner = os.getenv("GITHUB_USERNAME", "")
-    repo = os.getenv("GITHUB_REPO", "")
-    token = os.getenv("GITHUB_TOKEN", "")
+    owner, repo, token = resolve_github_config()
 
     if not owner or not repo:
         logger.warning("GITHUB_USERNAME/GITHUB_REPO not set; skipping MT5 training data download")

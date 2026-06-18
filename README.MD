@@ -2,7 +2,7 @@
 
 ## Current Automation Update
 
-- **One-click Windows start:** use `start_windows.bat` to check/download cloud models, start FastAPI, open monitoring at `http://localhost:8000`, and auto-restart the server if it crashes.
+- **One-click Windows start:** use `start_windows.bat` to check/download cloud models, train missing models in GitHub Actions before monitoring starts, start FastAPI, open monitoring at `http://localhost:8000`, and auto-restart the server if it crashes.
 - **Cloud training:** local Windows MT5 exports broker OHLCV data, GitHub Actions trains models, then the PC downloads trained models back into `models/`.
 - **Training schedule:** cloud training runs every 24 hours by default (`CLOUD_TRAINING_INTERVAL_HOURS=24`).
 - **Active universe:** 20 instruments across major FX, selected liquid crosses, Gold, and Silver.
@@ -94,10 +94,11 @@ The recommended unattended flow is:
 
 1. Run `start_windows.bat`.
 2. The app checks the GitHub `latest-models` release and downloads newer models when available.
-3. FastAPI starts the web dashboard at `http://localhost:8000` and the batch file restarts it automatically if the process exits.
-4. The scheduler exports fresh MT5 broker data and triggers GitHub Actions every 24 hours.
-5. GitHub Actions trains models in the cloud.
-6. The Windows PC downloads trained models back to `models/`.
+3. If any required pair/timeframe model is missing, the batch file triggers cloud training and waits for models before monitoring starts.
+4. FastAPI starts the web dashboard at `http://localhost:8000` and the batch file restarts it automatically if the process exits.
+5. The scheduler exports fresh MT5 broker data and triggers GitHub Actions every 24 hours.
+6. GitHub Actions trains models in the cloud.
+7. The Windows PC downloads trained models back to `models/`.
 7. The model cache is cleared so updated models can be used without manual setup.
 
 Manual cloud training is also available:
@@ -183,6 +184,9 @@ STOP_TRADING_AFTER_DAILY_TARGET=false
 ENABLE_MODEL_PROMOTION=true
 MODEL_PROMOTION_MIN_SCORE_DELTA=-5.0
 ENABLE_YFINANCE_FALLBACK=false
+REQUIRE_ALL_MODELS_ON_STARTUP=true
+STARTUP_TRAIN_MISSING_MODELS=true
+STARTUP_ALLOW_MISSING_MODELS=false
 RETRAIN_INTERVAL_HOURS=30
 FORCE_RETRAIN_AFTER_HOURS=72
 ```
@@ -204,6 +208,8 @@ SAFETY_MIN_CONFIDENCE=0.70
 ```
 
 This keeps the app automatic but caps risk while live data is still being collected. When `SAFETY_MODE_AUTO_SCALE=true`, the caps follow the current MT5 balance: small balances trade with tighter limits, while larger balances can open more signals/positions with controlled risk. Do not disable safety mode just to force more entries; more entries only help when the model, spread, pair-timeframe score, and live performance are healthy.
+
+Pair blacklist remains active to protect against combinations that recently lost money. A blacklisted pair can still be traded only when `BLACKLIST_ALLOW_HIGH_SCORE_OVERRIDE=true`, confidence is at least `BLACKLIST_OVERRIDE_MIN_CONFIDENCE`, and the pair-timeframe score is at least `BLACKLIST_OVERRIDE_MIN_PAIR_TF_SCORE`.
 
 ## API Endpoints
 
