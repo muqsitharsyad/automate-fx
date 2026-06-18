@@ -2139,8 +2139,57 @@ class MT5Trader:
                         or 'JPY' in sym_upper
                     )
 
-                    # For AGGRESSIVE mode, ALL small lots get full close at TP1
-                    if strategy_mode == 'AGGRESSIVE':
+                    full_close_small_lot_tp1 = getattr(self.settings, 'MT5_SMALL_LOT_FULL_CLOSE_TP1', True)
+
+                    # Default: ALL small lots get full close at TP1. A 0.01 lot cannot
+                    # partial-close, so leaving it to BE/trailing can turn a valid +1R
+                    # touch into a scratch result after spread/noise.
+                    if full_close_small_lot_tp1:
+                        unrealized = position.profit
+                        result = await self.close_position(position.ticket)
+                        if result.get('success'):
+                            trade_info["tp1_hit"] = True
+                            trade_info["tp1_profit"] = unrealized
+                            trade_info["tp1_notified"] = True
+                            trade_info["realized_profit"] = (
+                                trade_info.get("realized_profit", 0) or 0
+                            ) + unrealized
+                            self._save_trades()
+                            logger.info(
+                                f"🎯 TP1 hit for {position.symbol} (small lot {position.volume}) → "
+                                f"FULL CLOSE @ ${unrealized:.2f} "
+                                f"(prevents BE/trailing from returning to $0)"
+                            )
+                            self._record_partial_close(
+                                position.ticket, position.symbol,
+                                f"TP1_FULL_SMALL_LOT +${unrealized:.2f}",
+                                position.volume, current_price, unrealized,
+                            )
+                            try:
+                                await telegram_notifier.send_tp_hit_notification(
+                                    trade_info, tp_level=1, profit=unrealized,
+                                    close_price=current_price, partial_closed=True,
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to send TP1 notification: {e}")
+                        else:
+                            trade_info["tp1_hit"] = True
+                            trade_info["tp1_notified"] = True
+                            self._save_trades()
+                            logger.warning(
+                                f"⚠️ TP1 small-lot full-close failed for {position.symbol}: "
+                                f"{result.get('error')}. Falling back to BE+trailing."
+                            )
+                            try:
+                                await telegram_notifier.send_tp_hit_notification(
+                                    trade_info, tp_level=1, profit=position.profit,
+                                    close_price=current_price, partial_closed=False,
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to send TP1 notification: {e}")
+
+                    # Legacy fallback if MT5_SMALL_LOT_FULL_CLOSE_TP1 is disabled.
+                    elif strategy_mode == 'AGGRESSIVE':
                         # AGGRESSIVE: lock +1R immediately for ALL pairs (small account)
                         unrealized = position.profit
                         result = await self.close_position(position.ticket)

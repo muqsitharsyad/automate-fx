@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     MONITOR_INTERVAL_SECONDS: int = 60  # Legacy - kept for compatibility
     POSITION_CHECK_INTERVAL: int = 30   # How often to check positions (trailing, breakeven, partial close)
     SIGNAL_CHECK_INTERVAL: int = 60    # Check every 1 min (was 3) to not miss fast entries
+    SIGNAL_WORKER_THREADS: int = 2  # Dedicated signal workers so dashboard requests stay responsive
     ACCOUNT_SIZE: float = 10000.0
     RISK_PER_TRADE: float = 0.015  # 1.5% per trade (was 1.0%) - balanced for $10/day target
 
@@ -260,6 +261,7 @@ class Settings(BaseSettings):
     MT5_EARLY_BREAKEVEN_R: float = 0.7
     MT5_EARLY_BREAKEVEN_BUFFER_PIPS: int = 2  # SL placed entry + 2 pips when early breakeven triggers
     MT5_PARTIAL_CLOSE: bool = True  # Enable partial close at TP levels
+    MT5_SMALL_LOT_FULL_CLOSE_TP1: bool = True  # If lot is too small for partials, close fully at TP1 to avoid BE/$0 exits
     MT5_TRAILING_STOP: bool = True  # Enable trailing stop
     MT5_TRAILING_STOP_PIPS: int = 15  # Trailing stop distance in pips (H1 default, adaptive per TF)
     MT5_TRAILING_STOP_PIPS_H4: int = 25  # H4: wider trailing for swing trades
@@ -359,7 +361,7 @@ def get_balance_scaled_safety_limits(account_size: float | None = None) -> dict:
 
     balance = float(account_size if account_size is not None else getattr(settings, "ACCOUNT_SIZE", 0.0))
     if balance < 200:
-        limits = (0.003, 1, 3, 1.0, 0.75)
+        limits = (0.003, 1, 3, 1.0, 0.70)
     elif balance < 500:
         limits = (0.005, 2, 5, 1.5, 0.70)
     elif balance < 1000:

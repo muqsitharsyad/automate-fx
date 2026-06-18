@@ -3,6 +3,7 @@ Market Monitor Module - Continuous real-time market monitoring
 """
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, timedelta
@@ -58,6 +59,7 @@ class MarketMonitor:
         self._weekend_skipped_retrain = False  # Flag: retrain skipped during weekend
         self._was_market_closed = False  # Track market state for transition detection
         self._cloud_training_in_progress = False
+        self._signal_executor: Optional[ThreadPoolExecutor] = None
         
         # Consecutive loss tracking
         self._consecutive_losses = 0
@@ -75,6 +77,13 @@ class MarketMonitor:
         
         # Initialize consecutive loss count from trade history
         self._init_consecutive_loss_count()
+
+    def _get_signal_executor(self) -> ThreadPoolExecutor:
+        if self._signal_executor is None:
+            workers = max(1, int(getattr(self.settings, "SIGNAL_WORKER_THREADS", 2)))
+            self._signal_executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="signal-worker")
+            logger.info(f"Signal generation executor started with {workers} worker(s)")
+        return self._signal_executor
     
     def _load_active_signals(self):
         """Load active signals from disk on startup"""
@@ -1470,9 +1479,13 @@ class MarketMonitor:
     async def _collect_signal(self, pair: str, timeframe: str) -> Optional[Signal]:
         """Collect signal for a pair/timeframe without processing"""
         try:
-            # Run the heavy synchronous CPU/IO signal generation in a background thread 
-            # so it doesn't block the main asyncio event loop!
-            signal = await asyncio.to_thread(signal_generator.generate_signal, pair, timeframe)
+            loop = asyncio.get_running_loop()
+            signal = await loop.run_in_executor(
+                self._get_signal_executor(),
+                signal_generator.generate_signal,
+                pair,
+                timeframe,
+            )
             return signal
         except Exception as e:
             logger.error(f"Error collecting signal for {pair} {timeframe}: {e}")
@@ -2472,6 +2485,9 @@ class MarketMonitor:
         if self.scheduler:
             self.scheduler.shutdown(wait=False)
             self.scheduler = None
+        if self._signal_executor:
+            self._signal_executor.shutdown(wait=False, cancel_futures=True)
+            self._signal_executor = None
         
         # Disconnect MT5 if connected
         if self.settings.MT5_AUTO_TRADE:

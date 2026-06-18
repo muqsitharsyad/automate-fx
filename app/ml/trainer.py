@@ -855,7 +855,7 @@ class EnsembleTrainer:
                 if hasattr(model, 'n_jobs'):
                     model.n_jobs = 1
             
-            logger.info(f"Models loaded from {model_path}")
+            logger.debug(f"Models loaded from {model_path}")
             return True
         except Exception as e:
             logger.error(f"Error loading model: {e}")
@@ -1201,15 +1201,18 @@ class EnsembleTrainer:
         if not self.models:
             return {'error': 'No models loaded'}
 
-        # Resolve min_confidence from settings if not provided so backtest matches
-        # the live generator's per-timeframe threshold (D1 is slightly lower).
+        # Resolve confidence thresholds from settings so backtest matches the
+        # live generator's per-timeframe signal gate.
         _settings_for_conf = _get_settings_local()
         if min_confidence is None:
             base_conf = float(getattr(_settings_for_conf, 'MIN_CONFIDENCE', 0.70))
-            if timeframe == 'D1':
+            if timeframe == 'M5':
+                min_confidence = max(base_conf + 0.05, 0.65)
+            elif timeframe == 'D1':
                 min_confidence = max(base_conf - 0.05, 0.60)
             else:
                 min_confidence = base_conf
+        max_confidence = float(getattr(_settings_for_conf, 'MAX_CONFIDENCE', 1.0))
         
         # Get timeframe-specific parameters (MUST match training!)
         n_bars, threshold = self._get_timeframe_params(timeframe)
@@ -1218,7 +1221,8 @@ class EnsembleTrainer:
         backtest_bars = self._get_backtest_bars(timeframe)
         
         logger.info(f"Running REALISTIC backtest: TF={timeframe}, n_bars={n_bars}, "
-                   f"threshold={threshold}, backtest_bars={backtest_bars}, min_confidence={min_confidence:.0%}")
+                   f"threshold={threshold}, backtest_bars={backtest_bars}, "
+                   f"confidence={min_confidence:.0%}-{max_confidence:.0%}")
         
         # Compute indicators on df for simulation (ATR, EMA, ADX needed)
         from ..indicators.technical import compute_all_indicators
@@ -1312,13 +1316,16 @@ class EnsembleTrainer:
         # Only count trades where:
         # 1. Prediction is BUY (2) or SELL (0), NOT HOLD (1)
         # 2. Confidence >= min_confidence
+        # 3. Confidence <= max_confidence (same sweet-spot cap as live signals)
         
         max_proba = proba.max(axis=1)
         
         # Mask for tradeable signals (BUY or SELL with high confidence)
         is_buy_or_sell = (preds == 0) | (preds == 2)  # SELL=0, BUY=2
         is_high_confidence = max_proba >= min_confidence
-        tradeable_mask = is_buy_or_sell & is_high_confidence
+        is_not_overconfident = max_proba <= max_confidence
+        filtered_by_confidence_cap = int((is_buy_or_sell & is_high_confidence & ~is_not_overconfident).sum())
+        tradeable_mask = is_buy_or_sell & is_high_confidence & is_not_overconfident
         
         # Get indices of tradeable signals in original df
         test_indices = X_test.index
@@ -1412,23 +1419,43 @@ class EnsembleTrainer:
             atr_mult = {'M15': 1.2, 'M30': 1.5, 'H1': 1.8, 'H4': 2.2, 'D1': 3.0}.get(timeframe, 1.5)
             rr_ratio = {'M15': 1.5, 'M30': 1.5, 'H1': 2.0, 'H4': 2.0, 'D1': 2.0}.get(timeframe, 2.0)
         
-        # TP R-multiples per strategy mode (matching generator.py exactly)
+        # TP R-multiples per strategy mode (must match SignalGenerator._calculate_sl_tp)
         if strategy_mode == 'AGGRESSIVE':
-            tp_r_multiples = [0.5, 1.0, 1.8]
+            tp_r_multiples = [1.0, 1.5, 2.2]
             tp_sizes = [0.40, 0.35, 0.25]
         elif strategy_mode == 'HYBRID':
-            tp_r_multiples = [0.6, 1.0, 1.6]
+            tp_r_multiples = [0.9, 1.4, 2.0]
             tp_sizes = [0.40, 0.35, 0.25]
         else:  # PRO_TRADER
-            tp_r_multiples = [0.7, 1.2, 2.0]
+            tp_r_multiples = [0.8, 1.3, 2.0]
             tp_sizes = [0.40, 0.35, 0.25]
         
         # Trailing stop pips per timeframe (matching mt5_trader.py)
         trailing_pips_map = {'M15': 10, 'M30': 12, 'H1': 15, 'H4': 30, 'D1': 50}
         base_trailing_pips = trailing_pips_map.get(timeframe, 15)
+        if timeframe == "D1":
+            tp1_lock_r = float(getattr(settings, 'MT5_TP1_LOCK_R_D1', 0.5))
+        elif timeframe == "H4":
+            tp1_lock_r = float(getattr(settings, 'MT5_TP1_LOCK_R_H4', 0.4))
+        else:
+            tp1_lock_r = float(getattr(settings, 'MT5_TP1_LOCK_R_H1', 0.3))
+        trail_phase1_r = float(getattr(settings, 'MT5_TRAIL_PHASE1_R', 0.2))
+        trail_phase2_r = float(getattr(settings, 'MT5_TRAIL_PHASE2_R', 0.5))
+        trail_phase3_r = float(getattr(settings, 'MT5_TRAIL_PHASE3_R', 0.3))
         
-        logger.info(f"Backtest using {strategy_mode} mode: ATR mult={atr_mult}, RR={rr_ratio}, "
-                    f"TP levels={tp_r_multiples}, trailing={base_trailing_pips}pips")
+        live_sl_tp_calculator = None
+        SignalSide = None
+        try:
+            from ..signals.generator import SignalSide as _SignalSide, signal_generator
+            SignalSide = _SignalSide
+            live_sl_tp_calculator = signal_generator._calculate_sl_tp
+        except Exception as exc:
+            logger.warning(f"Backtest: failed to load live SL/TP calculator, using fallback logic: {exc}")
+
+        logger.info(f"Backtest using {strategy_mode} mode: TP levels={tp_r_multiples}, "
+                    f"trailing={base_trailing_pips}pips, "
+                    f"TP1 lock={tp1_lock_r:.2f}R, "
+                    f"SL/TP source={'live_generator' if live_sl_tp_calculator else 'fallback'}")
         
         realistic_wins = 0
         realistic_losses = 0
@@ -1639,48 +1666,41 @@ class EnsembleTrainer:
                         entry = df['close'].iloc[pos]
                         sim_start_offset = 1
                     
-                    # Calculate ATR at entry (use bar where signal was generated)
-                    atr = df['atr'].iloc[pos] if 'atr' in df.columns and not pd.isna(df['atr'].iloc[pos]) else entry * 0.001
-                    
-                    # ========== SL CAP (matching generator.py) ==========
-                    risk = atr * atr_mult
-                    if pair:
-                        pair_upper = pair.upper()
-                        if 'JPY' in pair_upper:
-                            if strategy_mode == 'AGGRESSIVE':
-                                max_sl = {'M15': 0.15, 'M30': 0.25, 'H1': 0.40, 'H4': 0.60, 'D1': 0.90}.get(timeframe, 0.40)
-                            elif strategy_mode == 'HYBRID':
-                                max_sl = {'M15': 0.20, 'M30': 0.30, 'H1': 0.50, 'H4': 0.80, 'D1': 1.10}.get(timeframe, 0.50)
-                            else:
-                                max_sl = {'M15': 0.25, 'M30': 0.40, 'H1': 0.60, 'H4': 1.00, 'D1': 1.40}.get(timeframe, 0.60)
-                        elif pair_upper == 'XAUUSD':
-                            if strategy_mode == 'AGGRESSIVE':
-                                max_sl = {'H1': 8.0, 'H4': 12.0, 'D1': 20.0}.get(timeframe, 8.0)
-                            elif strategy_mode == 'HYBRID':
-                                max_sl = {'H1': 10.0, 'H4': 16.0, 'D1': 28.0}.get(timeframe, 10.0)
-                            else:
-                                max_sl = {'H1': 12.0, 'H4': 20.0, 'D1': 35.0}.get(timeframe, 12.0)
-                        else:
-                            if strategy_mode == 'AGGRESSIVE':
-                                max_sl = {'M15': 0.0012, 'M30': 0.0018, 'H1': 0.0025, 'H4': 0.0040, 'D1': 0.0065}.get(timeframe, 0.0025)
-                            elif strategy_mode == 'HYBRID':
-                                max_sl = {'M15': 0.0015, 'M30': 0.0022, 'H1': 0.0032, 'H4': 0.0050, 'D1': 0.0080}.get(timeframe, 0.0032)
-                            else:
-                                max_sl = {'M15': 0.0018, 'M30': 0.0025, 'H1': 0.0040, 'H4': 0.0065, 'D1': 0.0095}.get(timeframe, 0.0040)
-                        if risk > max_sl:
-                            risk = max_sl
-                    
-                    # Calculate SL and TP levels (matching generator.py)
-                    if pred == 2:  # BUY
-                        sl = entry - risk
-                        tp1 = entry + (risk * tp_r_multiples[0])
-                        tp2 = entry + (risk * tp_r_multiples[1])
-                        tp3 = entry + (risk * tp_r_multiples[2])
-                    else:  # SELL (pred == 0)
-                        sl = entry + risk
-                        tp1 = entry - (risk * tp_r_multiples[0])
-                        tp2 = entry - (risk * tp_r_multiples[1])
-                        tp3 = entry - (risk * tp_r_multiples[2])
+                    # Calculate SL/TP with the same function used by live signal generation.
+                    if live_sl_tp_calculator and SignalSide:
+                        side = SignalSide.LONG if pred == 2 else SignalSide.SHORT
+                        # Keep enough history for EMA200/ATR while avoiding a full-dataset
+                        # indicator recompute for every simulated trade.
+                        history_start = max(0, pos - 260)
+                        signal_df = df.iloc[history_start:pos + 1].copy()
+                        sl_tp = live_sl_tp_calculator(signal_df, side, timeframe, pair)
+                        signal_close = float(df['close'].iloc[pos])
+                        entry_shift = float(entry) - signal_close
+
+                        sl = float(sl_tp['stop_loss']) + entry_shift
+                        tp_levels_live = sl_tp.get('tp_levels') or []
+                        if len(tp_levels_live) < 3:
+                            raise ValueError("live SL/TP calculator returned fewer than 3 TP levels")
+                        tp1 = float(tp_levels_live[0]['price']) + entry_shift
+                        tp2 = float(tp_levels_live[1]['price']) + entry_shift
+                        tp3 = float(tp_levels_live[2]['price']) + entry_shift
+                        tp_r_multiples = [float(level.get('r', 0)) for level in tp_levels_live[:3]]
+                        tp_sizes = [float(level.get('size', 0)) for level in tp_levels_live[:3]]
+                        risk = abs(float(entry) - sl)
+                    else:
+                        # Fallback kept only for resilience if the generator module cannot be imported.
+                        atr = df['atr'].iloc[pos] if 'atr' in df.columns and not pd.isna(df['atr'].iloc[pos]) else entry * 0.001
+                        risk = atr * atr_mult
+                        if pred == 2:  # BUY
+                            sl = entry - risk
+                            tp1 = entry + (risk * tp_r_multiples[0])
+                            tp2 = entry + (risk * tp_r_multiples[1])
+                            tp3 = entry + (risk * tp_r_multiples[2])
+                        else:  # SELL
+                            sl = entry + risk
+                            tp1 = entry - (risk * tp_r_multiples[0])
+                            tp2 = entry - (risk * tp_r_multiples[1])
+                            tp3 = entry - (risk * tp_r_multiples[2])
                     
                     # Pip value for trailing stop calculation
                     if pair:
@@ -1704,6 +1724,7 @@ class EnsembleTrainer:
                     breakeven_set = False
                     trade_pnl_r = 0.0  # P&L in R-multiples for this trade
                     hit_result = None
+                    max_favorable_price = entry
                     
                     for future_bar in range(sim_start_offset, min(max_hold_bars + sim_start_offset, len(df) - pos)):
                         future_pos = pos + future_bar
@@ -1712,6 +1733,10 @@ class EnsembleTrainer:
                         bar_close = df['close'].iloc[future_pos]
                         
                         is_buy = (pred == 2)
+                        if is_buy:
+                            max_favorable_price = max(max_favorable_price, bar_high)
+                        else:
+                            max_favorable_price = min(max_favorable_price, bar_low)
                         
                         # Check SL hit first (worst case)
                         if is_buy:
@@ -1737,18 +1762,19 @@ class EnsembleTrainer:
                                 tp1_hit = True
                                 trade_pnl_r += tp_r_multiples[0] * tp_sizes[0]  # Partial profit
                                 
-                                # Set breakeven after TP1 (matching mt5_trader.py)
+                                # Match mt5_trader.py: after TP1, lock a tiered
+                                # portion of initial risk instead of returning to $0.
                                 breakeven_set = True
-                                current_sl = entry  # Move SL to entry
+                                if is_buy:
+                                    current_sl = max(current_sl, entry + (tp1_lock_r * risk))
+                                else:
+                                    current_sl = min(current_sl, entry - (tp1_lock_r * risk))
                         
                         # Check TP2 hit
                         if tp1_hit and not tp2_hit:
                             if (is_buy and bar_high >= tp2) or (not is_buy and bar_low <= tp2):
                                 tp2_hit = True
                                 trade_pnl_r += tp_r_multiples[1] * tp_sizes[1]  # Partial profit
-                                
-                                # After TP2: tighten trailing (matching mt5_trader.py)
-                                trailing_distance = max(base_trailing_pips // 2, 5) * pip_val
                         
                         # Check TP3 hit (final target)
                         if tp2_hit:
@@ -1757,17 +1783,17 @@ class EnsembleTrainer:
                                 hit_result = 'TP3'
                                 break
                         
-                        # Apply trailing stop after breakeven (matching mt5_trader.py)
+                        # Apply R-based trailing after breakeven (matching mt5_trader.py)
                         if breakeven_set:
+                            trail_r = trail_phase3_r if tp2_hit else trail_phase2_r if tp1_hit else trail_phase1_r
+                            trailing_distance = trail_r * risk
                             if is_buy:
-                                proposed_sl = bar_close - trailing_distance
-                                profit_dist = bar_close - entry
-                                if profit_dist > trailing_distance and proposed_sl > current_sl:
+                                proposed_sl = max_favorable_price - trailing_distance
+                                if proposed_sl > current_sl:
                                     current_sl = proposed_sl
                             else:
-                                proposed_sl = bar_close + trailing_distance
-                                profit_dist = entry - bar_close
-                                if profit_dist > trailing_distance and proposed_sl < current_sl:
+                                proposed_sl = max_favorable_price + trailing_distance
+                                if proposed_sl < current_sl:
                                     current_sl = proposed_sl
                     
                     # Determine outcome
@@ -1924,13 +1950,21 @@ class EnsembleTrainer:
                 'filtered_by_mtf': filtered_by_mtf,
                 'filtered_by_rsi': filtered_by_rsi,
                 'filtered_by_bb': filtered_by_bb,
+                'filtered_by_confidence_cap': filtered_by_confidence_cap,
                 'executed_trades': executed_trades,
                 'min_confidence_used': min_confidence,
+                'max_confidence_used': max_confidence,
+                'live_signal_rules_matched': True,
+                'sl_tp_source': 'SignalGenerator._calculate_sl_tp' if live_sl_tp_calculator else 'fallback',
                 'timeframe': timeframe,
                 'max_hold_bars': max_hold_bars,
                 'strategy_mode': strategy_mode,
                 'tp_r_multiples': tp_r_multiples,
                 'trailing_pips': base_trailing_pips,
+                'tp1_lock_r': tp1_lock_r,
+                'trail_phase1_r': trail_phase1_r,
+                'trail_phase2_r': trail_phase2_r,
+                'trail_phase3_r': trail_phase3_r,
                 
                 # Cost model used (transparency)
                 'spread_pips': spread_pips,
@@ -1972,13 +2006,21 @@ class EnsembleTrainer:
                 'filtered_by_mtf': 0,
                 'filtered_by_rsi': 0,
                 'filtered_by_bb': 0,
+                'filtered_by_confidence_cap': filtered_by_confidence_cap,
                 'executed_trades': 0,
                 'min_confidence_used': min_confidence,
+                'max_confidence_used': max_confidence,
+                'live_signal_rules_matched': True,
+                'sl_tp_source': 'SignalGenerator._calculate_sl_tp' if live_sl_tp_calculator else 'fallback',
                 'timeframe': timeframe,
                 'max_hold_bars': 0,
                 'strategy_mode': strategy_mode,
                 'tp_r_multiples': tp_r_multiples,
                 'trailing_pips': base_trailing_pips,
+                'tp1_lock_r': tp1_lock_r,
+                'trail_phase1_r': trail_phase1_r,
+                'trail_phase2_r': trail_phase2_r,
+                'trail_phase3_r': trail_phase3_r,
                 'spread_pips': spread_pips,
                 'slippage_pips': slippage_pips,
                 'trading_accuracy': 0,

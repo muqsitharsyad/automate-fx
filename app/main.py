@@ -4,10 +4,14 @@ Real-time Forex Analysis and Trading Signal Generator
 """
 import asyncio
 import math
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import List, Dict, Optional
 import time
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
@@ -84,7 +88,6 @@ def sanitize_float(value, default=None):
 _settings = get_settings()
 
 # Configure logging - use LOG_LEVEL from .env
-import sys
 logger.remove()  # Remove default handler
 
 # Terminal output
@@ -94,25 +97,31 @@ logger.add(
     format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
 )
 
-# Main log file (all levels based on LOG_LEVEL)
+# Main log file — WARNING+ only, single rotating file (no per-restart clutter)
 logger.add(
-    LOGS_DIR / "app_{time}.log",
-    rotation="1 day",
-    retention="3 days",
-    level=_settings.LOG_LEVEL
+    LOGS_DIR / "app.log",
+    rotation="00:00",
+    retention="7 days",
+    level="WARNING",
+    format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {name}:{function}:{line} - {message}"
 )
 
-# Separate ERROR/WARNING log file for easy troubleshooting
+# Errors-only log — quick reference for critical issues
 logger.add(
-    LOGS_DIR / "errors_{time}.log",
-    rotation="1 day",
-    retention="7 days",  # Keep error logs longer
-    level="WARNING",  # WARNING and ERROR only
+    LOGS_DIR / "errors.log",
+    rotation="00:00",
+    retention="14 days",
+    level="ERROR",
     format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {name}:{function}:{line} - {message}"
 )
 
 # Track startup time
 START_TIME = time.time()
+_MT5_STATUS_CACHE = {"timestamp": 0.0, "data": None}
+_MT5_STATUS_CACHE_SECONDS = 2.0
+_MODEL_SUMMARY_CACHE = {"timestamp": 0.0, "data": None}
+_MODEL_SUMMARY_CACHE_SECONDS = 30.0
+_monitor_start_task: asyncio.Task | None = None
 
 
 @asynccontextmanager
@@ -123,20 +132,25 @@ async def lifespan(app: FastAPI):
     # Cleanup old logs on startup
     cleanup_old_logs(max_age_days=3)
     
-    # Start market monitor automatically
-    try:
-        await market_monitor.start()
-    except asyncio.CancelledError:
-        logger.warning("Startup was cancelled - stopping gracefully")
-        raise  # Re-raise to allow proper shutdown
-    except Exception as e:
-        logger.error(f"Failed to start monitor: {e}")
+    async def start_monitor_background():
+        try:
+            await market_monitor.start()
+        except asyncio.CancelledError:
+            logger.warning("Monitor startup task cancelled")
+            raise
+        except Exception as e:
+            logger.error(f"Failed to start monitor: {e}")
+
+    global _monitor_start_task
+    _monitor_start_task = asyncio.create_task(start_monitor_background())
     
     yield
     
     # Cleanup
     logger.info("Shutting down...")
     try:
+        if _monitor_start_task and not _monitor_start_task.done():
+            _monitor_start_task.cancel()
         await market_monitor.stop()
     except asyncio.CancelledError:
         logger.warning("Shutdown was cancelled")
@@ -206,11 +220,11 @@ async def get_status():
     """Get system status"""
     settings = get_settings()
     
-    # Check which models are loaded
-    models_loaded = {}
-    for pair in TRADING_PAIRS:
-        trainer = get_trainer(pair, "H1")
-        models_loaded[pair] = bool(trainer.models)
+    models_dir = Path("models")
+    models_loaded = {
+        pair: (models_dir / f"{pair}_H1.joblib").exists()
+        for pair in TRADING_PAIRS
+    }
     
     # Get risk management status
     risk_status = market_monitor.get_risk_management_status()
@@ -614,6 +628,13 @@ async def get_all_models_reliability(refresh: bool = False):
         refresh: If True, force reload models from file to get latest backtest results
     """
     from .config import TRADING_PAIRS, SIGNAL_TIMEFRAMES
+    now = time.time()
+    if (
+        not refresh
+        and _MODEL_SUMMARY_CACHE.get("data") is not None
+        and now - float(_MODEL_SUMMARY_CACHE.get("timestamp", 0.0)) < _MODEL_SUMMARY_CACHE_SECONDS
+    ):
+        return _MODEL_SUMMARY_CACHE["data"]
     
     results = []
     
@@ -673,7 +694,7 @@ async def get_all_models_reliability(refresh: bool = False):
     
     from .ml.trainer import is_any_training_in_progress, get_retrain_epoch
     
-    return {
+    payload = {
         "summary": {
             "average_score": sanitize_float(round(avg_score, 1), 0),
             "average_realistic_wr": sanitize_float(round(avg_realistic_wr, 1), 0),
@@ -690,6 +711,9 @@ async def get_all_models_reliability(refresh: bool = False):
         "retrain_epoch": get_retrain_epoch(),
         "models": results
     }
+    _MODEL_SUMMARY_CACHE["timestamp"] = now
+    _MODEL_SUMMARY_CACHE["data"] = payload
+    return payload
 
 
 # ============== Auto-Tuner Endpoints ==============
@@ -884,7 +908,14 @@ async def get_mt5_status():
             "message": "MT5 Auto Trading is disabled in settings"
         }
     
-    status = mt5_trader.get_status()
+    now = time.time()
+    cached = _MT5_STATUS_CACHE.get("data")
+    if cached is not None and now - float(_MT5_STATUS_CACHE.get("timestamp", 0.0)) < _MT5_STATUS_CACHE_SECONDS:
+        return cached
+
+    status = await asyncio.to_thread(mt5_trader.get_status)
+    _MT5_STATUS_CACHE["timestamp"] = now
+    _MT5_STATUS_CACHE["data"] = status
     return status
 
 
@@ -909,7 +940,7 @@ async def get_mt5_account():
             "message": "MT5 not connected"
         }
     
-    account_info = mt5_trader.get_account_info()
+    account_info = await asyncio.to_thread(mt5_trader.get_account_info)
     return {
         "connected": True,
         "account": account_info
@@ -926,7 +957,7 @@ async def get_mt5_positions():
     if not settings.MT5_AUTO_TRADE:
         return {"positions": [], "message": "MT5 Auto Trading is disabled"}
     
-    positions = mt5_trader.get_positions()
+    positions = await asyncio.to_thread(mt5_trader.get_positions)
     return {"positions": positions}
 
 
@@ -1079,7 +1110,7 @@ async def cleanup_mt5_trades():
     if not mt5_trader.connected:
         return {"success": False, "error": "MT5 not connected"}
     
-    positions = mt5_trader.get_positions()
+    positions = await asyncio.to_thread(mt5_trader.get_positions)
     active_tickets = {str(pos['ticket']) for pos in positions}
     
     # Find stale trades

@@ -99,7 +99,7 @@ The recommended unattended flow is:
 5. The scheduler exports fresh MT5 broker data and triggers GitHub Actions every 24 hours.
 6. GitHub Actions trains models in the cloud.
 7. The Windows PC downloads trained models back to `models/`.
-7. The model cache is cleared so updated models can be used without manual setup.
+8. The model cache is cleared so updated models can be used without manual setup.
 
 Manual cloud training is also available:
 
@@ -474,6 +474,7 @@ MT5_SERVER=your_broker_server
 MT5_AUTO_TRADE=true
 MT5_AUTO_BREAKEVEN=true
 MT5_PARTIAL_CLOSE=true
+MT5_SMALL_LOT_FULL_CLOSE_TP1=true   # Small lot: full close at TP1 to avoid BE/$0 trailing exits
 MT5_TRAILING_STOP=true
 MT5_TRAILING_STOP_PIPS=20         # H1: trailing stop distance (pips)
 MT5_TRAILING_STOP_PIPS_H4=40     # H4: wider trailing for swing trades

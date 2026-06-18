@@ -1252,7 +1252,7 @@ class SignalGenerator:
         Returns:
             Signal object or None
         """
-        logger.info(f"Generating signal for {pair} {timeframe}")
+        logger.debug(f"Generating signal for {pair} {timeframe}")
         
         # Get timeframe-specific parameters
         tf_params = self._get_timeframe_params(timeframe)

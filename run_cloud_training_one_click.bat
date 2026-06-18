@@ -39,7 +39,7 @@ echo.
 echo Keep MT5 open and logged in before continuing.
 echo.
 
-".venv\Scripts\python.exe" upload_mt5_training_data.py --wait --download-models --timeout-minutes 120
+".venv\Scripts\python.exe" upload_mt5_training_data.py --wait --download-models --timeout-minutes 175
 if errorlevel 1 (
     echo.
     echo FAILED: Cloud training pipeline did not complete.
