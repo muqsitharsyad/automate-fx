@@ -6,6 +6,8 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 
+from app.monitor.monitor import MarketMonitor
+
 # Mock data
 def create_mock_ohlcv(n_bars: int = 200) -> pd.DataFrame:
     """Create mock OHLCV data for testing"""
@@ -181,6 +183,26 @@ class TestSignalGenerator:
         # For long, SL should be below entry
         if result['stop_loss']:
             assert result['stop_loss'] < df['close'].iloc[-1]
+
+
+@pytest.mark.asyncio
+async def test_signal_loop_skips_while_cloud_training_is_running(monkeypatch):
+    monitor = MarketMonitor()
+    monitor._cloud_training_in_progress = True
+    monkeypatch.setattr(monitor, "_is_market_open", lambda: True)
+
+    called = False
+
+    async def fake_collect_signal(*args, **kwargs):
+        nonlocal called
+        called = True
+        return None
+
+    monkeypatch.setattr(monitor, "_collect_signal", fake_collect_signal)
+
+    await monitor._signal_monitoring_loop()
+
+    assert called is False
 
 
 if __name__ == "__main__":

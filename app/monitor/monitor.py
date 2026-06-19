@@ -1311,6 +1311,13 @@ class MarketMonitor:
             from app.config import sync_account_size_from_mt5
             sync_account_size_from_mt5()
 
+            if getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True) and self._cloud_training_in_progress:
+                logger.info(
+                    "Cloud training is still running; skipping signal generation cycle "
+                    "until refreshed models are ready"
+                )
+                return
+
             # Update drawdown / compounding tracker with latest balance
             try:
                 from .drawdown_recovery import drawdown_tracker
