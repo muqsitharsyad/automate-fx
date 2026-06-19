@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import upload_mt5_training_data
 from app.github_config import clean_github_value, resolve_github_config, split_owner_repo
 
 
@@ -27,3 +28,18 @@ def test_resolve_github_config_falls_back_when_settings_are_placeholders(monkeyp
     monkeypatch.setenv("GITHUB_TOKEN", "real-token")
 
     assert resolve_github_config(settings) == ("real-owner", "real-repo", "real-token")
+
+
+def test_cloud_sync_skips_missing_local_pipeline_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(upload_mt5_training_data, "ROOT_DIR", tmp_path)
+
+    assert (
+        upload_mt5_training_data.sync_file_to_github(
+            "owner",
+            "repo",
+            "token",
+            "main",
+            ".github/workflows/auto_train.yml",
+        )
+        is False
+    )

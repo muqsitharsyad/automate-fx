@@ -127,6 +127,8 @@ CLOUD_TRAINING_TIMEOUT_MINUTES=120
 Important:
 
 - Do not commit `.env`. It contains secrets and is ignored by git.
+- When moving the app to another PC by copy-paste, include hidden folders such as `.github`; `.github/workflows/auto_train.yml` is the GitHub Actions pipeline file.
+- If a local hidden workflow file is missing, the uploader skips syncing that file and uses the version already committed in GitHub, if present.
 - Cloud MT5 data is uploaded to GitHub Release tag `latest-mt5-data`.
 - Cloud models are downloaded from GitHub Release tag `latest-models`.
 - New cloud models are promoted only when their score is not significantly worse than the current local model.

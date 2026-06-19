@@ -1726,6 +1726,22 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Failed to download cloud models: {e}")
 
+    async def _startup_cloud_model_recovery(self):
+        """Refresh expired models in the background without blocking dashboard startup."""
+        try:
+            from ..ml.trainer import get_outdated_models
+
+            await self._download_cloud_models_task()
+            outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+            if outdated and not self._cloud_training_in_progress:
+                logger.warning(
+                    f"⚠️ {len(outdated)} models are still outdated after cloud download; "
+                    "starting cloud training recovery in background"
+                )
+                await self._cloud_training_task()
+        except Exception as e:
+            logger.error(f"Startup cloud model recovery failed: {e}")
+
     async def _evaluate_pair_timeframe_scores_task(self):
         """Refresh pair/timeframe scores used by the signal gate."""
         if not getattr(self.settings, 'ENABLE_PAIR_TIMEFRAME_SCORING', True):
@@ -2286,19 +2302,14 @@ class MarketMonitor:
         # Check for outdated models BEFORE first monitoring cycle
         from ..ml.trainer import get_outdated_models
         outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+        startup_cloud_recovery_scheduled = False
         if outdated and getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True):
             logger.warning(
                 f"⚠️ Found {len(outdated)} outdated models at startup; "
-                "checking GitHub latest-models release before signal generation"
+                "refreshing from GitHub in the background"
             )
-            await self._download_cloud_models_task()
-            outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
-            if outdated and not self._cloud_training_in_progress:
-                logger.warning(
-                    f"⚠️ {len(outdated)} models are still outdated after cloud download; "
-                    "starting cloud training recovery in background"
-                )
-                asyncio.create_task(self._cloud_training_task())
+            asyncio.create_task(self._startup_cloud_model_recovery())
+            startup_cloud_recovery_scheduled = True
         
         # Check for CRITICALLY outdated models (e.g., app was off for a week)
         critically_outdated = get_outdated_models(self.settings.FORCE_RETRAIN_AFTER_HOURS)
@@ -2308,7 +2319,7 @@ class MarketMonitor:
             logger.error(f"🚨 CRITICAL: {len(critically_outdated)} models are > {self.settings.FORCE_RETRAIN_AFTER_HOURS}h old!")
             if getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True):
                 logger.warning("⛔ Trading BLOCKED until cloud training/download refreshes expired models")
-                if not self._cloud_training_in_progress:
+                if not startup_cloud_recovery_scheduled and not self._cloud_training_in_progress:
                     asyncio.create_task(self._cloud_training_task())
             else:
                 logger.warning("⛔ Trading BLOCKED until models are retrained (market may have changed significantly)")

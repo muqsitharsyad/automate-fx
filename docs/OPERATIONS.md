@@ -39,6 +39,10 @@ Then copy `.env.example` to `.env` and fill secrets:
 
 Do not commit `.env`.
 
+If moving the app to another PC by copy-paste, include hidden folders such as `.github`.
+The workflow file `.github/workflows/auto_train.yml` is part of the cloud training pipeline.
+The current app can skip missing local sync files and use the committed GitHub version, but a complete copy or GitHub ZIP/clone is still the safest transfer method.
+
 ## GitHub Remote
 
 The local PC does not need a configured `git remote` for cloud training. The app uses GitHub API credentials from `.env`. A local remote is only a fallback for owner/repo detection.
