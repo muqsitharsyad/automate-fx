@@ -48,6 +48,7 @@ The local PC does not need a configured `git remote` for cloud training. The app
 Cloud training is enabled by:
 
 ```env
+ENABLE_AUTO_RETRAIN=false
 ENABLE_CLOUD_TRAINING=true
 CLOUD_TRAINING_INTERVAL_HOURS=24
 STARTUP_TRAIN_MISSING_MODELS=true
@@ -55,6 +56,8 @@ STARTUP_ALLOW_MISSING_MODELS=false
 ```
 
 Backtest runs in the GitHub workflow after training and before model artifacts are saved. The backtest uses the same core confidence gate and SL/TP calculation as live signal generation, plus the current R-based TP1 lock/trailing simulation.
+
+`ENABLE_AUTO_RETRAIN=false` only disables local PC training. It does not disable model refresh. The app still downloads newer cloud models and triggers GitHub cloud training when startup or signal generation detects expired models.
 
 ## Daily Target
 
@@ -111,4 +114,3 @@ Recommended first live run:
 - Keep `MT5_AUTO_TRADE=false` until all required models exist and dashboard status is healthy.
 - Start with minimum lot behavior.
 - Monitor dashboard and Telegram for the first sessions.
-

@@ -1901,9 +1901,10 @@ class MarketMonitor:
         """Check for outdated models and retrain them - runs in background thread"""
         from ..ml.trainer import get_outdated_models, is_training_allowed
         
-        # Check if auto-retrain is enabled in settings
+        # Check if local auto-retrain is enabled in settings. In the current
+        # unattended setup, cloud training is the primary model refresh path.
         if not getattr(self.settings, 'ENABLE_AUTO_RETRAIN', True):
-            logger.info("⏸️ Auto-retrain is disabled in settings. Skipping model retrain.")
+            logger.info("⏸️ Local auto-retrain is disabled; model refresh is handled by cloud training/download.")
             return
 
         # Check if shutdown is in progress
@@ -2379,19 +2380,22 @@ class MarketMonitor:
             misfire_grace_time=120  # Allow 2 minutes grace for signal job
         )
         
-        # Add retraining job - check periodically for outdated models
-        # Use configurable interval (default 4 hours)
+        # Add local retraining job only when explicitly enabled. In normal
+        # unattended mode the PC stays light and GitHub Actions trains models.
         retrain_check_hours = getattr(self.settings, 'RETRAIN_CHECK_INTERVAL_HOURS', 4)
-        self.scheduler.add_job(
-            self._check_and_retrain_outdated_models,
-            IntervalTrigger(hours=retrain_check_hours),
-            id='retrain_models',
-            name='Model Retraining Check',
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=300  # Allow 5 minutes grace for retrain job
-        )
+        if getattr(self.settings, 'ENABLE_AUTO_RETRAIN', False):
+            self.scheduler.add_job(
+                self._check_and_retrain_outdated_models,
+                IntervalTrigger(hours=retrain_check_hours),
+                id='retrain_models',
+                name='Local Model Retraining Check',
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=300
+            )
+        else:
+            logger.info("Local auto-retrain scheduler disabled; using cloud model refresh.")
         
         # Check cloud model release periodically. The downloader skips unchanged assets.
         self.scheduler.add_job(
@@ -2485,7 +2489,10 @@ class MarketMonitor:
             )
             logger.info(f"📅 Pair blacklist evaluation scheduled every {blacklist_eval_interval}h")
         
-        logger.info(f"📅 Retrain check scheduled every {retrain_check_hours}h (retrain if model > {self.settings.RETRAIN_INTERVAL_HOURS}h old)")
+        if getattr(self.settings, 'ENABLE_AUTO_RETRAIN', False):
+            logger.info(f"📅 Local retrain check scheduled every {retrain_check_hours}h (retrain if model > {self.settings.RETRAIN_INTERVAL_HOURS}h old)")
+        else:
+            logger.info(f"📅 Cloud model freshness window: {self.settings.RETRAIN_INTERVAL_HOURS}h; local retrain disabled")
         
         self.scheduler.start()
         self.is_running = True
