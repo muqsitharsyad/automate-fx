@@ -1,0 +1,114 @@
+# Operations Guide
+
+This guide describes the current unattended Windows + MT5 + GitHub Actions flow.
+
+## One-Click Startup
+
+Use `start_windows.bat` for normal operation.
+
+What it does:
+
+1. Activates `.venv`.
+2. Creates runtime folders if missing.
+3. Checks required models for all configured pairs/timeframes.
+4. Triggers GitHub cloud training if required models are missing.
+5. Starts FastAPI at `http://localhost:8000`.
+6. Restarts the server automatically if it exits.
+
+MT5 must be installed, logged in, connected to Exness, and the configured symbols must be visible in Market Watch.
+
+## Required Local Setup
+
+Run once on a new PC:
+
+```powershell
+.\install_windows.bat
+```
+
+Then copy `.env.example` to `.env` and fill secrets:
+
+- `GITHUB_TOKEN`
+- `GITHUB_USERNAME`
+- `GITHUB_REPO`
+- `GITHUB_WORKFLOW_REF`
+- `TELEGRAM_BOT_TOKEN`
+- `TELEGRAM_CHAT_ID`
+- `MT5_ACCOUNT`
+- `MT5_PASSWORD`
+- `MT5_SERVER`
+
+Do not commit `.env`.
+
+## GitHub Remote
+
+The local PC does not need a configured `git remote` for cloud training. The app uses GitHub API credentials from `.env`. A local remote is only a fallback for owner/repo detection.
+
+## Cloud Training And Backtest
+
+Cloud training is enabled by:
+
+```env
+ENABLE_CLOUD_TRAINING=true
+CLOUD_TRAINING_INTERVAL_HOURS=24
+STARTUP_TRAIN_MISSING_MODELS=true
+STARTUP_ALLOW_MISSING_MODELS=false
+```
+
+Backtest runs in the GitHub workflow after training and before model artifacts are saved. The backtest uses the same core confidence gate and SL/TP calculation as live signal generation, plus the current R-based TP1 lock/trailing simulation.
+
+## Daily Target
+
+Default target policy:
+
+```env
+DAILY_PROFIT_TARGET_MODE=AUTO
+DAILY_PROFIT_TARGET_PERCENT=0.5
+DAILY_PROFIT_TARGET_MIN_USD=10.0
+DAILY_TARGET_ACTION=PROTECT
+POST_TARGET_MIN_CONFIDENCE=0.80
+POST_TARGET_RISK_MULTIPLIER=0.5
+```
+
+`$10` is the minimum target. If balance grows, the AUTO target can grow with balance. `PROTECT` means the bot can still take stronger setups after target is reached, but with stricter confidence and reduced risk.
+
+## TP And Trailing Rules
+
+Partial close depends on position volume:
+
+- `< 0.03 lot`: full close at TP1 by default.
+- `>= 0.03 lot`: partial close ladder is active.
+
+Current defaults:
+
+```env
+MT5_SMALL_LOT_FULL_CLOSE_TP1=true
+MT5_TP1_LOCK_R_H1=0.3
+MT5_TP1_LOCK_R_H4=0.4
+MT5_TP1_LOCK_R_D1=0.5
+MT5_TRAIL_PHASE1_R=0.2
+MT5_TRAIL_PHASE2_R=0.5
+MT5_TRAIL_PHASE3_R=0.3
+```
+
+This avoids small-lot trades returning to `$0` after touching TP1.
+
+## Profit Recalculation
+
+If older Telegram messages showed doubled `Total Realized`, update the code and run this API once:
+
+```text
+POST /api/mt5/recalculate-profits
+```
+
+It recalculates `realized_profit` from `history/partial_closes.json`.
+
+## Safe Real-Account Rollout
+
+Recommended first live run:
+
+- Use small capital first.
+- Keep `REAL_TRADING_SAFETY_MODE=true`.
+- Keep `MT5_AUTO_TRADE=false` until all required models exist and dashboard status is healthy.
+- Start with minimum lot behavior.
+- Monitor dashboard and Telegram for the first sessions.
+

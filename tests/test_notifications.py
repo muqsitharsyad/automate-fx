@@ -80,6 +80,38 @@ class TestTelegramNotifier:
         assert "SL" in message
         assert "TP" in message
 
+    @pytest.mark.asyncio
+    async def test_tp_notification_does_not_double_count_realized_profit(self):
+        from app.notifications.telegram import TelegramNotifier
+
+        notifier = TelegramNotifier()
+        notifier.send_message = AsyncMock(return_value=True)
+        trade_info = {
+            "pair": "GBPJPY",
+            "timeframe": "H1",
+            "side": "sell",
+            "entry_price": 212.961,
+            "tp1": 212.607,
+            "tp2": 212.430,
+            "tp3": 212.182,
+            "tp1_hit": True,
+            "realized_profit": 4.49,
+        }
+
+        result = await notifier.send_tp_hit_notification(
+            trade_info,
+            tp_level=1,
+            profit=4.49,
+            close_price=212.599,
+            partial_closed=True,
+        )
+
+        assert result is True
+        message = notifier.send_message.await_args.args[0]
+        assert "Profit:* +$4.49" in message
+        assert "Total Realized:* +$4.49" in message
+        assert "Total Realized:* +$8.98" not in message
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

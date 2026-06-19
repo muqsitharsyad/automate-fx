@@ -4,10 +4,11 @@
 
 - **One-click Windows start:** use `start_windows.bat` to check/download cloud models, train missing models in GitHub Actions before monitoring starts, start FastAPI, open monitoring at `http://localhost:8000`, and auto-restart the server if it crashes.
 - **Cloud training:** local Windows MT5 exports broker OHLCV data, GitHub Actions trains models, then the PC downloads trained models back into `models/`.
-- **Training schedule:** cloud training runs every 24 hours by default (`CLOUD_TRAINING_INTERVAL_HOURS=24`).
+- **Training schedule:** cloud training and cloud backtest run every 24 hours by default (`CLOUD_TRAINING_INTERVAL_HOURS=24`).
 - **Active universe:** 20 instruments across major FX, selected liquid crosses, Gold, and Silver.
 - **Active timeframes:** `M15`, `M30`, `H1`, `H4`, and `D1`.
-- **Signal safeguards:** pair-timeframe scoring blocks weak combinations, model promotion prevents worse cloud models from overwriting better local models, and daily profit target guard stops new entries after the configured daily target.
+- **Signal safeguards:** pair-timeframe scoring blocks weak combinations, model promotion prevents worse cloud models from overwriting better local models, and the daily target guard treats `$10` as the default minimum target while still allowing stronger post-target entries in `PROTECT` mode.
+- **Trade management:** small lots below `0.03` close fully at TP1 to avoid BE/$0 exits; larger lots use TP partials again automatically.
 - **Dashboard monitoring:** the dashboard includes an `Automation` panel and a `Cloud Train` button for manual cloud training.
 - **Secret handling:** `.env` is ignored by git and must not be committed. Keep GitHub tokens, Telegram tokens, and MT5 credentials only in `.env`.
 - **Broker-aligned data:** live signals use MT5 data by default. yfinance fallback is disabled unless `ENABLE_YFINANCE_FALLBACK=true`.
@@ -15,6 +16,8 @@
 🚀 **Automated Forex Analysis & Trading Signal Generator with Telegram Notifications**
 
 This is an enhanced, optimized version of the analisis-fx project with higher forecasting accuracy and real-time market monitoring.
+
+For unattended deployment on another Windows PC, read [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Features
 
@@ -31,7 +34,7 @@ This is an enhanced, optimized version of the analisis-fx project with higher fo
 - ⏰ **Weekend Detection** - Automatically pauses during market closure
 - 🛡️ **Weekend Protection** - Blocks new entries near Friday close, auto-closes H4 in profit
 - 🔄 **Timeframe Auto-Evaluation** - Disabled timeframes auto re-enable when performance criteria are met
-- 🎯 **Smart Breakeven** - SL moves to TP1 price (not just entry) after TP1 hit
+- 🎯 **Smart Profit Lock** - after TP1 hit, SL locks tiered R-based profit instead of returning to breakeven
 - 💰 **Per-Pair Lot Size** - Separate lot cap for volatile pairs (XAUUSD)
 
 ## Supported Pairs
@@ -63,20 +66,19 @@ Current pair note: XAG/USD is supported by the current cloud-training setup, but
 
 2. **Create and configure `.env` file:**
 
+Copy `.env.example` to `.env`, then fill credentials. Do not commit `.env`.
+
 ```env
 TELEGRAM_BOT_TOKEN=your_bot_token_here
 TELEGRAM_CHAT_ID=your_chat_id_here
-MIN_CONFIDENCE=0.75
-MONITOR_INTERVAL_SECONDS=60
-ACCOUNT_SIZE=10000
-RISK_PER_TRADE=0.015
-RR_RATIO=2.0
-MAX_OPEN_POSITIONS=4
-MAX_DAILY_RISK_PERCENT=5.0
-MAX_DAILY_LOSS_PERCENT=3.0
-ENABLE_SESSION_FILTER=true
-TRADING_SESSION_START=7
-TRADING_SESSION_END=20
+GITHUB_TOKEN=your_github_token_here
+GITHUB_USERNAME=your_github_username_here
+GITHUB_REPO=your_repo_name_here
+GITHUB_WORKFLOW_REF=main
+MT5_AUTO_TRADE=false
+DAILY_PROFIT_TARGET_MODE=AUTO
+DAILY_PROFIT_TARGET_MIN_USD=10.0
+DAILY_PROFIT_TARGET_USD=10.0
 ```
 
 3. **Install and run:**
@@ -134,6 +136,8 @@ Important:
 
 Backtest is part of cloud training. Each model is trained and then auto-backtested before it is saved into the model artifact. This means the heavy validation work runs in GitHub Actions together with training, not on the office PC.
 
+The backtest uses the same core signal rules as live generation for confidence gates and SL/TP calculation. It also simulates the current R-based TP1 lock/trailing behavior so model reliability is not based on an outdated exit model.
+
 Use local backtest only for manual checks from the dashboard/API when you want to inspect a specific pair/timeframe. For unattended operation, the normal flow is:
 
 1. MT5 exports broker candles locally.
@@ -174,9 +178,9 @@ PAIR_TF_MIN_SCORE=45.0
 PAIR_TF_MIN_LIVE_TRADES=4
 DAILY_PROFIT_TARGET_MODE=AUTO
 DAILY_PROFIT_TARGET_PERCENT=0.5
-DAILY_PROFIT_TARGET_MIN_USD=8.0
+DAILY_PROFIT_TARGET_MIN_USD=10.0
 DAILY_PROFIT_TARGET_MAX_USD=250.0
-DAILY_PROFIT_TARGET_USD=8.0
+DAILY_PROFIT_TARGET_USD=10.0
 DAILY_TARGET_ACTION=PROTECT
 POST_TARGET_MIN_CONFIDENCE=0.80
 POST_TARGET_RISK_MULTIPLIER=0.5
@@ -372,10 +376,12 @@ Trades are auto-closed based on timeframe to prevent holding too long:
 - When re-enabled at runtime, Telegram notification is sent
 
 ### 13. Smart Trade Management (NEW!)
-- **Breakeven → TP1**: After TP1 hit, SL moves to TP1 price (not just entry + buffer)
-- **Optimized TP distribution**: 25% at TP1, 35% at TP2, 40% at TP3
-  - Lets more volume run to higher TP levels for better reward
-  - For small lots (< 0.03), trailing stop manages exit instead of partial close
+- **TP1 tiered profit lock**: after TP1 hit, SL locks profit by timeframe (`H1=0.3R`, `H4=0.4R`, `D1=0.5R`) instead of returning to $0 breakeven.
+- **R-based trailing**: after TP1/TP2, trailing follows max favorable excursion using configured R distances.
+- **Small-lot TP1 full close**: positions below `0.03` lot cannot partial-close reliably, so they full close at TP1 by default (`MT5_SMALL_LOT_FULL_CLOSE_TP1=true`).
+- **Optimized TP distribution**: 25% at TP1, 35% at TP2, 40% at TP3 when position volume is at least `0.03` lot.
+  - Lets more volume run to higher TP levels for better reward.
+  - For small lots (`0.01` or `0.02`), TP1 full close protects realized profit.
 - **Per-pair lot sizing**: XAUUSD/XAGUSD capped separately (`MT5_LOT_SIZE_XAUUSD`)
 - **Lot size floor**: `MT5_LOT_SIZE` ensures minimum lot even when risk calculation is small
 
@@ -450,9 +456,10 @@ Model Reliability (Realistic Backtest)
 The system supports automatic trading via MetaTrader 5:
 
 - **Auto Entry** - Automatically open trades when high-confidence signals detected
-- **Partial Close** - Close 25% at TP1, 35% at TP2, 40% at TP3 (optimized distribution)
-- **Smart Breakeven** - Move SL to TP1 price after TP1 hit (locks in profit, not just breakeven)
-- **Trailing Stop** - Per-timeframe trailing: H1=20 pips, H4=40 pips, D1=70 pips
+- **Partial Close** - For volume `>= 0.03`, close 25% at TP1, 35% at TP2, 40% at TP3.
+- **Small-Lot TP1 Full Close** - For volume `< 0.03`, close the full position at TP1 to avoid BE/$0 exits.
+- **Smart Profit Lock** - After TP1, lock tiered profit (`H1=0.3R`, `H4=0.4R`, `D1=0.5R`).
+- **R-Based Trailing Stop** - Trail by risk multiple after breakeven/TP1/TP2.
 - **Per-Pair Lot Size** - `MT5_LOT_SIZE_XAUUSD` caps Gold lot size separately (high volatility)
 - **Lot Size Floor** - `MT5_LOT_SIZE` acts as minimum lot when risk calculation produces smaller amount
 - **Max Trade Age** - Auto-close trades based on timeframe (H1: 12h, H4: 48h, D1: 96h)
@@ -476,10 +483,13 @@ MT5_AUTO_BREAKEVEN=true
 MT5_PARTIAL_CLOSE=true
 MT5_SMALL_LOT_FULL_CLOSE_TP1=true   # Small lot: full close at TP1 to avoid BE/$0 trailing exits
 MT5_TRAILING_STOP=true
-MT5_TRAILING_STOP_PIPS=20         # H1: trailing stop distance (pips)
-MT5_TRAILING_STOP_PIPS_H4=40     # H4: wider trailing for swing trades
-MT5_TRAILING_STOP_PIPS_D1=70     # D1: widest trailing (avoid noise)
-MT5_LOT_SIZE=0.02                 # Default lot size (minimum floor)
+MT5_TP1_LOCK_R_H1=0.3
+MT5_TP1_LOCK_R_H4=0.4
+MT5_TP1_LOCK_R_D1=0.5
+MT5_TRAIL_PHASE1_R=0.2
+MT5_TRAIL_PHASE2_R=0.5
+MT5_TRAIL_PHASE3_R=0.3
+MT5_LOT_SIZE=0.01                 # Default lot size (minimum floor)
 MT5_LOT_SIZE_XAUUSD=0.01         # Separate lot cap for Gold
 DISABLED_TRADE_TIMEFRAMES=        # e.g. "H4" to disable H4 trading
 
@@ -496,33 +506,37 @@ MAX_OPEN_POSITIONS=7
 MAX_DAILY_RISK_PERCENT=12.0
 MAX_DAILY_LOSS_PERCENT=3.0
 
-# Session Filter (recommended: false for D1 swing trading)
-ENABLE_SESSION_FILTER=false
+# Session Filter
+ENABLE_SESSION_FILTER=true
 TRADING_SESSION_START=7
-TRADING_SESSION_END=20
+TRADING_SESSION_END=21
 
 # Monitoring Intervals
 POSITION_CHECK_INTERVAL=30    # Check positions every 30 seconds
-SIGNAL_CHECK_INTERVAL=300     # Generate signals every 5 minutes
+SIGNAL_CHECK_INTERVAL=60      # Generate signals every 1 minute
 
 # Training Configuration
 TRAINING_HIGH_PERFORMANCE=true
 TRAINING_N_JOBS=-1
 TRAINING_N_ESTIMATORS=200
 TRAINING_MAX_DEPTH=8
-RETRAIN_INTERVAL_HOURS=6
+RETRAIN_INTERVAL_HOURS=30
 RETRAIN_CHECK_INTERVAL_HOURS=4
 BLOCK_SIGNALS_IF_OUTDATED=true
 
 # Per-Timeframe LOOKBACK_BARS (optimal per timeframe)
 LOOKBACK_BARS_H1=3000   # H1: ~4 bulan data
-LOOKBACK_BARS_H4=1500   # H4: ~8 bulan data
-LOOKBACK_BARS_D1=750    # D1: ~3 tahun data
+LOOKBACK_BARS_H4=1800   # H4: ~10 bulan data
+LOOKBACK_BARS_D1=1500   # D1: ~6 tahun data
+LOOKBACK_BARS_M15=2500
+LOOKBACK_BARS_M30=4000
 
 # Backtest Settings
-BACKTEST_DAYS_H1=14
-BACKTEST_DAYS_H4=30
-BACKTEST_DAYS_D1=60
+BACKTEST_DAYS_H1=60
+BACKTEST_DAYS_H4=120
+BACKTEST_DAYS_D1=730
+BACKTEST_DAYS_M15=14
+BACKTEST_DAYS_M30=21
 ```
 
 > ⚠️ **Note**: Requires MetaTrader 5 terminal installed and running on the same PC.
@@ -538,27 +552,31 @@ The system uses an ensemble of:
 
 ### Timeframe-Specific Training Parameters
 
-| Timeframe | Backtest Days | n_bars | Threshold | Max Hold |
-|-----------|---------------|--------|-----------|----------|
-| H1        | 14 days       | 4      | 0.10%     | 4 bars   |
-| H4        | 30 days       | 3      | 0.15%     | 3 bars   |
-| D1        | 60 days       | 2      | 0.30%     | 2 bars   |
+| Timeframe | Backtest Days | Notes |
+|-----------|---------------|-------|
+| M15       | 14 days       | Fast intraday signal validation |
+| M30       | 21 days       | Intraday confirmation |
+| H1        | 60 days       | Main intraday model window |
+| H4        | 120 days      | Swing validation |
+| D1        | 730 days      | Long horizon validation |
 
 **Training Configuration:**
 - `TRAINING_HIGH_PERFORMANCE=true` - Use all CPU cores for faster training
 - `TRAINING_N_JOBS=-1` - Parallel processing (-1 = all cores)
 - `TRAINING_N_ESTIMATORS=200` - Number of trees per model
 - `TRAINING_MAX_DEPTH=8` - Tree depth for balance between speed and accuracy
-- `RETRAIN_INTERVAL_HOURS=6` - Retrain model if older than 6 hours
+- `RETRAIN_INTERVAL_HOURS=30` - Model freshness window for the 24-hour cloud training cycle
 - `RETRAIN_CHECK_INTERVAL_HOURS=4` - How often to check for outdated models (default 4h)
 - `BLOCK_SIGNALS_IF_OUTDATED=true` - Force retrain before generating signals if models are outdated
 
 **Per-Timeframe LOOKBACK_BARS** (optimal data amount per timeframe):
 - `LOOKBACK_BARS_H1=3000` - H1: ~4 bulan data (3000 jam)
-- `LOOKBACK_BARS_H4=1500` - H4: ~8 bulan data (6000 jam)
-- `LOOKBACK_BARS_D1=750` - D1: ~3 tahun data (750 hari trading)
+- `LOOKBACK_BARS_H4=1800` - H4: ~10 bulan data
+- `LOOKBACK_BARS_D1=1500` - D1: ~6 tahun data
+- `LOOKBACK_BARS_M15=2500`
+- `LOOKBACK_BARS_M30=4000`
 
-Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting. The check runs every `RETRAIN_CHECK_INTERVAL_HOURS` hours. Training runs in background threads so the web interface remains responsive during training.
+Normal operation uses GitHub Actions cloud training every 24 hours. `RETRAIN_INTERVAL_HOURS` is a freshness window, not a local training schedule. Local training is a fallback/manual path only.
 
 ## Storage
 
@@ -606,15 +624,17 @@ Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting. Th
 - Added dashboard Automation panel and `Cloud Train` button.
 - Added API endpoints for cloud training status/start and pair-timeframe scoring.
 - Updated model freshness policy to `RETRAIN_INTERVAL_HOURS=30` and `FORCE_RETRAIN_AFTER_HOURS=72` for the 24-hour cloud training cycle.
+- Updated default daily minimum target to `$10`.
+- Added small-lot TP1 full close to prevent `$0`/breakeven trailing exits on `0.01`/`0.02` lot positions.
+- Fixed Telegram TP notification realized-profit double counting.
+- Aligned cloud backtest SL/TP and trailing simulation with live signal/trade management.
 
 ### v2.5.0 (April 13, 2026)
 - ✅ **Weekend Protection** - Block new entries near Friday close to avoid gap risk
   - H4 entries blocked after Friday 12:00 UTC (`WEEKEND_H4_CUTOFF_HOUR`)
   - H1 entries blocked after Friday 18:00 UTC (`WEEKEND_H1_CUTOFF_HOUR`)
   - Auto-close H4 positions in profit before Friday 20:00 UTC (`PRE_WEEKEND_CLOSE_H4`)
-- ✅ **Smart Breakeven (SL → TP1)** - After TP1 hit, SL moves to TP1 price instead of just entry + buffer
-  - Locks in TP1-level profit instead of just breakeven
-  - Fallback to entry + buffer if TP1 price too close to current price
+- **Smart Profit Lock** - after TP1 hit, SL locks tiered R-based profit instead of returning to breakeven
 - ✅ **Optimized TP Distribution** - Changed from 33/33/34% to 25/35/40%
   - Less volume closed at TP1, more runs to TP2/TP3 for better reward
 - ✅ **Per-Pair Lot Size** - `MT5_LOT_SIZE_XAUUSD` caps Gold/Silver lot separately
@@ -630,7 +650,7 @@ Models are retrained automatically based on `RETRAIN_INTERVAL_HOURS` setting. Th
 - ✅ **Fix Time Exit Trade History** - Time exit trades now recorded to `trade_history.json` (was only partial_closes)
 - ✅ **Fix ML 2-Class Prediction Crash** - Handle models with <3 classes using `model.classes_` mapping
 - ✅ **Fix UTF-8 BOM in trade_history.json** - All file readers now use `encoding='utf-8-sig'`
-- ✅ **Per-Timeframe Trailing Stop** - `MT5_TRAILING_STOP_PIPS_H4=40`, `MT5_TRAILING_STOP_PIPS_D1=70`
+- **R-Based Trailing Stop** - `MT5_TRAIL_PHASE1_R`, `MT5_TRAIL_PHASE2_R`, and `MT5_TRAIL_PHASE3_R` control trailing by risk multiple
 
 ### v2.4.0 (February 20, 2026)
 - ✅ **Fix Backtest SL/TP Simulation** - Perbaiki bug yang menampilkan TP/SL/Expired = 0/0/0

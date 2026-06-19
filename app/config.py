@@ -78,9 +78,9 @@ class Settings(BaseSettings):
     MAX_DAILY_LOSS_PERCENT: float = 3.0  # Stop trading after this % loss in a day
     DAILY_PROFIT_TARGET_MODE: str = "AUTO"  # AUTO = percentage of balance, FIXED = DAILY_PROFIT_TARGET_USD
     DAILY_PROFIT_TARGET_PERCENT: float = 0.5  # AUTO target as % of current balance per day
-    DAILY_PROFIT_TARGET_MIN_USD: float = 8.0  # Minimum AUTO target
+    DAILY_PROFIT_TARGET_MIN_USD: float = 10.0  # Minimum AUTO target
     DAILY_PROFIT_TARGET_MAX_USD: float = 250.0  # Maximum AUTO target; 0 disables cap
-    DAILY_PROFIT_TARGET_USD: float = 8.0  # FIXED fallback target
+    DAILY_PROFIT_TARGET_USD: float = 10.0  # FIXED fallback target
     DAILY_TARGET_ACTION: str = "PROTECT"  # PROTECT = keep trading stronger setups, STOP = stop new entries
     POST_TARGET_MIN_CONFIDENCE: float = 0.80
     POST_TARGET_RISK_MULTIPLIER: float = 0.5
@@ -326,7 +326,7 @@ def get_dynamic_daily_profit_target(account_size: float | None = None) -> float:
     """Return the active daily profit target based on account balance."""
     settings = get_settings()
     mode = str(getattr(settings, "DAILY_PROFIT_TARGET_MODE", "AUTO")).upper()
-    fixed_target = float(getattr(settings, "DAILY_PROFIT_TARGET_USD", 8.0))
+    fixed_target = float(getattr(settings, "DAILY_PROFIT_TARGET_USD", 10.0))
 
     if mode != "AUTO":
         return round(max(fixed_target, 0.0), 2)
@@ -334,7 +334,7 @@ def get_dynamic_daily_profit_target(account_size: float | None = None) -> float:
     balance = float(account_size if account_size is not None else getattr(settings, "ACCOUNT_SIZE", 0.0))
     percent = max(float(getattr(settings, "DAILY_PROFIT_TARGET_PERCENT", 0.5)), 0.0)
     target = balance * percent / 100.0
-    target = max(target, float(getattr(settings, "DAILY_PROFIT_TARGET_MIN_USD", 8.0)))
+    target = max(target, float(getattr(settings, "DAILY_PROFIT_TARGET_MIN_USD", 10.0)))
 
     max_target = float(getattr(settings, "DAILY_PROFIT_TARGET_MAX_USD", 250.0))
     if max_target > 0:

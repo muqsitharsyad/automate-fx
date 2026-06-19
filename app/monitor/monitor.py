@@ -1787,6 +1787,8 @@ class MarketMonitor:
                 pass
         try:
             import sys
+            import json
+            from collections import deque
             timeout_minutes = int(getattr(self.settings, 'CLOUD_TRAINING_TIMEOUT_MINUTES', 120))
             cmd = [
                 sys.executable,
@@ -1803,6 +1805,7 @@ class MarketMonitor:
                 stderr=asyncio.subprocess.STDOUT,
             )
 
+            output_tail = deque(maxlen=25)
             if process.stdout:
                 while True:
                     line = await process.stdout.readline()
@@ -1810,6 +1813,7 @@ class MarketMonitor:
                         break
                     text = line.decode(errors="replace").strip()
                     if text:
+                        output_tail.append(text)
                         logger.info(f"[cloud-training] {text}")
 
             return_code = await process.wait()
@@ -1829,8 +1833,24 @@ class MarketMonitor:
                 logger.error(f"Scheduled cloud training failed with exit code {return_code}")
                 if telegram_notifier._connected:
                     try:
+                        status_path = Path(__file__).resolve().parents[2] / "data" / "cloud_training_status.json"
+                        status = {}
+                        if status_path.exists():
+                            try:
+                                status = json.loads(status_path.read_text(encoding="utf-8"))
+                            except Exception:
+                                status = {}
+                        message = status.get("message") or "Cloud training process exited with an error"
+                        workflow_url = status.get("workflow_url")
+                        tail_lines = list(output_tail)[-8:]
+                        tail_text = "\n".join(tail_lines)
+                        detail = f"*Reason:* `{message[:500]}`"
+                        if workflow_url:
+                            detail += f"\n*Workflow:* {workflow_url}"
+                        if tail_text:
+                            detail += f"\n\n*Last log lines:*\n```text\n{tail_text[:1200]}\n```"
                         await telegram_notifier.send_message(
-                            f"*Cloud Training Failed*\n\nExit code: `{return_code}`"
+                            f"*Cloud Training Failed*\n\nExit code: `{return_code}`\n{detail}"
                         )
                     except Exception:
                         pass

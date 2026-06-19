@@ -2151,9 +2151,6 @@ class MT5Trader:
                             trade_info["tp1_hit"] = True
                             trade_info["tp1_profit"] = unrealized
                             trade_info["tp1_notified"] = True
-                            trade_info["realized_profit"] = (
-                                trade_info.get("realized_profit", 0) or 0
-                            ) + unrealized
                             self._save_trades()
                             logger.info(
                                 f"🎯 TP1 hit for {position.symbol} (small lot {position.volume}) → "
@@ -2197,9 +2194,6 @@ class MT5Trader:
                             trade_info["tp1_hit"] = True
                             trade_info["tp1_profit"] = unrealized
                             trade_info["tp1_notified"] = True
-                            trade_info["realized_profit"] = (
-                                trade_info.get("realized_profit", 0) or 0
-                            ) + unrealized
                             self._save_trades()
                             logger.info(
                                 f"🎯 TP1 hit for {position.symbol} (small lot {position.volume}, "
@@ -2242,9 +2236,6 @@ class MT5Trader:
                             trade_info["tp1_hit"] = True
                             trade_info["tp1_profit"] = unrealized
                             trade_info["tp1_notified"] = True
-                            trade_info["realized_profit"] = (
-                                trade_info.get("realized_profit", 0) or 0
-                            ) + unrealized
                             self._save_trades()
                             logger.info(
                                 f"🎯 TP1 hit for {position.symbol} (small lot {position.volume}, "

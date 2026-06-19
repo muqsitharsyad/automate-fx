@@ -298,11 +298,24 @@ def wait_for_workflow(owner: str, repo: str, token: str, workflow: str, ref: str
                 logger.success(f"Cloud training completed: {html_url}")
                 return True
             logger.error(f"Cloud training failed ({conclusion}): {html_url}")
+            write_status(
+                "failed",
+                f"Cloud training workflow failed: {conclusion or 'unknown'}",
+                workflow_url=html_url,
+                workflow_conclusion=conclusion,
+                workflow_run_id=selected_run.get("id"),
+            )
             return False
 
         time.sleep(30)
 
     logger.error("Timed out waiting for cloud training workflow")
+    write_status(
+        "failed",
+        "Timed out waiting for cloud training workflow",
+        timeout_minutes=timeout_minutes,
+        workflow_run_id=selected_run_id,
+    )
     return False
 
 
