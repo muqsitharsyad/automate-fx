@@ -197,7 +197,7 @@ RETRAIN_INTERVAL_HOURS=30
 FORCE_RETRAIN_AFTER_HOURS=72
 ```
 
-The daily target guard can follow balance automatically. With the default `AUTO` mode, the app uses `0.5%` of the current MT5 balance, with an `$8` minimum and `$250` maximum cap. Examples: `$1,000` balance = `$8/day`, `$5,000` balance = `$25/day`, `$10,000` balance = `$50/day`. This is a minimum target objective, not a guaranteed result. With `DAILY_TARGET_ACTION=PROTECT`, the app can keep trading after the minimum target is reached, but only accepts stronger setups and reduces risk using `POST_TARGET_RISK_MULTIPLIER`.
+The daily target guard can follow balance automatically. With the default `AUTO` mode, the app uses `0.5%` of the current MT5 balance, with a `$10` minimum and `$250` maximum cap. Examples: `$1,000` balance = `$10/day`, `$5,000` balance = `$25/day`, `$10,000` balance = `$50/day`. This is a minimum target objective, not a guaranteed result. With `DAILY_TARGET_ACTION=PROTECT`, the app can keep trading after the minimum target is reached, but only accepts stronger setups and reduces risk using `POST_TARGET_RISK_MULTIPLIER`.
 
 ## Real Account Safety Mode
 
@@ -213,7 +213,7 @@ SAFETY_MAX_DAILY_LOSS_PERCENT=1.5
 SAFETY_MIN_CONFIDENCE=0.70
 ```
 
-This keeps the app automatic but caps risk while live data is still being collected. When `SAFETY_MODE_AUTO_SCALE=true`, the caps follow the current MT5 balance: small balances trade with tighter limits, while larger balances can open more signals/positions with controlled risk. Do not disable safety mode just to force more entries; more entries only help when the model, spread, pair-timeframe score, and live performance are healthy.
+This keeps the app automatic but caps risk while live data is still being collected. When `SAFETY_MODE_AUTO_SCALE=true`, the caps follow the current MT5 balance: balances below `$200` can open up to 2 positions, while larger balances can open more signals/positions with controlled risk. Do not disable safety mode just to force more entries; more entries only help when the model, spread, pair-timeframe score, and live performance are healthy.
 
 Pair blacklist remains active to protect against combinations that recently lost money. A blacklisted pair can still be traded only when `BLACKLIST_ALLOW_HIGH_SCORE_OVERRIDE=true`, confidence is at least `BLACKLIST_OVERRIDE_MIN_CONFIDENCE`, and the pair-timeframe score is at least `BLACKLIST_OVERRIDE_MIN_PAIR_TF_SCORE`.
 
