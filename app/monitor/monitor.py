@@ -1345,11 +1345,23 @@ class MarketMonitor:
             if outdated and block_signals:
                 outdated_count = len(outdated)
                 training_count = len(training_models)
+                total_required = len(TRADING_PAIRS) * len(SIGNAL_TIMEFRAMES)
+                if (
+                    outdated_count >= total_required
+                    and getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True)
+                    and not self._cloud_training_in_progress
+                ):
+                    logger.warning(
+                        f"All {outdated_count} required models are outdated; "
+                        "triggering cloud training recovery now"
+                    )
+                    asyncio.create_task(self._cloud_training_task())
                 # Log status but continue - we'll skip outdated/training models during signal collection
                 if training_count > 0:
                     logger.info(f"⏳ {training_count} models training, {outdated_count} outdated - generating signals for valid models only")
                 elif outdated_count > 0:
-                    logger.warning(f"⚠️ {outdated_count} models outdated - generating signals for valid models only (retrain runs every {retrain_check_hours}h)")
+                    recovery = "cloud recovery triggered" if outdated_count >= total_required else f"retrain check runs every {retrain_check_hours}h"
+                    logger.warning(f"⚠️ {outdated_count} models outdated - generating signals for valid models only ({recovery})")
             
             # Collect signals for valid models only (skip outdated and training models)
             all_signals = []
@@ -2273,6 +2285,19 @@ class MarketMonitor:
         # Check for outdated models BEFORE first monitoring cycle
         from ..ml.trainer import get_outdated_models
         outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+        if outdated and getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True):
+            logger.warning(
+                f"⚠️ Found {len(outdated)} outdated models at startup; "
+                "checking GitHub latest-models release before signal generation"
+            )
+            await self._download_cloud_models_task()
+            outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+            if outdated and not self._cloud_training_in_progress:
+                logger.warning(
+                    f"⚠️ {len(outdated)} models are still outdated after cloud download; "
+                    "starting cloud training recovery in background"
+                )
+                asyncio.create_task(self._cloud_training_task())
         
         # Check for CRITICALLY outdated models (e.g., app was off for a week)
         critically_outdated = get_outdated_models(self.settings.FORCE_RETRAIN_AFTER_HOURS)
@@ -2280,19 +2305,23 @@ class MarketMonitor:
         if critically_outdated:
             # Models are too old - MUST retrain before any trading
             logger.error(f"🚨 CRITICAL: {len(critically_outdated)} models are > {self.settings.FORCE_RETRAIN_AFTER_HOURS}h old!")
-            logger.warning("⛔ Trading BLOCKED until models are retrained (market may have changed significantly)")
-            logger.info("🔄 Starting mandatory retrain...")
-            
-            # Force retrain regardless of RETRAIN_ON_STARTUP setting
-            await self._check_and_retrain_outdated_models()
-            logger.info("✅ Mandatory retrain complete, trading unlocked")
+            if getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True):
+                logger.warning("⛔ Trading BLOCKED until cloud training/download refreshes expired models")
+                if not self._cloud_training_in_progress:
+                    asyncio.create_task(self._cloud_training_task())
+            else:
+                logger.warning("⛔ Trading BLOCKED until models are retrained (market may have changed significantly)")
+                logger.info("🔄 Starting mandatory retrain...")
+                await self._check_and_retrain_outdated_models()
+                logger.info("✅ Mandatory retrain complete, trading unlocked")
             self._needs_background_retrain = False
             
         elif outdated:
             logger.warning(f"⚠️ Found {len(outdated)} outdated models at startup (> {self.settings.RETRAIN_INTERVAL_HOURS}h)")
-            
-            # Option: retrain BEFORE first monitoring (if enabled in settings)
-            if self.settings.RETRAIN_ON_STARTUP:
+            if getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True):
+                logger.info("Cloud training/download recovery is responsible for refreshing outdated models")
+                self._needs_background_retrain = False
+            elif self.settings.RETRAIN_ON_STARTUP:
                 logger.info("🔄 RETRAIN_ON_STARTUP=True, retraining before first signal...")
                 await self._check_and_retrain_outdated_models()
                 logger.info("✅ Retrain complete, proceeding with monitoring")
@@ -2338,7 +2367,7 @@ class MarketMonitor:
         )
         
         # Add signal generation job (less frequent - for new signals)
-        signal_interval = getattr(self.settings, 'SIGNAL_CHECK_INTERVAL', 300)
+        signal_interval = getattr(self.settings, 'SIGNAL_CHECK_INTERVAL', 60)
         self.scheduler.add_job(
             self._signal_monitoring_loop,
             IntervalTrigger(seconds=signal_interval),

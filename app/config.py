@@ -434,15 +434,15 @@ def get_lookback_bars(timeframe: str) -> int:
     if timeframe_upper == "M5":
         return getattr(settings, 'LOOKBACK_BARS_M5', 8000)
     elif timeframe_upper == "M15":
-        return getattr(settings, 'LOOKBACK_BARS_M15', 5000)
+        return getattr(settings, 'LOOKBACK_BARS_M15', 2500)
     elif timeframe_upper == "M30":
         return getattr(settings, 'LOOKBACK_BARS_M30', 4000)
     elif timeframe_upper == "H1":
         return getattr(settings, 'LOOKBACK_BARS_H1', 3000)
     elif timeframe_upper == "H4":
-        return getattr(settings, 'LOOKBACK_BARS_H4', 1500)
+        return getattr(settings, 'LOOKBACK_BARS_H4', 1800)
     elif timeframe_upper == "D1":
-        return getattr(settings, 'LOOKBACK_BARS_D1', 750)
+        return getattr(settings, 'LOOKBACK_BARS_D1', 1500)
     else:
         # Fallback to legacy LOOKBACK_BARS for other timeframes
         return getattr(settings, 'LOOKBACK_BARS', 1000)
