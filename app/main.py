@@ -279,19 +279,8 @@ async def get_pairs():
 
 @app.get("/api/signals")
 async def get_all_signals():
-    """Get current signals for all pairs"""
-    signals = {}
-    
-    for pair in TRADING_PAIRS:
-        try:
-            signal = signal_generator.generate_signal(pair, "H1")
-            if signal:
-                signals[pair] = signal.model_dump()
-        except Exception as e:
-            logger.error(f"Error generating signal for {pair}: {e}")
-            signals[pair] = {"error": str(e)}
-    
-    return signals
+    """Return cached dashboard signals without triggering analysis."""
+    return {k: v.model_dump() for k, v in market_monitor.get_last_signals().items()}
 
 
 @app.get("/api/signal/{pair}")
