@@ -112,6 +112,31 @@ class TestTelegramNotifier:
         assert "Total Realized:* +$4.49" in message
         assert "Total Realized:* +$8.98" not in message
 
+    @pytest.mark.asyncio
+    async def test_trade_closed_notification_includes_time_exit_reason(self):
+        from app.notifications.telegram import TelegramNotifier
+
+        notifier = TelegramNotifier()
+        notifier.send_message = AsyncMock(return_value=True)
+
+        result = await notifier.send_trade_closed_notification(
+            {
+                "pair": "NZDUSD",
+                "timeframe": "M30",
+                "side": "sell",
+                "entry_price": 0.57404,
+            },
+            close_reason="TIME_EXIT_DEFAULT",
+            profit=1.10,
+            close_price=0.57349,
+        )
+
+        assert result is True
+        message = notifier.send_message.await_args.args[0]
+        assert "TRADE CLOSED" in message
+        assert "TIME_EXIT_DEFAULT" in message
+        assert "Net Result:* +$1.10" in message
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

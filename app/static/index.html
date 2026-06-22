@@ -949,7 +949,7 @@
         document.getElementById('bt-sl-hits').textContent = data.summary.total_sl_hits || 0;
       }
 
-      const models = data.models.slice(0, 30);
+      const models = data.models;
       const tbody = document.getElementById('models-table');
 
       tbody.innerHTML = models.map(m => {

@@ -1915,6 +1915,13 @@ class MT5Trader:
                         final_profit=profit,
                         close_price=position.price_current
                     )
+
+                    await telegram_notifier.send_trade_closed_notification(
+                        self._trades[position.ticket],
+                        close_reason=close_reason,
+                        profit=profit,
+                        close_price=position.price_current,
+                    )
                 
                 logger.info(f"💰 Closed {symbol} ({tf_label}) on time exit. Profit: ${profit:.2f}")
                 
@@ -1994,6 +2001,13 @@ class MT5Trader:
                     close_reason=close_reason,
                     final_profit=profit,
                     close_price=position.price_current
+                )
+
+                await telegram_notifier.send_trade_closed_notification(
+                    self._trades[ticket],
+                    close_reason=close_reason,
+                    profit=profit,
+                    close_price=position.price_current,
                 )
             
             logger.info(f"🌅 Closed {symbol} H4 before weekend. Profit: ${profit:.2f}")
