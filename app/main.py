@@ -84,6 +84,14 @@ def sanitize_float(value, default=None):
     return value
 
 
+def ensure_signal_generation_allowed():
+    if market_monitor.get_cloud_training_status().get("in_progress"):
+        raise HTTPException(
+            status_code=409,
+            detail="Cloud training is running; signal generation is paused until refreshed models are ready",
+        )
+
+
 # Get settings for log level
 _settings = get_settings()
 
@@ -286,6 +294,7 @@ async def get_all_signals():
 @app.get("/api/signal/{pair}")
 async def get_signal(pair: str, timeframe: str = "H1"):
     """Get signal for a specific pair"""
+    ensure_signal_generation_allowed()
     pair = pair.upper().replace("/", "")
     
     if pair not in TRADING_PAIRS:
@@ -305,6 +314,7 @@ async def get_signal(pair: str, timeframe: str = "H1"):
 @app.get("/api/signal/{pair}/mtf")
 async def get_multi_timeframe_signal(pair: str):
     """Get multi-timeframe signal with confluence analysis"""
+    ensure_signal_generation_allowed()
     pair = pair.upper().replace("/", "")
     
     if pair not in TRADING_PAIRS:
@@ -318,6 +328,7 @@ async def get_multi_timeframe_signal(pair: str):
 @app.get("/api/health/{pair}")
 async def get_market_health(pair: str, timeframe: str = "H1"):
     """Get market health for a pair"""
+    ensure_signal_generation_allowed()
     pair = pair.upper().replace("/", "")
     
     if pair not in TRADING_PAIRS:
@@ -1018,6 +1029,7 @@ async def test_mt5_trade(pair: str, side: str = "buy", timeframe: str = "H1"):
     Test MT5 trading by executing current signal for a pair.
     This bypasses cooldown to test if MT5 trading works.
     """
+    ensure_signal_generation_allowed()
     from .trading import mt5_trader
     
     settings = get_settings()
