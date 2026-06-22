@@ -361,7 +361,7 @@ def get_balance_scaled_safety_limits(account_size: float | None = None) -> dict:
 
     balance = float(account_size if account_size is not None else getattr(settings, "ACCOUNT_SIZE", 0.0))
     if balance < 200:
-        limits = (0.003, 2, 3, 1.0, 0.70)
+        limits = (0.003, 2, 4, 1.0, 0.70)
     elif balance < 500:
         limits = (0.005, 2, 5, 1.5, 0.70)
     elif balance < 1000:
