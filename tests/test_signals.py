@@ -205,5 +205,20 @@ async def test_signal_loop_skips_while_cloud_training_is_running(monkeypatch):
     assert called is False
 
 
+def test_weekend_protection_blocks_intraday_friday_cutoff(monkeypatch):
+    import app.monitor.monitor as monitor_module
+
+    class FridayAfterCutoff(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 6, 19, 18, 0, 0, tzinfo=tz)
+
+    monitor = MarketMonitor()
+    monkeypatch.setattr(monitor_module, "datetime", FridayAfterCutoff)
+
+    assert monitor._check_weekend_entry_allowed("M30") is False
+    assert monitor._check_weekend_entry_allowed("D1") is True
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

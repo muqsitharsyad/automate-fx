@@ -181,10 +181,15 @@ def upload_release_asset(owner: str, repo: str, token: str, zip_path: Path) -> N
     logger.success(f"Uploaded {ASSET_NAME} to GitHub release {RELEASE_TAG}")
 
 
-def sync_file_to_github(owner: str, repo: str, token: str, ref: str, relative_path: str) -> None:
+def sync_file_to_github(owner: str, repo: str, token: str, ref: str, relative_path: str) -> bool:
     local_path = ROOT_DIR / relative_path
     if not local_path.exists():
-        raise FileNotFoundError(f"Required cloud file not found: {relative_path}")
+        logger.warning(
+            "Cloud sync skipped missing local file: {}. "
+            "Using the version already committed in GitHub, if present.",
+            relative_path,
+        )
+        return False
 
     api_path = relative_path.replace("\\", "/")
     url = f"https://api.github.com/repos/{owner}/{repo}/contents/{api_path}"
@@ -215,13 +220,25 @@ def sync_file_to_github(owner: str, repo: str, token: str, ref: str, relative_pa
         raise RuntimeError(f"Failed to sync {relative_path}: {put_response.status_code} {put_response.text}{hint}")
 
     logger.info(f"Synced cloud file to GitHub: {relative_path}")
+    return True
 
 
 def sync_cloud_pipeline_files(owner: str, repo: str, token: str, ref: str) -> None:
     logger.info("Syncing required cloud training files to GitHub...")
+    synced = 0
+    skipped = 0
     for relative_path in REMOTE_SYNC_FILES:
-        sync_file_to_github(owner, repo, token, ref, relative_path)
-    logger.success("Cloud training files are synced to GitHub")
+        if sync_file_to_github(owner, repo, token, ref, relative_path):
+            synced += 1
+        else:
+            skipped += 1
+    if skipped:
+        logger.warning(
+            "Cloud training sync completed with {} missing local file(s); "
+            "GitHub will use committed versions for skipped files.",
+            skipped,
+        )
+    logger.success(f"Cloud training files sync complete: {synced} synced, {skipped} skipped")
 
 
 def dispatch_training_workflow(owner: str, repo: str, token: str, ref: str, workflow: str) -> None:

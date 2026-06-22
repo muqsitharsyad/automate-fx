@@ -902,7 +902,7 @@ class MarketMonitor:
     def _check_weekend_entry_allowed(self, timeframe: str) -> bool:
         """Check if new entries are allowed based on weekend proximity
         
-        Blocks H4/H1 entries on Friday afternoon to avoid weekend gap risk.
+        Blocks H4 and intraday entries on Friday afternoon to avoid weekend gap risk.
         D1 signals are allowed since they have wider SL to absorb gaps.
         
         Returns True if entry is allowed, False if blocked.
@@ -929,10 +929,10 @@ class MarketMonitor:
                 logger.info(f"🌅 Friday {hour}:00 UTC >= H4 cutoff ({cutoff}:00) - blocking H4 entry")
                 return False
         
-        if timeframe == 'H1':
+        if timeframe in ('M15', 'M30', 'H1'):
             cutoff = getattr(self.settings, 'WEEKEND_H1_CUTOFF_HOUR', 18)
             if hour >= cutoff:
-                logger.info(f"🌅 Friday {hour}:00 UTC >= H1 cutoff ({cutoff}:00) - blocking H1 entry")
+                logger.info(f"🌅 Friday {hour}:00 UTC >= intraday cutoff ({cutoff}:00) - blocking {timeframe} entry")
                 return False
         
         return True
