@@ -10,6 +10,7 @@
 - **Signal safeguards:** pair-timeframe scoring blocks weak combinations, model promotion prevents worse cloud models from overwriting better local models, and the daily target guard treats `$10` as the default minimum target while still allowing stronger post-target entries in `PROTECT` mode.
 - **Trade management:** small lots below `0.03` close fully at TP1 to avoid BE/$0 exits; larger lots use TP partials again automatically.
 - **Dashboard monitoring:** the dashboard includes an `Automation` panel and a `Cloud Train` button for manual cloud training.
+- **AI Supervisor:** optional LLM-based review layer that checks auto-tuner decisions every 6 hours (rate-limited 4 calls/day). Sends Telegram notifications with reasoning. Auto-applies safe setting overrides when confidence ≥ 70%. Requires OpenAI-compatible API endpoint (`AI_SUPERVISOR_API_URL`). Enabled by setting `ENABLE_AI_SUPERVISOR=true` in `.env`. All decisions logged to `history/ai_supervisor_log.json`.
 - **Secret handling:** `.env` is ignored by git and must not be committed. Keep GitHub tokens, Telegram tokens, and MT5 credentials only in `.env`.
 - **Broker-aligned data:** live signals use MT5 data by default. yfinance fallback is disabled unless `ENABLE_YFINANCE_FALLBACK=true`.
 
@@ -36,6 +37,7 @@ For unattended deployment on another Windows PC, read [docs/OPERATIONS.md](docs/
 - 🔄 **Timeframe Auto-Evaluation** - Disabled timeframes auto re-enable when performance criteria are met
 - 🎯 **Smart Profit Lock** - after TP1 hit, SL locks tiered R-based profit instead of returning to breakeven
 - 💰 **Per-Pair Lot Size** - Separate lot cap for volatile pairs (XAUUSD)
+- 🤖 **AI Supervisor** - LLM sanity check auto-tuner decisions, auto-apply safe overrides, Telegram review notifications (every 6h, max 4 calls/day)
 
 ## Supported Pairs
 
@@ -238,6 +240,11 @@ Pair blacklist remains active to protect against combinations that recently lost
 | POST   | `/api/monitor/stop`             | Stop monitoring                        |
 | GET    | `/api/models/reliability-summary` | Model reliability with realistic WR  |
 | GET    | `/api/mt5/status`               | MT5 connection and positions           |
+| POST   | `/api/auto-tune/run`             | Trigger auto-tuner cycle               |
+| GET    | `/api/auto-tune/current`         | Current auto-tuned settings            |
+| GET    | `/api/auto-tune/log`             | Auto-tuner history                     |
+| POST   | `/api/ai-supervisor/run`         | Trigger AI Supervisor review           |
+| GET    | `/api/ai-supervisor/log`         | AI Supervisor history                  |
 
 ## Architecture
 

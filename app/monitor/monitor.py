@@ -2046,6 +2046,27 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Auto-tuner cycle failed: {e}", exc_info=True)
 
+    async def _run_ai_supervisor(self):
+        """Run the AI supervisor: LLM sanity check on auto-tuner decisions.
+
+        Runs 30 min after auto-tuner (every 6 hours). Calls external LLM API
+        to review current state and suggest/apply setting overrides.
+        Fail-safe: if LLM API down or disabled, silently skipped.
+        """
+        try:
+            from ..ai_supervisor import run_ai_supervisor
+
+            snapshot = await run_ai_supervisor()
+            verdict = snapshot.get("verdict", snapshot.get("skipped", "?"))
+            if snapshot.get("skipped"):
+                logger.debug(f"[ai_supervisor] Skipped: {verdict}")
+            elif snapshot.get("auto_applied"):
+                logger.info(f"🤖 AI Supervisor applied overrides (verdict={verdict})")
+            else:
+                logger.info(f"🤖 AI Supervisor review complete (verdict={verdict})")
+        except Exception as e:
+            logger.error(f"AI Supervisor cycle failed: {e}", exc_info=True)
+
     async def _evaluate_pair_blacklist(self):
         """Periodically evaluate pair performance and update blacklist.
 
@@ -2488,6 +2509,20 @@ class MarketMonitor:
             coalesce=True,
             misfire_grace_time=600
         )
+
+        # Add AI Supervisor job - LLM sanity check 30 min after auto-tuner
+        if getattr(self.settings, 'ENABLE_AI_SUPERVISOR', False):
+            self.scheduler.add_job(
+                self._run_ai_supervisor,
+                IntervalTrigger(hours=6),
+                id='ai_supervisor',
+                name='AI Supervisor (LLM review)',
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=600
+            )
+            logger.info("🤖 AI Supervisor scheduled every 6h")
 
         # Add pair blacklist evaluation job - re-evaluate every 6 hours
         # Auto-disable consistently losing pairs and auto-recover when they improve

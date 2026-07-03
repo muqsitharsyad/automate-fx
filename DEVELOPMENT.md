@@ -6,11 +6,12 @@
 
 ```
 automate_analysis_forex/
-├── app/
-│   ├── __init__.py
-│   ├── main.py              # FastAPI application entry point
-│   ├── config.py            # Configuration and settings
-│   ├── schemas.py           # Pydantic models
+│   ├── app/
+│   │   ├── __init__.py
+│   │   ├── main.py              # FastAPI application entry point
+│   │   ├── config.py            # Configuration and settings
+│   │   ├── schemas.py           # Pydantic models
+│   │   ├── ai_supervisor.py     # LLM sanity check for auto-tuner (AI Supervisor)
 │   ├── data/
 │   │   ├── __init__.py
 │   │   └── fetcher.py       # Market data fetcher (yfinance)

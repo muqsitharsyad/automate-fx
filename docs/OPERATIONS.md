@@ -39,7 +39,48 @@ Then copy `.env.example` to `.env` and fill secrets:
 
 Do not commit `.env`.
 
-If moving the app to another PC by copy-paste, include hidden folders such as `.github`.
+## AI Supervisor (Optional)
+
+The AI Supervisor is a LLM-based review layer that scrutinises auto-tuner decisions every 6 hours. It uses an OpenAI-compatible API (OpenRouter, OpenAI, local LM, etc.) to analyse current bot state and suggest setting adjustments.
+
+### Prerequisites
+- An OpenAI-compatible API endpoint (OpenRouter, OpenAI, local LLM serving OpenAI API)
+- The API model must support structured JSON output (response_format)
+
+### Setup
+
+Add to `.env`:
+
+```env
+ENABLE_AI_SUPERVISOR=true
+AI_SUPERVISOR_API_URL=http://host.docker.internal:20128/v1
+AI_SUPERVISOR_API_KEY=sk-or-v1-...
+AI_SUPERVISOR_MODEL=openai/gpt-4o-mini
+```
+
+### Behaviour
+- Runs every 6 hours, 30 min after auto-tuner (to review fresh state)
+- Max 4 calls/day to control cost
+- Sends Telegram notification with reasoning after each review
+- Auto-applies safe overrides when LLM confidence ≥ 70% and verdict is OVERRIDE
+- All decisions logged to `history/ai_supervisor_log.json`
+- Fail-safe: if LLM API is unreachable, cycle is silently skipped
+- Only whitelisted settings can be overridden (see `ALLOWED_OVERRIDES` in `app/ai_supervisor.py`)
+
+### Manual Trigger
+
+```bash
+curl -X POST https://your-ngrok-url/api/ai-supervisor/run
+curl -X POST http://localhost:8000/api/ai-supervisor/run   # local
+```
+
+### View History
+
+```text
+GET /api/ai-supervisor/log?limit=10
+```
+
+## If moving the app to another PC
 The workflow file `.github/workflows/auto_train.yml` is part of the cloud training pipeline.
 The current app can skip missing local sync files and use the committed GitHub version, but a complete copy or GitHub ZIP/clone is still the safest transfer method.
 

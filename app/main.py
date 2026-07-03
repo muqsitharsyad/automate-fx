@@ -787,6 +787,23 @@ async def get_current_tuned_settings():
     return {"current": current}
 
 
+# ============== AI Supervisor Endpoints ==============
+
+@app.post("/api/ai-supervisor/run")
+async def run_ai_supervisor_endpoint():
+    """Manually trigger an AI supervisor review cycle."""
+    from .ai_supervisor import run_ai_supervisor
+    snapshot = await run_ai_supervisor()
+    return {"message": "AI Supervisor cycle complete", "snapshot": snapshot}
+
+
+@app.get("/api/ai-supervisor/log")
+async def get_ai_supervisor_log(limit: int = 10):
+    """Return the last N AI supervisor review snapshots."""
+    from .ai_supervisor import get_last_supervisor_log
+    return {"entries": get_last_supervisor_log(limit=limit)}
+
+
 # ============== Monitor Endpoints ==============
 
 @app.post("/api/monitor/start")
