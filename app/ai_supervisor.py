@@ -251,7 +251,14 @@ async def _call_llm(messages: List[Dict[str, str]], settings: Settings) -> Optio
                 timeout=aiohttp.ClientTimeout(total=60),
                 ssl=_ssl_ctx(),
             ) as resp:
-                data = await resp.json()
+                raw = await resp.text()
+                # Some proxies append streaming end marker — strip it
+                if "data: [DONE]" in raw:
+                    raw = raw.split("data:")[0].strip()
+                if not raw:
+                    logger.error("[ai_supervisor] Empty response body")
+                    return None
+                data = json.loads(raw)
                 if resp.status != 200:
                     logger.error(f"[ai_supervisor] LLM API {resp.status}: {data}")
                     return None
