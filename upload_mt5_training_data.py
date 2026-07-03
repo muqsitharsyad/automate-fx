@@ -4,13 +4,13 @@ import io
 import json
 import os
 import shutil
-import subprocess
 import sys
+import subprocess
 import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+
 import requests
 from loguru import logger
 
@@ -181,11 +181,10 @@ def upload_release_asset(owner: str, repo: str, token: str, zip_path: Path) -> N
     logger.success(f"Uploaded {ASSET_NAME} to GitHub release {RELEASE_TAG}")
 
 
-def sync_file_to_github(owner: str, repo: str, token: str, ref: str, relative_path: str) -> Optional[bool]:
+def sync_file_to_github(owner: str, repo: str, token: str, ref: str, relative_path: str) -> None:
     local_path = ROOT_DIR / relative_path
     if not local_path.exists():
-        logger.debug(f"Cloud pipeline file not found locally: {relative_path} — skipping sync")
-        return False
+        raise FileNotFoundError(f"Required cloud file not found: {relative_path}")
 
     api_path = relative_path.replace("\\", "/")
     url = f"https://api.github.com/repos/{owner}/{repo}/contents/{api_path}"
