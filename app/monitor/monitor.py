@@ -59,7 +59,6 @@ class MarketMonitor:
         self._weekend_skipped_retrain = False  # Flag: retrain skipped during weekend
         self._was_market_closed = False  # Track market state for transition detection
         self._cloud_training_in_progress = False
-        self._ai_connected = False
         self._signal_executor: Optional[ThreadPoolExecutor] = None
         
         # Consecutive loss tracking
@@ -2047,27 +2046,6 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Auto-tuner cycle failed: {e}", exc_info=True)
 
-    async def _run_ai_supervisor(self):
-        """Run the AI supervisor: LLM sanity check on auto-tuner decisions.
-
-        Runs 30 min after auto-tuner (every 6 hours). Calls external LLM API
-        to review current state and suggest/apply setting overrides.
-        Fail-safe: if LLM API down or disabled, silently skipped.
-        """
-        try:
-            from ..ai_supervisor import run_ai_supervisor
-
-            snapshot = await run_ai_supervisor()
-            verdict = snapshot.get("verdict", snapshot.get("skipped", "?"))
-            if snapshot.get("skipped"):
-                logger.debug(f"[ai_supervisor] Skipped: {verdict}")
-            elif snapshot.get("auto_applied"):
-                logger.info(f"🤖 AI Supervisor applied overrides (verdict={verdict})")
-            else:
-                logger.info(f"🤖 AI Supervisor review complete (verdict={verdict})")
-        except Exception as e:
-            logger.error(f"AI Supervisor cycle failed: {e}", exc_info=True)
-
     async def _evaluate_pair_blacklist(self):
         """Periodically evaluate pair performance and update blacklist.
 
@@ -2310,18 +2288,6 @@ class MarketMonitor:
         # Send startup message
         if telegram_notifier._connected:
             await telegram_notifier.send_startup_message()
-
-        # Test AI Supervisor connection (non-blocking - won't fail startup)
-        try:
-            from ..ai_supervisor import test_connection
-            self._ai_connected = await asyncio.wait_for(
-                test_connection(self.settings), timeout=20
-            )
-        except asyncio.TimeoutError:
-            logger.warning("⚠️ AI Supervisor connection timed out")
-        except Exception as e:
-            logger.warning(f"⚠️ AI Supervisor connection failed: {e}")
-        logger.info(f"{'🤖' if self._ai_connected else '⚪'} AI Supervisor: {'connected' if self._ai_connected else 'not available'}")
         
         # Initialize MT5 if auto-trading is enabled
         if self.settings.MT5_AUTO_TRADE:
@@ -2522,20 +2488,6 @@ class MarketMonitor:
             coalesce=True,
             misfire_grace_time=600
         )
-
-        # Add AI Supervisor job - LLM sanity check 30 min after auto-tuner
-        if getattr(self.settings, 'ENABLE_AI_SUPERVISOR', False):
-            self.scheduler.add_job(
-                self._run_ai_supervisor,
-                IntervalTrigger(hours=6),
-                id='ai_supervisor',
-                name='AI Supervisor (LLM review)',
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True,
-                misfire_grace_time=600
-            )
-            logger.info("🤖 AI Supervisor scheduled every 6h")
 
         # Add pair blacklist evaluation job - re-evaluate every 6 hours
         # Auto-disable consistently losing pairs and auto-recover when they improve
