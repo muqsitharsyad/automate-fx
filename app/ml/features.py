@@ -351,6 +351,32 @@ def _get_label_sl_tp_params(pair: str = None, timeframe: str = None) -> Dict:
     return {'atr_mult': atr_mult, 'tp1_r': tp1_r}
 
 
+def _get_spread_cost(pair: str = None) -> float:
+    """Get spread cost in price units for the pair.
+    
+    Returns spread as a price distance (not pips) so it can be directly
+    subtracted from TP distance / added to SL distance during labeling.
+    This prevents the model from learning "profitable" trades that would
+    actually lose money after spread.
+    """
+    from app.config import get_settings
+    settings = get_settings()
+    
+    p = (pair or "").upper()
+    if "XAU" in p:
+        spread_pips = getattr(settings, 'BACKTEST_SPREAD_PIPS_GOLD', 3.5)
+        pip_size = 0.1  # Gold: 1 pip = $0.10
+    elif "JPY" in p:
+        spread_pips = getattr(settings, 'BACKTEST_SPREAD_PIPS_JPY', 1.8)
+        pip_size = 0.01
+    else:
+        spread_pips = getattr(settings, 'BACKTEST_SPREAD_PIPS_DEFAULT', 1.5)
+        pip_size = 0.0001
+    
+    slippage_pips = getattr(settings, 'BACKTEST_SLIPPAGE_PIPS', 0.5)
+    return (spread_pips + slippage_pips) * pip_size
+
+
 def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001, 
                   use_trend_labels: bool = True, pair: str = None, 
                   timeframe: str = None) -> pd.Series:
@@ -360,6 +386,8 @@ def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
     Enhanced with trend-following labels:
     - Instead of just future return, considers trend continuation
     - Uses SL/TP-like logic matching LIVE TRADING parameters per pair/timeframe
+    - SPREAD-AWARE: subtracts spread+slippage cost from TP, adds to SL
+      so only trades that are profitable AFTER costs get labeled as signals
     
     Args:
         df: DataFrame with OHLCV data
@@ -376,20 +404,27 @@ def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
     high = df['high']
     low = df['low']
     
+    # Get spread cost in price units
+    spread_cost = _get_spread_cost(pair)
+    
     if not use_trend_labels:
-        # Original simple label creation
+        # Original simple label creation — now spread-aware
         future_close = close.shift(-n_bars)
-        returns = (future_close - close) / close
+        # Subtract spread cost from absolute returns before labeling
+        raw_returns = (future_close - close)
+        # LONG profit reduced by spread, SHORT profit reduced by spread
+        net_long_return = (raw_returns - spread_cost) / close
+        net_short_return = (-raw_returns - spread_cost) / close
         
         labels = pd.Series(0, index=df.index)
-        labels[returns > threshold] = 1
-        labels[returns < -threshold] = -1
+        labels[net_long_return > threshold] = 1
+        labels[net_short_return > threshold] = -1
         return labels
     
-    # ========== ENHANCED TREND-FOLLOWING LABELS ==========
-    # Instead of just looking at close price after n_bars,
-    # we simulate: did price hit TP before SL within n_bars?
-    # SL/TP now matches LIVE trading parameters per pair/timeframe/strategy!
+    # ========== SPREAD-AWARE TREND-FOLLOWING LABELS ==========
+    # Simulate: did price hit TP before SL within n_bars?
+    # SL/TP matches LIVE trading parameters per pair/timeframe/strategy
+    # Spread+slippage cost shrinks TP and widens effective SL
     
     labels = pd.Series(0, index=df.index)
     
@@ -407,19 +442,29 @@ def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
         entry = close.iloc[i]
         current_atr = atr.iloc[i] if not pd.isna(atr.iloc[i]) else entry * 0.001
         
-        # Dynamic SL/TP based on ATR — NOW MATCHES LIVE TRADING!
-        # SL = ATR × atr_mult (same multiplier as generator.py)
-        # TP = SL × tp1_r (TP1 R-multiple from live strategy)
+        # Dynamic SL/TP based on ATR — MATCHES LIVE TRADING
         sl_distance = current_atr * atr_mult
-        tp_distance = sl_distance * tp1_r  # TP1 target matching live trading
+        tp_distance = sl_distance * tp1_r
+        
+        # SPREAD-AWARE: spread eats into profit and makes SL effectively closer.
+        # For LONG: entry at ask (higher), exit at bid (lower).
+        # Net effect: TP needs EXTRA spread distance to net profit; SL triggers
+        # sooner because entry already lost the spread.
+        # So TP is FARTHER (harder to hit), SL is CLOSER (easier to hit).
+        effective_tp = tp_distance + spread_cost  # FARTHER — need extra move to profit after spread
+        effective_sl = sl_distance - spread_cost  # CLOSER — already paid spread, less move needed to lose
+        
+        # Skip if trade is fundamentally unviable after spread
+        if effective_tp <= 0 or effective_sl <= 0:
+            continue
         
         # For LONG: check if high hits TP before low hits SL
-        long_tp = entry + tp_distance
-        long_sl = entry - sl_distance
+        long_tp = entry + effective_tp
+        long_sl = entry - effective_sl
         
         # For SHORT: check if low hits TP before high hits SL
-        short_tp = entry - tp_distance
-        short_sl = entry + sl_distance
+        short_tp = entry - effective_tp
+        short_sl = entry + effective_sl
         
         long_hit_tp = False
         long_hit_sl = False
@@ -445,20 +490,22 @@ def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
                 elif future_low <= short_tp:
                     short_hit_tp = True
         
-        # Determine label based on which setup would have worked
+        # Determine label based on which setup would have worked AFTER COSTS
         if long_hit_tp and not long_hit_sl:
-            labels.iloc[i] = 1  # LONG would have worked
+            labels.iloc[i] = 1  # LONG would have profited after spread
         elif short_hit_tp and not short_hit_sl:
-            labels.iloc[i] = -1  # SHORT would have worked
+            labels.iloc[i] = -1  # SHORT would have profited after spread
         else:
-            # Both or neither worked - use simple return as tiebreaker
+            # Both or neither worked - use spread-adjusted return as tiebreaker
             if i + n_bars < len(close):
                 future_return = (close.iloc[i + n_bars] - entry) / entry
-                if future_return > threshold:
-                    labels.iloc[i] = 1
-                elif future_return < -threshold:
-                    labels.iloc[i] = -1
-                # else: stays 0 (neutral)
+                net_return = abs(future_return) - (spread_cost / entry)
+                if net_return > threshold:
+                    if future_return > 0:
+                        labels.iloc[i] = 1
+                    else:
+                        labels.iloc[i] = -1
+                # else: stays 0 (neutral) — not enough profit after spread
     
     return labels
 

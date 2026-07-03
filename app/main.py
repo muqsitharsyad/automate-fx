@@ -828,7 +828,7 @@ async def get_ai_supervisor_status():
         "connected": market_monitor._ai_connected,
         "last_review": last.get("timestamp") if last else None,
         "last_verdict": last.get("verdict") if last else None,
-        "last_changes": len(last.get("applied", {})) if last else 0,
+        "last_changes": len(last.get("applied_changes", {})) if last else 0,
         "total_reviews": len(log),
         "api_url": s.AI_SUPERVISOR_API_URL or None,
         "model": s.AI_SUPERVISOR_MODEL or None,

@@ -8,6 +8,7 @@
 - **Active universe:** 20 instruments across major FX, selected liquid crosses, Gold, and Silver.
 - **Active timeframes:** `M15`, `M30`, `H1`, `H4`, and `D1`.
 - **Signal safeguards:** pair-timeframe scoring blocks weak combinations, model promotion prevents worse cloud models from overwriting better local models, and the daily target guard treats `$10` as the default minimum target while still allowing stronger post-target entries in `PROTECT` mode.
+- **Signal Postmortem:** every closed trade is auto-analyzed for win/loss patterns, R-multiple, duration, TP/SL behavior, and common issues (fast SL, spread/spike, TP1 then loss). Insights feed into AI Supervisor for smarter future entries.
 - **Trade management:** small lots below `0.03` close fully at TP1 to avoid BE/$0 exits; larger lots use TP partials again automatically.
 - **Dashboard monitoring:** the dashboard includes an `Automation` panel and a `Cloud Train` button for manual cloud training.
 - **AI Supervisor:** optional LLM-based review layer that checks auto-tuner decisions every 6 hours (rate-limited 4 calls/day). Sends Telegram notifications with reasoning. Auto-applies safe setting overrides when confidence ≥ 70%. Requires OpenAI-compatible API endpoint (`AI_SUPERVISOR_API_URL`). Enabled by setting `ENABLE_AI_SUPERVISOR=true` in `.env`. All decisions logged to `history/ai_supervisor_log.json`.
@@ -38,6 +39,9 @@ For unattended deployment on another Windows PC, read [docs/OPERATIONS.md](docs/
 - 🎯 **Smart Profit Lock** - after TP1 hit, SL locks tiered R-based profit instead of returning to breakeven
 - 💰 **Per-Pair Lot Size** - Separate lot cap for volatile pairs (XAUUSD)
 - 🤖 **AI Supervisor** - LLM sanity check auto-tuner decisions, auto-apply safe overrides, Telegram review notifications (every 6h, max 4 calls/day)
+- 🔬 **Spread-Aware Labels** - Training labels account for real spread cost, preventing the model from learning signals that lose money after spread
+- 🎛️ **Optuna Auto-Tuning** - Per pair+timeframe hyperparameter optimization (XGBoost/LightGBM/CatBoost) with automatic fallback if Optuna is not installed
+- 📊 **Signal Postmortem** - Auto-analyzes every closed trade (win/loss pattern, R-multiple, duration, TP/SL behavior, issue detection) and feeds insights to AI Supervisor for smarter future entries
 
 ## Supported Pairs
 

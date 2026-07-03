@@ -2046,6 +2046,49 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Auto-tuner cycle failed: {e}", exc_info=True)
 
+    async def _run_ai_supervisor(self):
+        """Run the AI supervisor: LLM sanity check on auto-tuner decisions.
+
+        Runs 30 min after auto-tuner (every 6 hours). Calls external LLM API
+        to review current state and suggest/apply setting overrides.
+        Fail-safe: if LLM API down or disabled, silently skipped.
+        """
+        try:
+            from ..ai_supervisor import run_ai_supervisor
+
+            snapshot = await run_ai_supervisor()
+            verdict = snapshot.get("verdict", snapshot.get("skipped", "?"))
+            if snapshot.get("skipped"):
+                logger.debug(f"[ai_supervisor] Skipped: {verdict}")
+            elif snapshot.get("auto_applied"):
+                logger.info(f"🤖 AI Supervisor applied overrides (verdict={verdict})")
+            else:
+                logger.info(f"🤖 AI Supervisor review complete (verdict={verdict})")
+        except Exception as e:
+            logger.error(f"AI Supervisor cycle failed: {e}", exc_info=True)
+
+    async def _run_signal_postmortem(self):
+        """Run signal postmortem analysis on un-reviewed closed trades.
+        
+        Scheduled every 4 hours. Analyzes new closed trades, logs insights,
+        and feeds summary to AI Supervisor for smarter decisions.
+        """
+        try:
+            from .signal_postmortem import run_postmortem
+            result = run_postmortem(lookback_days=7)
+            n = result.get("total_analyzed", 0)
+            if n > 0:
+                summary = result.get("summary", {})
+                logger.info(
+                    f"📊 Postmortem: {n} trades analyzed | "
+                    f"WR={summary.get('win_rate', 0)}% | "
+                    f"Avg R={summary.get('avg_r', 0):.2f} | "
+                    f"P&L=${summary.get('total_profit_usd', 0):.2f}"
+                )
+            else:
+                logger.debug("[postmortem] No new trades to analyze")
+        except Exception as e:
+            logger.error(f"Signal postmortem failed: {e}", exc_info=True)
     async def _evaluate_pair_blacklist(self):
         """Periodically evaluate pair performance and update blacklist.
 
@@ -2489,7 +2532,33 @@ class MarketMonitor:
             misfire_grace_time=600
         )
 
-        # Add pair blacklist evaluation job - re-evaluate every 6 hours
+        # Add AI Supervisor job - LLM sanity check 30 min after auto-tuner
+        if getattr(self.settings, 'ENABLE_AI_SUPERVISOR', False):
+            self.scheduler.add_job(
+                self._run_ai_supervisor,
+                IntervalTrigger(hours=6),
+                id='ai_supervisor',
+                name='AI Supervisor (LLM review)',
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=600
+            )
+            logger.info("🤖 AI Supervisor scheduled every 6h")
+
+        # Add Signal Postmortem job - analyze closed trades every 4 hours
+        self.scheduler.add_job(
+            self._run_signal_postmortem,
+            IntervalTrigger(hours=4),
+            id='signal_postmortem',
+            name='Signal Postmortem Analysis',
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=600
+        )
+        logger.info("📊 Signal Postmortem scheduled every 4h")
+
         # Auto-disable consistently losing pairs and auto-recover when they improve
         if getattr(self.settings, 'ENABLE_PAIR_BLACKLIST', True):
             blacklist_hours = getattr(self.settings, 'BLACKLIST_COOLDOWN_HOURS', 24)

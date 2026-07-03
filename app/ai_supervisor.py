@@ -22,6 +22,7 @@ Design:
 from __future__ import annotations
 
 import json
+import re
 import ssl
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -66,12 +67,63 @@ ALLOWED_OVERRIDES = {
 
 # Cost/rate control
 MAX_CALLS_PER_DAY = 4
-DEFAULT_MODEL = "gpt-4o-mini"
+DEFAULT_MODEL = "cx/gpt-5.4-mini"
+
+
+def _extract_json(text: str) -> str:
+    """Extract JSON object from response text that may have streaming markers.
+
+    Handles:
+    - data: [DONE] appended to JSON body
+    - Multiple data: lines before/after JSON
+    - JSON wrapped in markdown ```json ```
+    - Whitespace padding
+    """
+    t = text.strip()
+    if not t:
+        return ""
+
+    # Strip data:... lines that some streaming proxies append
+    lines = t.split("\n")
+    clean = "\n".join(ln for ln in lines if not ln.strip().startswith("data:")).strip()
+
+    # Strip ```json / ``` markdown fences
+    clean = re.sub(r'^```(?:json)?\s*\n?', '', clean)
+    clean = re.sub(r'\n?```\s*$', '', clean)
+    clean = clean.strip()
+
+    # Find outermost {...} or [...] pair
+    for bracket, endbracket in [("{", "}"), ("[", "]")]:
+        start = clean.find(bracket)
+        if start == -1:
+            continue
+        # Find matching closing bracket
+        depth = 0
+        for i in range(start, len(clean)):
+            if clean[i] == bracket:
+                depth += 1
+            elif clean[i] == endbracket:
+                depth -= 1
+                if depth == 0:
+                    return clean[start:i+1]
+    # Fallback: try first { to last } (most common case)
+    start = clean.find("{")
+    end = clean.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return clean[start:end+1]
+    # Array case
+    start = clean.find("[")
+    end = clean.rfind("]")
+    if start != -1 and end != -1 and end > start:
+        return clean[start:end+1]
+
+    return clean
 
 
 async def test_connection(settings: Settings | None = None) -> bool:
     """Ping LLM API to verify AI Supervisor can connect.
-    Returns True if API responds with valid content."""
+    Returns True if API responds with HTTP 200 + valid JSON structure.
+    """
     if settings is None:
         settings = get_settings()
     api_url = getattr(settings, "AI_SUPERVISOR_API_URL", "").strip()
@@ -82,7 +134,7 @@ async def test_connection(settings: Settings | None = None) -> bool:
         return False
     if not api_url.endswith("/chat/completions"):
         api_url = api_url.rstrip("/") + "/chat/completions"
-    payload = {"model": model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 5}
+    payload = {"model": model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 5, "stream": False}
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -90,10 +142,13 @@ async def test_connection(settings: Settings | None = None) -> bool:
         async with aiohttp.ClientSession() as session:
             async with session.post(api_url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 raw = await resp.text()
-                if "data: [DONE]" in raw:
-                    raw = raw.split("data:")[0].strip()
-                data = json.loads(raw) if raw else {}
-                ok = resp.status == 200 and data.get("choices", [{}])[0].get("message", {}).get("content", "")
+                body = _extract_json(raw) if raw.strip() else ""
+                if not body:
+                    logger.warning(f"[ai_supervisor] Empty response (HTTP {resp.status})")
+                    return False
+                data = json.loads(body)
+                # Connection OK if HTTP 200 + valid choices structure (content can be empty for reasoning models)
+                ok = bool(resp.status == 200 and data.get("choices"))
                 if ok:
                     logger.info("[ai_supervisor] Connection test OK")
                 else:
@@ -176,6 +231,14 @@ def _build_context(settings: Settings) -> Dict[str, Any]:
     tune_log = get_last_tune_log(limit=1)
     last_tune = tune_log[-1] if tune_log else {}
 
+    # Get postmortem insights (if available)
+    postmortem_summary = {}
+    try:
+        from .monitor.signal_postmortem import get_postmortem_summary
+        postmortem_summary = get_postmortem_summary(lookback_days=30)
+    except Exception as e:
+        logger.debug(f"[ai_supervisor] Postmortem not available: {e}")
+
     current_settings = {
         k: getattr(settings, k, None) for k in ALLOWED_OVERRIDES
     }
@@ -190,6 +253,7 @@ def _build_context(settings: Settings) -> Dict[str, Any]:
         "tf_stats_30d": tf_stats,
         "pair_stats_30d": pair_stats,
         "recent_20_trades": recent_summary,
+        "postmortem_insights": postmortem_summary,
         "last_auto_tune": {
             "timestamp": last_tune.get("timestamp"),
             "applied_changes": last_tune.get("applied_changes", {}),
@@ -211,21 +275,14 @@ Rules:
 4. Never override RISK_PER_TRADE upward — only downward when clear evidence of loss.
 5. If sample size < 10, output verdict "OK" with empty overrides.
 
-Output STRICT JSON only:
-{
-  "verdict": "OK" | "WARN" | "OVERRIDE",
-  "confidence": 0.0-1.0,
-  "reasoning": "1-2 sentence explanation",
-  "insights": ["key observation 1", "key observation 2"],
-  "overrides": {"SETTING_NAME": value},
-  "recommendation": "human-readable action for the trader",
-  "auto_apply": true|false
-}
+Output ONLY a single valid JSON object. BEGIN your response with { and END with }. NO other text, NO explanation, NO markdown, NO code blocks.
+
+Required JSON format (exact keys, case-sensitive):
+{"verdict":"OK","confidence":0.8,"reasoning":"1-2 sentence explanation","insights":["observation 1","observation 2"],"overrides":{},"recommendation":"action for trader","auto_apply":false}
 
 Only include settings you want changed in overrides.
-Set auto_apply=true only if change is CLEARLY safe (e.g., tightening min_confidence when WR<40%).
-Set auto_apply=false for risky changes — user will approve via Telegram.
-"""
+Set auto_apply=true only if change is CLEARLY safe.
+Set auto_apply=false for risky changes."""
 
     user = f"""Review this trading bot state:
 
@@ -252,8 +309,11 @@ Now output your JSON verdict."""
     ]
 
 
-async def _call_llm(messages: List[Dict[str, str]], settings: Settings) -> Optional[Dict[str, Any]]:
-    """Call OpenAI-compatible LLM API. Returns parsed JSON or None on error."""
+async def _call_llm(messages: List[Dict[str, str]], settings: Settings, retry: int = 2) -> Optional[Dict[str, Any]]:
+    """Call OpenAI-compatible LLM API. Returns parsed JSON or None on error.
+    
+    Retries up to `retry` times on transient failures.
+    """
     api_url = getattr(settings, "AI_SUPERVISOR_API_URL", "").strip()
     api_key = getattr(settings, "AI_SUPERVISOR_API_KEY", "").strip()
     model = getattr(settings, "AI_SUPERVISOR_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
@@ -270,51 +330,101 @@ async def _call_llm(messages: List[Dict[str, str]], settings: Settings) -> Optio
         "model": model,
         "messages": messages,
         "temperature": 0.2,
-        "max_tokens": 1000,
-        "response_format": {"type": "json_object"},
+        "max_tokens": 2000,
+        "stream": False,
     }
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    last_error = None
+    for attempt in range(1 + retry):
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    api_url,
+                    json=payload,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=60),
+                    ssl=_ssl_ctx(),
+                ) as resp:
+                    raw = await resp.text()
+                    body = _extract_json(raw) if raw.strip() else ""
+                    if not body:
+                        logger.error(f"[ai_supervisor] Empty response body (attempt {attempt+1})")
+                        last_error = "empty body"
+                        continue
+                    data = json.loads(body)
+                    if resp.status != 200:
+                        err_detail = data.get("error", {}).get("message", str(data))
+                        logger.error(f"[ai_supervisor] LLM API {resp.status}: {err_detail} (attempt {attempt+1})")
+                        last_error = f"HTTP {resp.status}"
+                        # Don't retry 4xx errors (bad request, auth error)
+                        if 400 <= resp.status < 500:
+                            return None
+                        continue
+                    content = data.get("choices", [{}])[0].get("message", {}).get("content", "") or ""
+                    # Reasoning models (deepseek, kimi) output content via reasoning_content
+                    if not content:
+                        content = data.get("choices", [{}])[0].get("message", {}).get("reasoning_content", "") or ""
+                    if not content:
+                        logger.warning(f"[ai_supervisor] Empty LLM response (attempt {attempt+1})")
+                        last_error = "empty content"
+                        continue
+                    # Parse JSON from LLM response
+                    parsed = _parse_llm_json(content)
+                    if parsed is not None:
+                        return parsed
+                    last_error = "invalid JSON"
+                    continue
+        except asyncio.TimeoutError:
+            last_error = f"timeout (attempt {attempt+1})"
+            logger.warning(f"[ai_supervisor] LLM call timeout (attempt {attempt+1})")
+            continue
+        except json.JSONDecodeError as e:
+            last_error = f"json decode: {e}"
+            continue
+        except Exception as e:
+            last_error = f"{e} (attempt {attempt+1})"
+            logger.warning(f"[ai_supervisor] LLM call failed: {e} (attempt {attempt+1})")
+            continue
+
+    logger.error(f"[ai_supervisor] LLM call failed after {retry+1} attempts: {last_error}")
+    return None
+
+
+def _parse_llm_json(content: str) -> Optional[Dict[str, Any]]:
+    """Parse JSON from LLM content string, trying multiple strategies."""
+    cleaned = content.strip()
+    # Strategy 1: Direct parse
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                api_url,
-                json=payload,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=60),
-                ssl=_ssl_ctx(),
-            ) as resp:
-                raw = await resp.text()
-                # Some proxies append streaming end marker — strip it
-                if "data: [DONE]" in raw:
-                    raw = raw.split("data:")[0].strip()
-                if not raw:
-                    logger.error("[ai_supervisor] Empty response body")
-                    return None
-                data = json.loads(raw)
-                if resp.status != 200:
-                    logger.error(f"[ai_supervisor] LLM API {resp.status}: {data}")
-                    return None
-                content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-                if not content:
-                    logger.warning("[ai_supervisor] Empty LLM response")
-                    return None
-                # Parse JSON
-                try:
-                    return json.loads(content)
-                except json.JSONDecodeError:
-                    # Try to extract JSON from markdown code blocks
-                    import re
-                    match = re.search(r'\{[\s\S]*\}', content)
-                    if match:
-                        return json.loads(match.group(0))
-                    logger.error(f"[ai_supervisor] Failed to parse LLM JSON: {content[:300]}")
-                    return None
-    except Exception as e:
-        logger.error(f"[ai_supervisor] LLM call failed: {e}")
-        return None
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+    # Strategy 2: Find first { that has "verdict" or "confidence" to last }
+    match = re.search(r'\{(?:[^{}]|(?:\{[^{}]*\}))*\}', cleaned, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError:
+            pass
+    # Strategy 3: outermost { to last }
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            return json.loads(cleaned[start:end+1])
+        except json.JSONDecodeError:
+            pass
+    # Strategy 4: Try _extract_json
+    extracted = _extract_json(content)
+    if extracted and extracted != content:
+        try:
+            return json.loads(extracted)
+        except json.JSONDecodeError:
+            pass
+    logger.error(f"[ai_supervisor] Failed to parse LLM JSON: {content[:300]}")
+    return None
 
 
 def _filter_safe_overrides(overrides: Dict[str, Any]) -> Dict[str, Any]:
