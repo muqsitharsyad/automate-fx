@@ -61,3 +61,7 @@ htmlcov/
 
 # Local testing
 *.log
+
+# Hermes temp files
+.hermes-tmp*
+**/.hermes-tmp*
