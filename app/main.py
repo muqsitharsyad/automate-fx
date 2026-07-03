@@ -825,6 +825,7 @@ async def get_ai_supervisor_status():
     last = log[-1] if log else None
     return {
         "enabled": bool(s.ENABLE_AI_SUPERVISOR),
+        "connected": market_monitor._ai_connected,
         "last_review": last.get("timestamp") if last else None,
         "last_verdict": last.get("verdict") if last else None,
         "last_changes": len(last.get("applied", {})) if last else 0,

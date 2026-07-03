@@ -1023,10 +1023,11 @@
       if (ai) {
         const el = document.getElementById('auto-ai-status');
         if (ai.enabled) {
+          const con = ai.connected ? '🟢' : '🔴';
           const ver = ai.last_verdict || 'waiting';
           const rev = ai.last_review ? new Date(ai.last_review).toLocaleString() : '--';
           const model = ai.model || '?';
-          el.textContent = `🤖 AI: ${ver} (last: ${rev} · ${model})`;
+          el.textContent = `🤖 AI: ${con} ${ver} (last: ${rev} · ${model})`;
         } else {
           el.textContent = '🤖 AI: disabled';
         }

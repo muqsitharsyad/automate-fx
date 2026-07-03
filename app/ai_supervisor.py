@@ -69,6 +69,41 @@ MAX_CALLS_PER_DAY = 4
 DEFAULT_MODEL = "gpt-4o-mini"
 
 
+async def test_connection(settings: Settings | None = None) -> bool:
+    """Ping LLM API to verify AI Supervisor can connect.
+    Returns True if API responds with valid content."""
+    if settings is None:
+        settings = get_settings()
+    api_url = getattr(settings, "AI_SUPERVISOR_API_URL", "").strip()
+    api_key = getattr(settings, "AI_SUPERVISOR_API_KEY", "").strip()
+    model = getattr(settings, "AI_SUPERVISOR_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    if not api_url:
+        logger.warning("[ai_supervisor] AI_SUPERVISOR_API_URL not set")
+        return False
+    if not api_url.endswith("/chat/completions"):
+        api_url = api_url.rstrip("/") + "/chat/completions"
+    payload = {"model": model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 5}
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(api_url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                raw = await resp.text()
+                if "data: [DONE]" in raw:
+                    raw = raw.split("data:")[0].strip()
+                data = json.loads(raw) if raw else {}
+                ok = resp.status == 200 and data.get("choices", [{}])[0].get("message", {}).get("content", "")
+                if ok:
+                    logger.info("[ai_supervisor] Connection test OK")
+                else:
+                    logger.warning(f"[ai_supervisor] Connection test failed: HTTP {resp.status}")
+                return ok
+    except Exception as e:
+        logger.warning(f"[ai_supervisor] Connection test failed: {e}")
+        return False
+
+
 def _ssl_ctx():
     ctx = ssl.create_default_context()
     ctx.check_hostname = False

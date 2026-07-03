@@ -59,6 +59,7 @@ class MarketMonitor:
         self._weekend_skipped_retrain = False  # Flag: retrain skipped during weekend
         self._was_market_closed = False  # Track market state for transition detection
         self._cloud_training_in_progress = False
+        self._ai_connected = False
         self._signal_executor: Optional[ThreadPoolExecutor] = None
         
         # Consecutive loss tracking
@@ -2309,6 +2310,18 @@ class MarketMonitor:
         # Send startup message
         if telegram_notifier._connected:
             await telegram_notifier.send_startup_message()
+
+        # Test AI Supervisor connection (non-blocking - won't fail startup)
+        try:
+            from ..ai_supervisor import test_connection
+            self._ai_connected = await asyncio.wait_for(
+                test_connection(self.settings), timeout=20
+            )
+        except asyncio.TimeoutError:
+            logger.warning("⚠️ AI Supervisor connection timed out")
+        except Exception as e:
+            logger.warning(f"⚠️ AI Supervisor connection failed: {e}")
+        logger.info(f"{'🤖' if self._ai_connected else '⚪'} AI Supervisor: {'connected' if self._ai_connected else 'not available'}")
         
         # Initialize MT5 if auto-trading is enabled
         if self.settings.MT5_AUTO_TRADE:
