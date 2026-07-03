@@ -40,6 +40,7 @@ from .auto_tuner import (
 )
 
 AI_SUPERVISOR_LOG_FILE = HISTORY_DIR / "ai_supervisor_log.json"
+_OVERRIDES_FILE = HISTORY_DIR / "ai_supervisor_overrides.json"
 
 # Settings the AI is allowed to override (whitelist for safety)
 ALLOWED_OVERRIDES = {
@@ -279,6 +280,42 @@ def _filter_safe_overrides(overrides: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in overrides.items() if k in ALLOWED_OVERRIDES}
 
 
+def _persist_overrides(overrides: Dict[str, Any]) -> None:
+    """Save applied overrides to disk so they survive restart."""
+    try:
+        _OVERRIDES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(_OVERRIDES_FILE, "w", encoding="utf-8") as f:
+            json.dump(overrides, f, indent=2, default=str)
+        logger.debug(f"[ai_supervisor] Persisted {len(overrides)} override(s)")
+    except Exception as e:
+        logger.warning(f"[ai_supervisor] Failed to persist overrides: {e}")
+
+
+def restore_overrides() -> int:
+    """Re-apply persisted overrides after restart.
+    
+    Call once on app startup (after settings are loaded).
+    Returns count of restored settings. Fail-safe: if file missing/corrupt, 0.
+    """
+    if not _OVERRIDES_FILE.exists():
+        return 0
+    try:
+        with open(_OVERRIDES_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if not isinstance(saved, dict) or not saved:
+            return 0
+        settings = get_settings()
+        changes = _apply_overrides(settings, saved)
+        if changes:
+            logger.info(f"🔁 Restored {len(changes)} AI Supervisor override(s) from {_OVERRIDES_FILE.name}")
+            for k, (old, new) in changes.items():
+                logger.info(f"   • {k}: {old} → {new}")
+        return len(changes)
+    except Exception as e:
+        logger.warning(f"[ai_supervisor] Failed to restore overrides: {e}")
+        return 0
+
+
 async def run_ai_supervisor() -> Dict[str, Any]:
     """Run one AI supervisor cycle. Returns snapshot dict."""
     settings = get_settings()
@@ -333,6 +370,11 @@ async def run_ai_supervisor() -> Dict[str, Any]:
         if applied_changes:
             logger.info(f"🤖 AI Supervisor applied {len(applied_changes)} override(s) "
                         f"(conf={confidence:.2f}): {list(applied_changes.keys())}")
+            # Persist ke disk biar survive restart
+            _persist_overrides({k: v["new"] for k, v in applied_changes.items()})
+    elif applied_changes:
+        # Overrides were reverted — clear file
+        _persist_overrides({})
 
     # Notify Telegram
     try:

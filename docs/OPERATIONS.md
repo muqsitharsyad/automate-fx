@@ -66,6 +66,8 @@ AI_SUPERVISOR_MODEL=openai/gpt-4o-mini
 - All decisions logged to `history/ai_supervisor_log.json`
 - Fail-safe: if LLM API is unreachable, cycle is silently skipped
 - Only whitelisted settings can be overridden (see `ALLOWED_OVERRIDES` in `app/ai_supervisor.py`)
+- Applies overrides also persist to `history/ai_supervisor_overrides.json` so they survive restart
+- On next startup, `restore_overrides()` re-applies them from disk — no gap between restarts
 
 ### Manual Trigger
 

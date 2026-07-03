@@ -140,6 +140,17 @@ async def lifespan(app: FastAPI):
     # Cleanup old logs on startup
     cleanup_old_logs(max_age_days=3)
     
+    # Restore AI Supervisor overrides from last cycle (survive restart)
+    try:
+        from .ai_supervisor import restore_overrides
+        restored = restore_overrides()
+        if restored:
+            logger.info(f"🔁 AI Supervisor: restored {restored} setting(s) from disk")
+        else:
+            logger.debug("[ai_supervisor] No persisted overrides to restore")
+    except Exception as e:
+        logger.warning(f"[ai_supervisor] Startup restore skipped: {e}")
+
     async def start_monitor_background():
         try:
             await market_monitor.start()
