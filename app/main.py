@@ -815,6 +815,25 @@ async def get_ai_supervisor_log(limit: int = 10):
     return {"entries": get_last_supervisor_log(limit=limit)}
 
 
+@app.get("/api/ai-supervisor/status")
+async def get_ai_supervisor_status():
+    """Return AI Supervisor status summary for dashboard."""
+    from .config import get_settings
+    from .ai_supervisor import get_last_supervisor_log
+    s = get_settings()
+    log = get_last_supervisor_log(limit=1)
+    last = log[-1] if log else None
+    return {
+        "enabled": bool(s.ENABLE_AI_SUPERVISOR),
+        "last_review": last.get("timestamp") if last else None,
+        "last_verdict": last.get("verdict") if last else None,
+        "last_changes": len(last.get("applied", {})) if last else 0,
+        "total_reviews": len(log),
+        "api_url": s.AI_SUPERVISOR_API_URL or None,
+        "model": s.AI_SUPERVISOR_MODEL or None,
+    }
+
+
 # ============== Monitor Endpoints ==============
 
 @app.post("/api/monitor/start")

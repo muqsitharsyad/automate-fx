@@ -778,6 +778,9 @@
           <div class="metric-label">Risk Cap</div>
         </div>
       </div>
+      <div id="auto-ai-row" style="margin-top:8px;display:flex;gap:14px;font-size:11px;color:var(--muted);flex-wrap:wrap">
+        <span id="auto-ai-status">🤖 AI: --</span>
+      </div>
       <div id="auto-cloud-message" class="text-dim" style="margin-top:10px;font-size:12px">Cloud status loading...</div>
     </div>
 
@@ -980,9 +983,10 @@
     }
 
     async function fetchAutomation() {
-      const [cloud, scores] = await Promise.all([
+      const [cloud, scores, ai] = await Promise.all([
         api('/api/cloud-training/status'),
-        api('/api/pair-timeframe/scores')
+        api('/api/pair-timeframe/scores'),
+        api('/api/ai-supervisor/status')
       ]);
 
       if (cloud) {
@@ -1001,7 +1005,6 @@
         const safety = cloud.safety_mode ? 'Safety mode ON' : 'Safety mode OFF';
         const targetAction = cloud.daily_target_action ? `/${cloud.daily_target_action}` : '';
         const targetMode = cloud.daily_target_mode ? `Target ${cloud.daily_target_mode}${targetAction}` : 'Target';
-        document.getElementById('auto-cloud-message').textContent = updated ? `${msg} (${updated}) · ${safety}` : `${msg} · ${safety}`;
         document.getElementById('auto-cloud-message').textContent = updated ? `${msg} (${updated}) - ${safety} - ${targetMode}` : `${msg} - ${safety} - ${targetMode}`;
         if (cloud.daily_target_usd != null) {
           document.getElementById('auto-target').textContent = '$' + Number(cloud.daily_target_usd).toFixed(0);
@@ -1015,6 +1018,18 @@
 
       if (scores) {
         document.getElementById('auto-blocked').textContent = (scores.blocked || []).length;
+      }
+
+      if (ai) {
+        const el = document.getElementById('auto-ai-status');
+        if (ai.enabled) {
+          const ver = ai.last_verdict || 'waiting';
+          const rev = ai.last_review ? new Date(ai.last_review).toLocaleString() : '--';
+          const model = ai.model || '?';
+          el.textContent = `🤖 AI: ${ver} (last: ${rev} · ${model})`;
+        } else {
+          el.textContent = '🤖 AI: disabled';
+        }
       }
     }
 

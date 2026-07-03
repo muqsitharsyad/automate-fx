@@ -188,6 +188,7 @@ class TestSignalGenerator:
 @pytest.mark.asyncio
 async def test_signal_loop_skips_while_cloud_training_is_running(monkeypatch):
     monitor = MarketMonitor()
+    monitor.settings.ENABLE_CLOUD_TRAINING = True  # override .env which has false
     monitor._cloud_training_in_progress = True
     monkeypatch.setattr(monitor, "_is_market_open", lambda: True)
 
