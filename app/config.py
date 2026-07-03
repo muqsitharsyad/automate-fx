@@ -303,14 +303,6 @@ class Settings(BaseSettings):
     TRAINING_HIGH_PERFORMANCE: bool = False  # Enable high performance mode (uses all resources)
     BLOCK_SIGNALS_IF_OUTDATED: bool = True  # Block signals if models are outdated, retrain first
     
-    # ===== AI Supervisor (LLM sanity check) =====
-    # Runs every 6 hours (30 min after auto-tuner) to review current bot state
-    # and suggest/apply setting overrides via LLM. Rate-limited to 4 calls/day.
-    ENABLE_AI_SUPERVISOR: bool = False  # Set true after configuring API_URL + KEY
-    AI_SUPERVISOR_API_URL: str = ""     # OpenAI-compatible base URL, e.g. https://openrouter.ai/api/v1
-    AI_SUPERVISOR_API_KEY: str = ""     # API key (Bearer token)
-    AI_SUPERVISOR_MODEL: str = "gpt-4o-mini"  # e.g. gpt-4o-mini, anthropic/claude-3.5-sonnet, google/gemini-flash-1.5
-
     # Logging
     LOG_LEVEL: str = "INFO"
     
