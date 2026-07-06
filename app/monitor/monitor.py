@@ -2404,6 +2404,9 @@ class MarketMonitor:
                 'misfire_grace_time': 60  # Allow 60 seconds grace for misfired jobs
             }
         )
+        # Stagger heavier 6-hour jobs so startup/hourly cycles do not stack work.
+        # Flow: model sync -> score gates -> TF eval -> auto-tune -> postmortem -> AI review.
+        stagger_base = datetime.now()
         
         # Add News Schedule Refresh - Check every 4 hours (consumes 6 calls/day out of 250 limit)
         self.scheduler.add_job(
@@ -2461,7 +2464,7 @@ class MarketMonitor:
         # Check cloud model release periodically. The downloader skips unchanged assets.
         self.scheduler.add_job(
             self._download_cloud_models_task,
-            IntervalTrigger(hours=6),
+            IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=5)),
             id='download_cloud_models',
             name='Download Cloud Models',
             replace_existing=True,
@@ -2475,7 +2478,7 @@ class MarketMonitor:
             cloud_training_hours = getattr(self.settings, 'CLOUD_TRAINING_INTERVAL_HOURS', 24)
             self.scheduler.add_job(
                 self._cloud_training_task,
-                IntervalTrigger(hours=cloud_training_hours),
+                IntervalTrigger(hours=cloud_training_hours, start_date=stagger_base + timedelta(minutes=40)),
                 id='cloud_training',
                 name='Cloud Model Training',
                 replace_existing=True,
@@ -2499,7 +2502,7 @@ class MarketMonitor:
         if getattr(self.settings, 'ENABLE_PAIR_TIMEFRAME_SCORING', True):
             self.scheduler.add_job(
                 self._evaluate_pair_timeframe_scores_task,
-                IntervalTrigger(hours=6),
+                IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=10)),
                 id='pair_timeframe_scoring',
                 name='Pair-Timeframe Scoring',
                 replace_existing=True,
@@ -2511,7 +2514,7 @@ class MarketMonitor:
         # Add timeframe performance evaluation job - check every 6 hours
         self.scheduler.add_job(
             self._evaluate_timeframe_performance,
-            IntervalTrigger(hours=6),
+            IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=15)),
             id='tf_evaluation',
             name='Timeframe Performance Evaluation',
             replace_existing=True,
@@ -2523,7 +2526,7 @@ class MarketMonitor:
         # Add auto-tuner job - adjust settings based on balance + history every 6 hours
         self.scheduler.add_job(
             self._run_auto_tuner,
-            IntervalTrigger(hours=6),
+            IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=20)),
             id='auto_tuner',
             name='Auto-Tuner (adaptive settings)',
             replace_existing=True,
@@ -2532,24 +2535,10 @@ class MarketMonitor:
             misfire_grace_time=600
         )
 
-        # Add AI Supervisor job - LLM sanity check 30 min after auto-tuner
-        if getattr(self.settings, 'ENABLE_AI_SUPERVISOR', False):
-            self.scheduler.add_job(
-                self._run_ai_supervisor,
-                IntervalTrigger(hours=6),
-                id='ai_supervisor',
-                name='AI Supervisor (LLM review)',
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True,
-                misfire_grace_time=600
-            )
-            logger.info("🤖 AI Supervisor scheduled every 6h")
-
-        # Add Signal Postmortem job - analyze closed trades every 4 hours
+        # Add Signal Postmortem job - refresh closed-trade learning before AI review
         self.scheduler.add_job(
             self._run_signal_postmortem,
-            IntervalTrigger(hours=4),
+            IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=25)),
             id='signal_postmortem',
             name='Signal Postmortem Analysis',
             replace_existing=True,
@@ -2557,6 +2546,20 @@ class MarketMonitor:
             coalesce=True,
             misfire_grace_time=600
         )
+
+        # Add AI Supervisor job - LLM sanity check 10 min after auto-tuner/postmortem
+        if getattr(self.settings, 'ENABLE_AI_SUPERVISOR', False):
+            self.scheduler.add_job(
+                self._run_ai_supervisor,
+                IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=30)),
+                id='ai_supervisor',
+                name='AI Supervisor (LLM review)',
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=600
+            )
+            logger.info("🤖 AI Supervisor scheduled every 6h after auto-tuner/postmortem")
         logger.info("📊 Signal Postmortem scheduled every 4h")
 
         # Auto-disable consistently losing pairs and auto-recover when they improve
