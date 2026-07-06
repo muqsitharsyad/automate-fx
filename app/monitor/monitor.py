@@ -2407,7 +2407,7 @@ class MarketMonitor:
         # Stagger heavier 6-hour jobs so startup/hourly cycles do not stack work.
         # Flow: model sync -> score gates -> TF eval -> auto-tune -> postmortem -> AI review.
         stagger_base = datetime.now()
-        
+
         # Add News Schedule Refresh - Check every 4 hours (consumes 6 calls/day out of 250 limit)
         self.scheduler.add_job(
             self._refresh_news_task,
@@ -2418,7 +2418,7 @@ class MarketMonitor:
             max_instances=1,
             coalesce=True
         )
-        
+
         # Add position monitoring job (frequent - for trailing stop, breakeven, partial close)
         position_interval = getattr(self.settings, 'POSITION_CHECK_INTERVAL', 30)
         self.scheduler.add_job(
@@ -2430,7 +2430,7 @@ class MarketMonitor:
             max_instances=1,
             coalesce=True
         )
-        
+
         # Add signal generation job (less frequent - for new signals)
         signal_interval = getattr(self.settings, 'SIGNAL_CHECK_INTERVAL', 60)
         self.scheduler.add_job(
@@ -2443,7 +2443,7 @@ class MarketMonitor:
             coalesce=True,
             misfire_grace_time=120  # Allow 2 minutes grace for signal job
         )
-        
+
         # Add local retraining job only when explicitly enabled. In normal
         # unattended mode the PC stays light and GitHub Actions trains models.
         retrain_check_hours = getattr(self.settings, 'RETRAIN_CHECK_INTERVAL_HOURS', 4)
@@ -2460,7 +2460,7 @@ class MarketMonitor:
             )
         else:
             logger.info("Local auto-retrain scheduler disabled; using cloud model refresh.")
-        
+
         # Check cloud model release periodically. The downloader skips unchanged assets.
         self.scheduler.add_job(
             self._download_cloud_models_task,
@@ -2510,7 +2510,7 @@ class MarketMonitor:
                 coalesce=True,
                 misfire_grace_time=600
             )
-        
+
         # Add timeframe performance evaluation job - check every 6 hours
         self.scheduler.add_job(
             self._evaluate_timeframe_performance,
@@ -2560,7 +2560,7 @@ class MarketMonitor:
                 misfire_grace_time=600
             )
             logger.info("🤖 AI Supervisor scheduled every 6h after auto-tuner/postmortem")
-        logger.info("📊 Signal Postmortem scheduled every 4h")
+        logger.info("📊 Signal Postmortem scheduled every 6h before AI Supervisor")
 
         # Auto-disable consistently losing pairs and auto-recover when they improve
         if getattr(self.settings, 'ENABLE_PAIR_BLACKLIST', True):
