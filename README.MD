@@ -10,8 +10,8 @@
 - **Signal safeguards:** pair-timeframe scoring blocks weak combinations, model promotion prevents worse cloud models from overwriting better local models, and the daily target guard treats `$10` as the default minimum target while still allowing stronger post-target entries in `PROTECT` mode.
 - **Signal Postmortem:** every closed trade is auto-analyzed for win/loss patterns, R-multiple, duration, TP/SL behavior, and common issues (fast SL, spread/spike, TP1 then loss). Insights feed into AI Supervisor for smarter future entries.
 - **Trade management:** small lots below `0.03` close fully at TP1 to avoid BE/$0 exits; larger lots use TP partials again automatically.
-- **Dashboard monitoring:** the dashboard includes an `Automation` panel and a `Cloud Train` button for manual cloud training.
-- **AI Supervisor:** optional LLM-based review layer that checks auto-tuner decisions every 6 hours (rate-limited 4 calls/day). Sends Telegram notifications with reasoning. Auto-applies safe setting overrides when confidence ≥ 70%. Requires OpenAI-compatible API endpoint (`AI_SUPERVISOR_API_URL`). Enabled by setting `ENABLE_AI_SUPERVISOR=true` in `.env`. All decisions logged to `history/ai_supervisor_log.json`.
+- **Dashboard monitoring:** the dashboard includes a `Trade Ops` summary, `Automation` panel, AI status, process-flow status, and a `Cloud Train` button for manual cloud training.
+- **AI Supervisor:** optional LLM-based review layer that checks bot state after auto-tuner and signal postmortem every 6 hours (rate-limited 4 calls/day). Sends Telegram notifications with reasoning. Auto-applies safe setting overrides when confidence ≥ 70%. Requires OpenAI-compatible API endpoint (`AI_SUPERVISOR_API_URL`). Enabled by setting `ENABLE_AI_SUPERVISOR=true` in `.env`. All decisions logged to `history/ai_supervisor_log.json`.
 - **Secret handling:** `.env` is ignored by git and must not be committed. Keep GitHub tokens, Telegram tokens, and MT5 credentials only in `.env`.
 - **Broker-aligned data:** live signals use MT5 data by default. yfinance fallback is disabled unless `ENABLE_YFINANCE_FALLBACK=true`.
 
@@ -211,15 +211,17 @@ Before testing on a real account, keep safety mode enabled:
 
 ```env
 REAL_TRADING_SAFETY_MODE=true
-SAFETY_MODE_AUTO_SCALE=true
-SAFETY_MAX_RISK_PER_TRADE=0.005
-SAFETY_MAX_OPEN_POSITIONS=2
-SAFETY_MAX_SIGNALS_PER_DAY=5
-SAFETY_MAX_DAILY_LOSS_PERCENT=1.5
+SAFETY_MODE_AUTO_SCALE=false
+SAFETY_MAX_RISK_PER_TRADE=0.0025
+SAFETY_MAX_OPEN_POSITIONS=4
+SAFETY_MAX_SIGNALS_PER_DAY=8
+SAFETY_MAX_DAILY_LOSS_PERCENT=2.0
 SAFETY_MIN_CONFIDENCE=0.70
+MAX_OPEN_POSITIONS=10
+AUTO_TUNER_LOCKED_SETTINGS=DISABLED_TRADE_TIMEFRAMES
 ```
 
-This keeps the app automatic but caps risk while live data is still being collected. When `SAFETY_MODE_AUTO_SCALE=true`, the caps follow the current MT5 balance: balances below `$200` can open up to 2 positions, while larger balances can open more signals/positions with controlled risk. Do not disable safety mode just to force more entries; more entries only help when the model, spread, pair-timeframe score, and live performance are healthy.
+This keeps the app automatic but caps risk while live data is still being collected. Current default uses explicit safety caps: max 4 open positions, 8 signals/day, 0.25% risk/trade, and 2% daily loss cap. `MAX_OPEN_POSITIONS=10` remains a tunable base value for AI/auto-tuner, but final live exposure is still capped by `SAFETY_MAX_OPEN_POSITIONS=4`. If you set `SAFETY_MODE_AUTO_SCALE=true`, caps follow MT5 balance instead; balances below `$200` can open up to 2 positions. Do not raise caps just to force more entries; more entries only help when the model, spread, pair-timeframe score, and live performance are healthy.
 
 Pair blacklist remains active to protect against combinations that recently lost money. A blacklisted pair can still be traded only when `BLACKLIST_ALLOW_HIGH_SCORE_OVERRIDE=true`, confidence is at least `BLACKLIST_OVERRIDE_MIN_CONFIDENCE`, and the pair-timeframe score is at least `BLACKLIST_OVERRIDE_MIN_PAIR_TF_SCORE`.
 
@@ -701,7 +703,7 @@ Normal operation uses GitHub Actions cloud training every 24 hours. `RETRAIN_INT
 ### v2.3.0 (January 26, 2026)
 - ✅ **Adaptive TP Strategy** - Auto-switch between AGGRESSIVE/HYBRID/PRO_TRADER based on account balance
   - AGGRESSIVE (<$500): RR 1.5, 2% risk, max 5 positions, 15 signals/day
-  - HYBRID ($500-$1000): RR 1.8, 1.5% risk, max 4 positions, 12 signals/day  
+  - HYBRID ($500-$1000): RR 1.8, 1.5% risk, max 4 positions, 12 signals/day
   - PRO_TRADER (>$1000): RR 2.0, 1% risk, max 4 positions, 10 signals/day
 - ✅ **Trade Retry on Startup** - Signals with `notified=true` but `traded=false` are retried automatically
 - ✅ **TP Recalculation** - TP levels recalculated based on actual entry price (not signal entry) to maintain proper RR
@@ -727,7 +729,7 @@ Normal operation uses GitHub Actions cloud training every 24 hours. `RETRAIN_INT
 ### v2.1.0 (January 21, 2026)
 - ✅ **EURJPY & GBPJPY Added** - Two new liquid JPY pairs for better signal diversity
 - ✅ **XAUUSD (Gold) Support** - Added with proper pip value handling ($1 per pip per 0.01 lot)
-- ✅ **XAGUSD (Silver) Ready** - Disabled by default, uncomment for accounts $500+ 
+- ✅ **XAGUSD (Silver) Ready** - Disabled by default, uncomment for accounts $500+
 - ✅ **Critical MT5 Bug Fixed** - SL/TP validation logic was reversed, causing "Invalid stops" errors
 - ✅ **Session Filter Improvements** - Now properly disabled for D1 swing trading
 - ✅ **Dual Monitoring Intervals** - Position check: 30s, Signal generation: 5 minutes

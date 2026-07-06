@@ -67,11 +67,11 @@ class Settings(BaseSettings):
     
     # Risk Management
     REAL_TRADING_SAFETY_MODE: bool = True  # First real-account phase: cap risk/entries until live stats prove stable
-    SAFETY_MODE_AUTO_SCALE: bool = True  # Scale safety caps from current MT5 balance
-    SAFETY_MAX_RISK_PER_TRADE: float = 0.005  # 0.5% max risk per trade while safety mode is active
-    SAFETY_MAX_OPEN_POSITIONS: int = 2
-    SAFETY_MAX_SIGNALS_PER_DAY: int = 5
-    SAFETY_MAX_DAILY_LOSS_PERCENT: float = 1.5
+    SAFETY_MODE_AUTO_SCALE: bool = False  # Keep explicit safety caps; AI may tune base limits but cannot exceed caps
+    SAFETY_MAX_RISK_PER_TRADE: float = 0.0025  # 0.25% max risk per trade while safety mode is active
+    SAFETY_MAX_OPEN_POSITIONS: int = 4
+    SAFETY_MAX_SIGNALS_PER_DAY: int = 8
+    SAFETY_MAX_DAILY_LOSS_PERCENT: float = 2.0
     SAFETY_MIN_CONFIDENCE: float = 0.70
     MAX_OPEN_POSITIONS: int = 4  # Max concurrent positions
     MAX_DAILY_RISK_PERCENT: float = 5.0  # Max daily risk as % of account
@@ -247,7 +247,7 @@ class Settings(BaseSettings):
 
     # ===== Auto-Tuner Lock =====
     # Prevent auto-tuner from modifying these settings (comma-separated)
-    AUTO_TUNER_LOCKED_SETTINGS: str = "MAX_OPEN_POSITIONS,DISABLED_TRADE_TIMEFRAMES"
+    AUTO_TUNER_LOCKED_SETTINGS: str = "DISABLED_TRADE_TIMEFRAMES"
 
     # MT5 Auto Trading Configuration
     MT5_ACCOUNT: int = 0  # MT5 account number
@@ -303,7 +303,14 @@ class Settings(BaseSettings):
     TRAINING_HIGH_PERFORMANCE: bool = False  # Enable high performance mode (uses all resources)
     BLOCK_SIGNALS_IF_OUTDATED: bool = True  # Block signals if models are outdated, retrain first
     
-    # Logging
+    # ===== AI Supervisor (LLM sanity check) =====
+    # Runs every 6 hours after auto-tuner and signal postmortem to review current bot state
+    # and suggest/apply setting overrides via LLM. Rate-limited to 4 calls/day.
+    ENABLE_AI_SUPERVISOR: bool = False  # Set true after configuring API_URL + KEY
+    AI_SUPERVISOR_API_URL: str = ""     # OpenAI-compatible base URL, e.g. https://openrouter.ai/api/v1
+    AI_SUPERVISOR_API_KEY: str = ""     # API key (Bearer token)
+    AI_SUPERVISOR_MODEL: str = "cx/gpt-5.4-mini"  # e.g. gpt-4o-mini, anthropic/claude-3.5-sonnet, google/gemini-flash-1.5
+
     LOG_LEVEL: str = "INFO"
     
     class Config:
