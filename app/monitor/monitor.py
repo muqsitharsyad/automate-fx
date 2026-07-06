@@ -2046,49 +2046,6 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Auto-tuner cycle failed: {e}", exc_info=True)
 
-    async def _run_ai_supervisor(self):
-        """Run the AI supervisor: LLM sanity check on auto-tuner decisions.
-
-        Runs 30 min after auto-tuner (every 6 hours). Calls external LLM API
-        to review current state and suggest/apply setting overrides.
-        Fail-safe: if LLM API down or disabled, silently skipped.
-        """
-        try:
-            from ..ai_supervisor import run_ai_supervisor
-
-            snapshot = await run_ai_supervisor()
-            verdict = snapshot.get("verdict", snapshot.get("skipped", "?"))
-            if snapshot.get("skipped"):
-                logger.debug(f"[ai_supervisor] Skipped: {verdict}")
-            elif snapshot.get("auto_applied"):
-                logger.info(f"🤖 AI Supervisor applied overrides (verdict={verdict})")
-            else:
-                logger.info(f"🤖 AI Supervisor review complete (verdict={verdict})")
-        except Exception as e:
-            logger.error(f"AI Supervisor cycle failed: {e}", exc_info=True)
-
-    async def _run_signal_postmortem(self):
-        """Run signal postmortem analysis on un-reviewed closed trades.
-        
-        Scheduled every 4 hours. Analyzes new closed trades, logs insights,
-        and feeds summary to AI Supervisor for smarter decisions.
-        """
-        try:
-            from .signal_postmortem import run_postmortem
-            result = run_postmortem(lookback_days=7)
-            n = result.get("total_analyzed", 0)
-            if n > 0:
-                summary = result.get("summary", {})
-                logger.info(
-                    f"📊 Postmortem: {n} trades analyzed | "
-                    f"WR={summary.get('win_rate', 0)}% | "
-                    f"Avg R={summary.get('avg_r', 0):.2f} | "
-                    f"P&L=${summary.get('total_profit_usd', 0):.2f}"
-                )
-            else:
-                logger.debug("[postmortem] No new trades to analyze")
-        except Exception as e:
-            logger.error(f"Signal postmortem failed: {e}", exc_info=True)
     async def _evaluate_pair_blacklist(self):
         """Periodically evaluate pair performance and update blacklist.
 
@@ -2404,10 +2361,7 @@ class MarketMonitor:
                 'misfire_grace_time': 60  # Allow 60 seconds grace for misfired jobs
             }
         )
-        # Stagger heavier 6-hour jobs so startup/hourly cycles do not stack work.
-        # Flow: model sync -> score gates -> TF eval -> auto-tune -> postmortem -> AI review.
-        stagger_base = datetime.now()
-
+        
         # Add News Schedule Refresh - Check every 4 hours (consumes 6 calls/day out of 250 limit)
         self.scheduler.add_job(
             self._refresh_news_task,
@@ -2418,7 +2372,7 @@ class MarketMonitor:
             max_instances=1,
             coalesce=True
         )
-
+        
         # Add position monitoring job (frequent - for trailing stop, breakeven, partial close)
         position_interval = getattr(self.settings, 'POSITION_CHECK_INTERVAL', 30)
         self.scheduler.add_job(
@@ -2430,7 +2384,7 @@ class MarketMonitor:
             max_instances=1,
             coalesce=True
         )
-
+        
         # Add signal generation job (less frequent - for new signals)
         signal_interval = getattr(self.settings, 'SIGNAL_CHECK_INTERVAL', 60)
         self.scheduler.add_job(
@@ -2443,7 +2397,7 @@ class MarketMonitor:
             coalesce=True,
             misfire_grace_time=120  # Allow 2 minutes grace for signal job
         )
-
+        
         # Add local retraining job only when explicitly enabled. In normal
         # unattended mode the PC stays light and GitHub Actions trains models.
         retrain_check_hours = getattr(self.settings, 'RETRAIN_CHECK_INTERVAL_HOURS', 4)
@@ -2460,11 +2414,11 @@ class MarketMonitor:
             )
         else:
             logger.info("Local auto-retrain scheduler disabled; using cloud model refresh.")
-
+        
         # Check cloud model release periodically. The downloader skips unchanged assets.
         self.scheduler.add_job(
             self._download_cloud_models_task,
-            IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=5)),
+            IntervalTrigger(hours=6),
             id='download_cloud_models',
             name='Download Cloud Models',
             replace_existing=True,
@@ -2478,7 +2432,7 @@ class MarketMonitor:
             cloud_training_hours = getattr(self.settings, 'CLOUD_TRAINING_INTERVAL_HOURS', 24)
             self.scheduler.add_job(
                 self._cloud_training_task,
-                IntervalTrigger(hours=cloud_training_hours, start_date=stagger_base + timedelta(minutes=40)),
+                IntervalTrigger(hours=cloud_training_hours),
                 id='cloud_training',
                 name='Cloud Model Training',
                 replace_existing=True,
@@ -2502,7 +2456,7 @@ class MarketMonitor:
         if getattr(self.settings, 'ENABLE_PAIR_TIMEFRAME_SCORING', True):
             self.scheduler.add_job(
                 self._evaluate_pair_timeframe_scores_task,
-                IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=10)),
+                IntervalTrigger(hours=6),
                 id='pair_timeframe_scoring',
                 name='Pair-Timeframe Scoring',
                 replace_existing=True,
@@ -2510,11 +2464,11 @@ class MarketMonitor:
                 coalesce=True,
                 misfire_grace_time=600
             )
-
+        
         # Add timeframe performance evaluation job - check every 6 hours
         self.scheduler.add_job(
             self._evaluate_timeframe_performance,
-            IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=15)),
+            IntervalTrigger(hours=6),
             id='tf_evaluation',
             name='Timeframe Performance Evaluation',
             replace_existing=True,
@@ -2526,7 +2480,7 @@ class MarketMonitor:
         # Add auto-tuner job - adjust settings based on balance + history every 6 hours
         self.scheduler.add_job(
             self._run_auto_tuner,
-            IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=20)),
+            IntervalTrigger(hours=6),
             id='auto_tuner',
             name='Auto-Tuner (adaptive settings)',
             replace_existing=True,
@@ -2535,33 +2489,7 @@ class MarketMonitor:
             misfire_grace_time=600
         )
 
-        # Add Signal Postmortem job - refresh closed-trade learning before AI review
-        self.scheduler.add_job(
-            self._run_signal_postmortem,
-            IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=25)),
-            id='signal_postmortem',
-            name='Signal Postmortem Analysis',
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=600
-        )
-
-        # Add AI Supervisor job - LLM sanity check 10 min after auto-tuner/postmortem
-        if getattr(self.settings, 'ENABLE_AI_SUPERVISOR', False):
-            self.scheduler.add_job(
-                self._run_ai_supervisor,
-                IntervalTrigger(hours=6, start_date=stagger_base + timedelta(minutes=30)),
-                id='ai_supervisor',
-                name='AI Supervisor (LLM review)',
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True,
-                misfire_grace_time=600
-            )
-            logger.info("🤖 AI Supervisor scheduled every 6h after auto-tuner/postmortem")
-        logger.info("📊 Signal Postmortem scheduled every 6h before AI Supervisor")
-
+        # Add pair blacklist evaluation job - re-evaluate every 6 hours
         # Auto-disable consistently losing pairs and auto-recover when they improve
         if getattr(self.settings, 'ENABLE_PAIR_BLACKLIST', True):
             blacklist_hours = getattr(self.settings, 'BLACKLIST_COOLDOWN_HOURS', 24)
