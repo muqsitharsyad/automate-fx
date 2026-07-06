@@ -821,11 +821,11 @@ async def get_ai_supervisor_status():
     from .config import get_settings
     from .ai_supervisor import get_last_supervisor_log
     s = get_settings()
-    log = get_last_supervisor_log(limit=1)
+    log = get_last_supervisor_log(limit=100)
     last = log[-1] if log else None
     return {
         "enabled": bool(s.ENABLE_AI_SUPERVISOR),
-        "connected": market_monitor._ai_connected,
+        "connected": bool(getattr(market_monitor, "_ai_connected", False)),
         "last_review": last.get("timestamp") if last else None,
         "last_verdict": last.get("verdict") if last else None,
         "last_changes": len(last.get("applied_changes", {})) if last else 0,
