@@ -204,11 +204,8 @@ class EnsembleTrainer:
             'high_performance': high_perf
         }
     
-    def _create_base_models(self, X_scaled=None, y=None, sample_weights=None) -> Dict[str, Any]:
-        """Create base models for ensemble with optimized hyperparameters.
-        
-        If Optuna is enabled and X_scaled/y are provided, auto-tunes hyperparams
-        per pair/timeframe. Otherwise uses sensible defaults.
+    def _create_base_models(self) -> Dict[str, Any]:
+        """Create base models for ensemble with optimized hyperparameters
         
         Key optimizations for better accuracy:
         - Lower learning rate with more estimators = better generalization
@@ -220,17 +217,6 @@ class EnsembleTrainer:
         n_jobs = config['n_jobs']
         base_estimators = config['n_estimators']
         max_depth = config['max_depth']
-        
-        # Check if Optuna tuning is enabled and we have data
-        from app.config import get_settings as _gs
-        _s = _gs()
-        use_optuna = (getattr(_s, 'ENABLE_OPTUNA_TUNING', False) 
-                      and X_scaled is not None and y is not None)
-        
-        if use_optuna:
-            return self._create_optuna_tuned_models(
-                X_scaled, y, n_jobs, base_estimators, max_depth, sample_weights
-            )
         
         # For better accuracy: more trees with lower learning rate
         n_estimators = max(base_estimators, 150)
@@ -304,160 +290,6 @@ class EnsembleTrainer:
                 subsample=0.75,  # Was 0.8
             )
         
-        return models
-
-    def _create_optuna_tuned_models(self, X_scaled, y, n_jobs, base_estimators,
-                                     max_depth, sample_weights=None) -> Dict[str, Any]:
-        """Auto-tune hyperparameters per model using Optuna.
-        
-        Uses TimeSeriesSplit CV to evaluate each trial, optimizing F1 score.
-        Returns models with best-found hyperparams (not yet fitted on full data).
-        """
-        try:
-            import optuna
-            optuna.logging.set_verbosity(optuna.logging.WARNING)
-        except ImportError:
-            logger.warning("[trainer] Optuna not installed, using defaults")
-            return self._create_base_models()  # fallback
-        
-        from app.config import get_settings as _gs
-        n_trials = getattr(_gs(), 'OPTUNA_N_TRIALS', 20)
-        xgb_threads = n_jobs if n_jobs > 0 else None
-        
-        tscv = TimeSeriesSplit(n_splits=3, gap=max(1, len(X_scaled) // 20))
-        models = {}
-        
-        logger.info(f"🔍 Optuna tuning ({n_trials} trials per model)...")
-        
-        # --- XGBoost ---
-        def xgb_objective(trial):
-            params = {
-                'n_estimators': trial.suggest_int('n_estimators', 100, 300, step=50),
-                'max_depth': trial.suggest_int('max_depth', 4, 10),
-                'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.15, log=True),
-                'reg_alpha': trial.suggest_float('reg_alpha', 0.01, 1.0, log=True),
-                'reg_lambda': trial.suggest_float('reg_lambda', 0.5, 5.0),
-                'min_child_weight': trial.suggest_int('min_child_weight', 3, 10),
-                'subsample': trial.suggest_float('subsample', 0.6, 0.9),
-                'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 0.9),
-                'gamma': trial.suggest_float('gamma', 0.0, 0.5),
-            }
-            m = XGBClassifier(**params, objective='multi:softprob', eval_metric='mlogloss',
-                              use_label_encoder=False, random_state=42, n_jobs=xgb_threads)
-            scores = []
-            for tr_idx, val_idx in tscv.split(X_scaled):
-                if len(np.unique(y[tr_idx])) < 2:
-                    continue
-                fit_kw = {}
-                if sample_weights is not None:
-                    fit_kw['sample_weight'] = sample_weights[tr_idx]
-                m.fit(X_scaled[tr_idx], y[tr_idx], **fit_kw)
-                pred = m.predict(X_scaled[val_idx])
-                scores.append(f1_score(y[val_idx], pred, average='weighted', zero_division=0))
-            return np.mean(scores) if scores else 0.0
-        
-        study = optuna.create_study(direction='maximize')
-        study.optimize(xgb_objective, n_trials=n_trials, show_progress_bar=False)
-        best = study.best_params
-        models['xgb'] = XGBClassifier(**best, objective='multi:softprob', eval_metric='mlogloss',
-                                       use_label_encoder=False, random_state=42, n_jobs=xgb_threads)
-        logger.info(f"  XGB best F1={study.best_value:.4f} depth={best.get('max_depth')} lr={best.get('learning_rate', 0):.4f}")
-        
-        # --- RF ---
-        def rf_objective(trial):
-            params = {
-                'n_estimators': trial.suggest_int('n_estimators', 100, 300, step=50),
-                'max_depth': trial.suggest_int('max_depth', 5, 14),
-                'min_samples_split': trial.suggest_int('min_samples_split', 4, 16),
-                'min_samples_leaf': trial.suggest_int('min_samples_leaf', 2, 10),
-                'max_features': trial.suggest_categorical('max_features', ['sqrt', 'log2']),
-            }
-            m = RandomForestClassifier(**params, class_weight='balanced', random_state=42, n_jobs=n_jobs)
-            scores = []
-            for tr_idx, val_idx in tscv.split(X_scaled):
-                if len(np.unique(y[tr_idx])) < 2:
-                    continue
-                m.fit(X_scaled[tr_idx], y[tr_idx])
-                pred = m.predict(X_scaled[val_idx])
-                scores.append(f1_score(y[val_idx], pred, average='weighted', zero_division=0))
-            return np.mean(scores) if scores else 0.0
-        
-        study = optuna.create_study(direction='maximize')
-        study.optimize(rf_objective, n_trials=n_trials, show_progress_bar=False)
-        best = study.best_params
-        models['rf'] = RandomForestClassifier(**best, class_weight='balanced', random_state=42, n_jobs=n_jobs)
-        logger.info(f"  RF best F1={study.best_value:.4f} depth={best.get('max_depth')}")
-        
-        # --- LGBM ---
-        if HAS_LGBM:
-            def lgbm_objective(trial):
-                params = {
-                    'n_estimators': trial.suggest_int('n_estimators', 100, 300, step=50),
-                    'max_depth': trial.suggest_int('max_depth', 4, 10),
-                    'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.15, log=True),
-                    'reg_alpha': trial.suggest_float('reg_alpha', 0.01, 1.0, log=True),
-                    'reg_lambda': trial.suggest_float('reg_lambda', 0.5, 5.0),
-                    'min_child_samples': trial.suggest_int('min_child_samples', 5, 30),
-                    'subsample': trial.suggest_float('subsample', 0.6, 0.9),
-                    'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 0.9),
-                }
-                m = LGBMClassifier(**params, class_weight='balanced', random_state=42,
-                                   n_jobs=n_jobs, verbose=-1)
-                scores = []
-                for tr_idx, val_idx in tscv.split(X_scaled):
-                    unique = np.unique(y[tr_idx])
-                    if len(unique) < 3:  # LGBM multiclass needs all classes
-                        continue
-                    fit_kw = {}
-                    if sample_weights is not None:
-                        fit_kw['sample_weight'] = sample_weights[tr_idx]
-                    m.fit(X_scaled[tr_idx], y[tr_idx], **fit_kw)
-                    pred = m.predict(X_scaled[val_idx])
-                    scores.append(f1_score(y[val_idx], pred, average='weighted', zero_division=0))
-                return np.mean(scores) if scores else 0.0
-            
-            study = optuna.create_study(direction='maximize')
-            study.optimize(lgbm_objective, n_trials=n_trials, show_progress_bar=False)
-            best = study.best_params
-            models['lgbm'] = LGBMClassifier(**best, class_weight='balanced', random_state=42,
-                                             n_jobs=n_jobs, verbose=-1)
-            logger.info(f"  LGBM best F1={study.best_value:.4f} depth={best.get('max_depth')}")
-        
-        # --- CatBoost ---
-        if HAS_CATBOOST:
-            cat_threads = None if n_jobs == -1 else max(1, n_jobs)
-            def cat_objective(trial):
-                params = {
-                    'iterations': trial.suggest_int('iterations', 100, 300, step=50),
-                    'depth': trial.suggest_int('depth', 4, 8),
-                    'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.15, log=True),
-                    'l2_leaf_reg': trial.suggest_float('l2_leaf_reg', 1.0, 10.0),
-                    'subsample': trial.suggest_float('subsample', 0.6, 0.9),
-                }
-                m = CatBoostClassifier(**params, loss_function='MultiClass', random_state=42,
-                                       logging_level='Silent', allow_writing_files=False,
-                                       thread_count=cat_threads, bootstrap_type='Bernoulli')
-                scores = []
-                for tr_idx, val_idx in tscv.split(X_scaled):
-                    if len(np.unique(y[tr_idx])) < 2:
-                        continue
-                    fit_kw = {}
-                    if sample_weights is not None:
-                        fit_kw['sample_weight'] = sample_weights[tr_idx]
-                    m.fit(X_scaled[tr_idx], y[tr_idx], **fit_kw)
-                    pred = m.predict(X_scaled[val_idx])
-                    scores.append(f1_score(y[val_idx], pred, average='weighted', zero_division=0))
-                return np.mean(scores) if scores else 0.0
-            
-            study = optuna.create_study(direction='maximize')
-            study.optimize(cat_objective, n_trials=n_trials, show_progress_bar=False)
-            best = study.best_params
-            models['catboost'] = CatBoostClassifier(**best, loss_function='MultiClass', random_state=42,
-                                                     logging_level='Silent', allow_writing_files=False,
-                                                     thread_count=cat_threads, bootstrap_type='Bernoulli')
-            logger.info(f"  CatBoost best F1={study.best_value:.4f} depth={best.get('depth')}")
-        
-        logger.info(f"✅ Optuna tuning complete ({len(models)} models optimized)")
         return models
     
     def _select_features(self, X: pd.DataFrame, y: np.ndarray, max_features: int = 50) -> List[str]:
@@ -660,6 +492,14 @@ class EnsembleTrainer:
         cv_gap = min(cv_gap, max_gap)
         tscv = TimeSeriesSplit(n_splits=5, gap=cv_gap)  # 5 folds with proper gap
         
+        # All expected classes for multi-class classification
+        all_classes = np.array([0, 1, 2])  # SELL=0, HOLD=1, BUY=2
+        
+        # Create and train base models
+        base_models = self._create_base_models()
+
+        all_metrics = {}
+
         # ========== CLASS-BALANCE SAMPLE WEIGHTS ==========
         # XGBoost & CatBoost don't support class_weight='balanced' the same way RF/LGBM do.
         # Compute inverse-frequency weights so XGB/CatBoost also learn minority classes
@@ -676,16 +516,6 @@ class EnsembleTrainer:
             logger.info(f"Class balance weights (SELL/HOLD/BUY): "
                         f"{inv_freq[0]:.2f}/{inv_freq[1]:.2f}/{inv_freq[2]:.2f} "
                         f"(counts: {int(class_counts[0])}/{int(class_counts[1])}/{int(class_counts[2])})")
-
-        # All expected classes for multi-class classification
-        all_classes = np.array([0, 1, 2])  # SELL=0, HOLD=1, BUY=2
-
-        # Create and train base models (Optuna auto-tunes if enabled)
-        base_models = self._create_base_models(
-            X_scaled=X_scaled, y=y_mapped, sample_weights=sample_weights_full
-        )
-
-        all_metrics = {}
 
         def _supports_sample_weight(model_name: str) -> bool:
             # All four base models accept sample_weight in fit().
@@ -912,6 +742,9 @@ class EnsembleTrainer:
         label_map = {0: -1, 1: 0, 2: 1}  # Reverse mapping
         prediction = label_map.get(pred, 0)
         
+        # Get probability for predicted class
+        confidence = float(proba[pred])
+        
         # Build full 3-class probability dict
         # Handle models trained with fewer than 3 classes
         full_proba = [0.0, 0.0, 0.0]
@@ -919,11 +752,6 @@ class EnsembleTrainer:
         for i, cls in enumerate(model_classes):
             if cls < 3:
                 full_proba[int(cls)] = float(proba[i])
-
-        # Get probability for predicted class. Some models are trained with
-        # only 2 observed classes (e.g. [0, 2]), so pred is a class label,
-        # not a direct proba index.
-        confidence = full_proba[int(pred)] if int(pred) < 3 else float(max(proba))
         
         prob_dict = {
             'short': full_proba[0],
@@ -963,7 +791,7 @@ class EnsembleTrainer:
                 
                 results[name] = {
                     'prediction': label_map.get(pred, 0),
-                    'confidence': full_proba[int(pred)] if int(pred) < 3 else float(max(proba)),
+                    'confidence': float(proba[pred]),
                     'probabilities': {
                         'short': full_proba[0],
                         'neutral': full_proba[1],
