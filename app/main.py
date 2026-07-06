@@ -823,11 +823,26 @@ async def get_ai_supervisor_status():
     s = get_settings()
     log = get_last_supervisor_log(limit=100)
     last = log[-1] if log else None
+    configured = bool(s.AI_SUPERVISOR_API_URL and s.AI_SUPERVISOR_API_KEY and s.AI_SUPERVISOR_MODEL)
+    last_verdict = last.get("verdict") if last else None
+    connection_state = "OFF"
+    if s.ENABLE_AI_SUPERVISOR:
+        if not configured:
+            connection_state = "MISCONFIGURED"
+        elif last_verdict == "ERROR":
+            connection_state = "ERROR"
+        elif last:
+            connection_state = "OK"
+        else:
+            connection_state = "READY"
     return {
         "enabled": bool(s.ENABLE_AI_SUPERVISOR),
-        "connected": bool(getattr(market_monitor, "_ai_connected", False)),
+        "configured": configured,
+        "connected": connection_state in {"OK", "READY"},
+        "connection_state": connection_state,
         "last_review": last.get("timestamp") if last else None,
-        "last_verdict": last.get("verdict") if last else None,
+        "last_verdict": last_verdict,
+        "last_error": last.get("reasoning") if last_verdict == "ERROR" else None,
         "last_changes": len(last.get("applied_changes", {})) if last else 0,
         "total_reviews": len(log),
         "api_url": s.AI_SUPERVISOR_API_URL or None,

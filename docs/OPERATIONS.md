@@ -59,7 +59,7 @@ AI_SUPERVISOR_MODEL=openai/gpt-4o-mini
 ```
 
 ### Behaviour
-- Runs every 6 hours, 30 min after auto-tuner (to review fresh state)
+- Runs every 6 hours after auto-tuner and signal postmortem review fresh state
 - Max 4 calls/day to control cost
 - Sends Telegram notification with reasoning after each review
 - Auto-applies safe overrides when LLM confidence ≥ 70% and verdict is OVERRIDE
@@ -68,6 +68,29 @@ AI_SUPERVISOR_MODEL=openai/gpt-4o-mini
 - Only whitelisted settings can be overridden (see `ALLOWED_OVERRIDES` in `app/ai_supervisor.py`)
 - Applies overrides also persist to `history/ai_supervisor_overrides.json` so they survive restart
 - On next startup, `restore_overrides()` re-applies them from disk — no gap between restarts
+
+## Automation Scheduler Flow
+
+Heavy jobs are staggered so model sync, scoring, tuning, postmortem, and AI review do not run on top of each other:
+
+```text
+startup
+  -> monitor positions every POSITION_CHECK_INTERVAL seconds
+  -> scan signals every SIGNAL_CHECK_INTERVAL seconds
+
+every 6 hours, staggered
+  +05m  download cloud models
+  +10m  refresh pair-timeframe scores
+  +15m  evaluate timeframe performance
+  +20m  run auto-tuner
+  +25m  run signal postmortem
+  +30m  run AI Supervisor, if enabled
+
+every 24 hours by default
+  +40m  request cloud training, if enabled
+```
+
+Order is intentional: newer models and score gates come first, auto-tuner updates settings next, postmortem summarizes closed trades, AI Supervisor reviews the latest state last.
 
 ### Manual Trigger
 

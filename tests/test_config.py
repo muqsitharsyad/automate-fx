@@ -1,8 +1,13 @@
-from app.config import get_balance_scaled_safety_limits
+from app.config import get_balance_scaled_safety_limits, get_settings
 
 
-def test_small_balance_safety_allows_two_positions():
-    limits = get_balance_scaled_safety_limits(117.0)
+def test_small_balance_auto_scale_allows_two_positions(monkeypatch):
+    monkeypatch.setenv("SAFETY_MODE_AUTO_SCALE", "true")
+    get_settings.cache_clear()
+    try:
+        limits = get_balance_scaled_safety_limits(117.0)
+    finally:
+        get_settings.cache_clear()
 
     assert limits["max_open_positions"] == 2
     assert limits["max_signals_per_day"] == 4

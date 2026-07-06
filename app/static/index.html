@@ -155,14 +155,14 @@
     .btn-refresh:hover { background: var(--panel-3); border-color: var(--line-strong); transform: translateY(-1px); }
 
     .main {
-      width: min(1280px, calc(100% - 28px));
+      width: min(1440px, calc(100% - 28px));
       margin: 0 auto;
       padding: 18px 0 28px;
       display: grid;
       gap: 14px;
     }
     @media (min-width: 900px) {
-      .main { grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr); }
+      .main { grid-template-columns: minmax(340px, 0.82fr) minmax(0, 1.18fr); }
       .full-width { grid-column: 1 / -1; }
     }
 
@@ -206,8 +206,8 @@
       grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
       gap: 10px;
     }
-    .metric {
-      min-height: 76px;
+    .metric, .ops-item {
+          min-height: 76px;
       padding: 12px 10px;
       border-radius: 7px;
       border: 1px solid rgba(59,95,101,0.58);
@@ -225,7 +225,7 @@
       line-height: 1.05;
       letter-spacing: 0;
     }
-    .metric-label {
+    .metric-label, .ops-label {
       color: var(--muted);
       font-family: var(--font-display);
       font-size: 10px;
@@ -233,6 +233,12 @@
       letter-spacing: 0.1em;
       text-transform: uppercase;
     }
+    .ops-card { grid-column: 1 / -1; }
+    .ops-summary { display: grid; grid-template-columns: 1.05fr 1fr; gap: 16px; align-items: stretch; }
+    .ops-title { margin: 0; color: var(--ink); font-family: var(--font-display); font-size: clamp(28px, 4vw, 52px); line-height: .95; letter-spacing: -.05em; }
+    .ops-copy { margin: 8px 0 0; max-width: 520px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .ops-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .ops-value { color: var(--ink); font-family: var(--font-data); font-size: 20px; font-weight: 800; letter-spacing: -.04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
     .position-item, .signal-card {
       border: 1px solid rgba(59,95,101,0.54);
@@ -569,10 +575,15 @@
       .header-left h1::after { display: none; }
       .main { width: min(100% - 18px, 1280px); padding-top: 10px; }
       .card { padding: 13px; }
+      .ops-summary { grid-template-columns: 1fr; }
+      .ops-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .signals-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .signals-grid { grid-template-columns: 1fr; }
       .hide-mobile { display: none; }
-      .search-input, .search-input:focus { width: 96px; }
+      .search-input, .search-input:focus { width: 120px; }
+      .table-wrap { overflow-x: auto; }
+      table { font-size: 11px; }
+      th, td { padding: 8px; }
       .pos-modal { padding: 18px; }
     }
     @media (prefers-reduced-motion: reduce) {
@@ -600,9 +611,25 @@
   </header>
 
   <main class="main">
-    <!-- Performance Metrics -->
-    <div class="card full-width">
-      <div class="metrics">
+  <section class="card ops-card" aria-labelledby="ops-title">
+    <div class="ops-summary">
+      <div>
+        <span class="card-title">Operations</span>
+        <h2 id="ops-title" class="ops-title">Trade Ops</h2>
+        <p class="ops-copy">Live account, execution safety, and adaptive limits at a glance.</p>
+      </div>
+      <div class="ops-strip">
+        <div class="ops-item"><div id="ops-balance" class="ops-value">$--</div><div class="ops-label">Equity</div></div>
+        <div class="ops-item"><div id="ops-max-pos" class="ops-value">--</div><div class="ops-label">Open Cap</div></div>
+        <div class="ops-item"><div id="ops-risk-cap" class="ops-value">--</div><div class="ops-label">Risk Cap</div></div>
+        <div class="ops-item"><div id="ops-ai" class="ops-value">--</div><div class="ops-label">AI Review</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Performance Metrics -->
+  <div class="card full-width">
+    <div class="metrics">
         <div class="metric">
           <div id="perf-balance" class="metric-value">$--</div>
           <div class="metric-label">Balance</div>
@@ -779,7 +806,8 @@
         </div>
       </div>
       <div id="auto-ai-row" style="margin-top:8px;display:flex;gap:14px;font-size:11px;color:var(--muted);flex-wrap:wrap">
-        <span id="auto-ai-status">🤖 AI: --</span>
+        <span id="auto-ai-status">AI: --</span>
+        <span id="auto-flow-status">Flow: model sync -> scoring -> tuning -> postmortem -> AI</span>
       </div>
       <div id="auto-cloud-message" class="text-dim" style="margin-top:10px;font-size:12px">Cloud status loading...</div>
     </div>
@@ -835,6 +863,8 @@
       const bal = mt5?.account?.balance || data.account_size || 0;
       document.getElementById('balance').textContent = '$' + bal.toFixed(2);
       document.getElementById('perf-balance').textContent = '$' + bal.toFixed(0);
+      const opsBalance = document.getElementById('ops-balance');
+      if (opsBalance) opsBalance.textContent = '$' + bal.toFixed(2);
     }
 
     async function fetchPositions() {
@@ -1013,6 +1043,10 @@
           const riskPct = Number(cloud.safety_limits.max_risk_per_trade) * 100;
           const maxPos = cloud.safety_limits.max_open_positions ?? '--';
           document.getElementById('auto-risk').textContent = riskPct.toFixed(2) + '% / ' + maxPos;
+          const opsRisk = document.getElementById('ops-risk-cap');
+          const opsMax = document.getElementById('ops-max-pos');
+          if (opsRisk) opsRisk.textContent = riskPct.toFixed(2) + '%';
+          if (opsMax) opsMax.textContent = maxPos;
         }
       }
 
@@ -1022,14 +1056,25 @@
 
       if (ai) {
         const el = document.getElementById('auto-ai-status');
+        const flow = document.getElementById('auto-flow-status');
         if (ai.enabled) {
-          const con = ai.connected ? '🟢' : '🔴';
+          const state = ai.connection_state || (ai.connected ? 'OK' : 'ERROR');
           const ver = ai.last_verdict || 'waiting';
           const rev = ai.last_review ? new Date(ai.last_review).toLocaleString() : '--';
           const model = ai.model || '?';
-          el.textContent = `🤖 AI: ${con} ${ver} (last: ${rev} · ${model})`;
+          el.textContent = `AI: ${state} / ${ver} (last: ${rev} · ${model})`;
+          el.className = state === 'ERROR' || state === 'MISCONFIGURED' ? 'text-red' : 'text-green';
+          if (flow) flow.textContent = state === 'ERROR'
+            ? `Flow warning: AI review failed - ${ai.last_error || 'check API settings'}`
+            : 'Flow: model sync -> scoring -> tuning -> postmortem -> AI';
+          const opsAi = document.getElementById('ops-ai');
+          if (opsAi) opsAi.textContent = state;
         } else {
-          el.textContent = '🤖 AI: disabled';
+          el.textContent = 'AI: disabled';
+          el.className = 'text-dim';
+          if (flow) flow.textContent = 'Flow: model sync -> scoring -> tuning -> postmortem. AI disabled.';
+          const opsAi = document.getElementById('ops-ai');
+          if (opsAi) opsAi.textContent = 'OFF';
         }
       }
     }
