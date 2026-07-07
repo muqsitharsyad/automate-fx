@@ -4,10 +4,10 @@
 
 - **One-click Windows start:** use `start_windows.bat` to check/download cloud models, train missing models in GitHub Actions before monitoring starts, start FastAPI, open monitoring at `http://localhost:8000`, and auto-restart the server if it crashes.
 - **Cloud training:** local Windows MT5 exports broker OHLCV data, GitHub Actions trains models, then the PC downloads trained models back into `models/`.
-- **Training schedule:** cloud training and cloud backtest run every 24 hours by default (`CLOUD_TRAINING_INTERVAL_HOURS=24`).
+- **Training schedule:** cloud training runs daily at 22:30 UTC / 05:30 WIB by default (`CLOUD_TRAINING_UTC_HOUR=22`, `CLOUD_TRAINING_UTC_MINUTE=30`) so it avoids London/NY trading windows.
 - **Active universe:** 20 instruments across major FX, selected liquid crosses, Gold, and Silver.
 - **Active timeframes:** `M15`, `M30`, `H1`, `H4`, and `D1`.
-- **Signal safeguards:** pair-timeframe scoring blocks weak combinations, model promotion prevents worse cloud models from overwriting better local models, and the daily target guard treats `$10` as the default minimum target while still allowing stronger post-target entries in `PROTECT` mode.
+- **Signal safeguards:** pair-timeframe scoring blocks weak combinations, model promotion prevents worse cloud models from overwriting better local models, and the daily target guard uses a balance-aware target while still allowing stronger post-target entries in `PROTECT` mode.
 - **Signal Postmortem:** every closed trade is auto-analyzed for win/loss patterns, R-multiple, duration, TP/SL behavior, and common issues (fast SL, spread/spike, TP1 then loss). Insights feed into AI Supervisor for smarter future entries.
 - **Trade management:** small lots below `0.03` close fully at TP1 to avoid BE/$0 exits; larger lots use TP partials again automatically.
 - **Dashboard monitoring:** the dashboard includes a `Trade Ops` summary, `Automation` panel, AI status, process-flow status, and a `Cloud Train` button for manual cloud training.
@@ -83,7 +83,8 @@ GITHUB_REPO=your_repo_name_here
 GITHUB_WORKFLOW_REF=main
 MT5_AUTO_TRADE=false
 DAILY_PROFIT_TARGET_MODE=AUTO
-DAILY_PROFIT_TARGET_MIN_USD=10.0
+DAILY_PROFIT_TARGET_PERCENT=5.0
+DAILY_PROFIT_TARGET_MIN_USD=5.0
 DAILY_PROFIT_TARGET_USD=10.0
 ```
 
@@ -185,8 +186,8 @@ ENABLE_PAIR_TIMEFRAME_SCORING=true
 PAIR_TF_MIN_SCORE=45.0
 PAIR_TF_MIN_LIVE_TRADES=4
 DAILY_PROFIT_TARGET_MODE=AUTO
-DAILY_PROFIT_TARGET_PERCENT=0.5
-DAILY_PROFIT_TARGET_MIN_USD=10.0
+DAILY_PROFIT_TARGET_PERCENT=5.0
+DAILY_PROFIT_TARGET_MIN_USD=5.0
 DAILY_PROFIT_TARGET_MAX_USD=250.0
 DAILY_PROFIT_TARGET_USD=10.0
 DAILY_TARGET_ACTION=PROTECT
@@ -203,7 +204,7 @@ RETRAIN_INTERVAL_HOURS=30
 FORCE_RETRAIN_AFTER_HOURS=72
 ```
 
-The daily target guard can follow balance automatically. With the default `AUTO` mode, the app uses `0.5%` of the current MT5 balance, with a `$10` minimum and `$250` maximum cap. Examples: `$1,000` balance = `$10/day`, `$5,000` balance = `$25/day`, `$10,000` balance = `$50/day`. This is a minimum target objective, not a guaranteed result. With `DAILY_TARGET_ACTION=PROTECT`, the app can keep trading after the minimum target is reached, but only accepts stronger setups and reduces risk using `POST_TARGET_RISK_MULTIPLIER`.
+The daily target guard can follow balance automatically. With the current aggressive `AUTO` mode, the app uses `5%` of the current MT5 balance, with a `$5` minimum and `$250` maximum cap. Examples: `$100` balance = `$5/day`, `$1,000` balance = `$50/day`, `$5,000` balance = `$250/day` cap. This is an aggressive target objective, not a guaranteed result. With `DAILY_TARGET_ACTION=PROTECT`, the app can keep trading after the minimum target is reached, but only accepts stronger setups and reduces risk using `POST_TARGET_MIN_CONFIDENCE` and `POST_TARGET_RISK_MULTIPLIER`.
 
 ## Real Account Safety Mode
 
@@ -639,7 +640,7 @@ Normal operation uses GitHub Actions cloud training every 24 hours. `RETRAIN_INT
 - Added dashboard Automation panel and `Cloud Train` button.
 - Added API endpoints for cloud training status/start and pair-timeframe scoring.
 - Updated model freshness policy to `RETRAIN_INTERVAL_HOURS=30` and `FORCE_RETRAIN_AFTER_HOURS=72` for the 24-hour cloud training cycle.
-- Updated default daily minimum target to `$10`.
+- Updated default daily minimum target to `$5`.
 - Added small-lot TP1 full close to prevent `$0`/breakeven trailing exits on `0.01`/`0.02` lot positions.
 - Fixed Telegram TP notification realized-profit double counting.
 - Aligned cloud backtest SL/TP and trailing simulation with live signal/trade management.

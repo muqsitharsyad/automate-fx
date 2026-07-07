@@ -557,6 +557,29 @@
     .toast.error { border-color: var(--red); color: var(--red); }
     .toast.success { border-color: var(--green); color: var(--green); }
 
+    .log-console {
+      max-height: 360px;
+      overflow: auto;
+      border: 1px solid rgba(59,95,101,0.54);
+      border-radius: 7px;
+      background: rgba(5, 12, 14, 0.58);
+      font-family: var(--font-data);
+      font-size: 11px;
+    }
+    .log-row {
+      display: grid;
+      grid-template-columns: 106px 74px minmax(0, 1fr);
+      gap: 10px;
+      padding: 8px 10px;
+      border-bottom: 1px solid rgba(59,95,101,0.24);
+    }
+    .log-row:last-child { border-bottom: 0; }
+    .log-level { font-weight: 800; letter-spacing: 0.08em; }
+    .log-level.ERROR, .log-level.CRITICAL { color: var(--red); }
+    .log-level.WARNING { color: var(--amber); }
+    .log-level.INFO { color: var(--cyan); }
+    .log-msg { overflow-wrap: anywhere; color: var(--ink); }
+
     .empty {
       padding: 22px;
       text-align: center;
@@ -812,6 +835,20 @@
       <div id="auto-cloud-message" class="text-dim" style="margin-top:10px;font-size:12px">Cloud status loading...</div>
     </div>
 
+    <!-- Console Logs -->
+    <div class="card full-width">
+      <div class="card-header">
+        <span class="card-title">Console Logs</span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span id="logs-count" class="badge badge-dim">0</span>
+          <button onclick="fetchLogs()" class="btn-refresh">Refresh Logs</button>
+        </div>
+      </div>
+      <div id="logs-list" class="log-console">
+        <div class="empty">No important logs yet</div>
+      </div>
+    </div>
+
     <!-- Controls -->
     <div class="card full-width">
       <div class="controls">
@@ -829,6 +866,19 @@
       t.textContent = msg;
       t.className = 'toast show ' + type;
       setTimeout(() => t.className = 'toast', 3000);
+    }
+
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>'"]/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
+      }[c]));
+    }
+
+    function humanTime(value) {
+      if (!value) return '--';
+      const d = new Date(value);
+      if (Number.isNaN(d.getTime())) return escapeHtml(value);
+      return d.toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
     }
 
     async function api(url, opts = {}) {
@@ -1012,6 +1062,26 @@
       }).join('');
     }
 
+    async function fetchLogs() {
+      const data = await api('/api/logs/recent?limit=80&important_only=true');
+      const logs = data?.entries || [];
+      const list = document.getElementById('logs-list');
+      const count = document.getElementById('logs-count');
+      if (count) count.textContent = logs.length;
+      if (!list) return;
+      if (!logs.length) {
+        list.innerHTML = '<div class="empty">No important logs yet</div>';
+        return;
+      }
+      list.innerHTML = logs.map(l => `
+        <div class="log-row" title="${escapeHtml(l.file || '')}">
+          <span class="text-dim">${escapeHtml(l.timestamp_human || l.timestamp || '--')}</span>
+          <span class="log-level ${escapeHtml(l.level || 'INFO')}">${escapeHtml(l.level || 'INFO')}</span>
+          <span class="log-msg">${escapeHtml(l.message || '')}</span>
+        </div>
+      `).join('');
+    }
+
     async function fetchAutomation() {
       const [cloud, scores, ai] = await Promise.all([
         api('/api/cloud-training/status'),
@@ -1157,31 +1227,32 @@
       const pageRows = filtered.slice(start, start + HISTORY_PAGE_SIZE);
 
       tbody.innerHTML = pageRows.map(t => {
-        const time = t.closed_at || t.created_at || '';
-        const pnl = t.total_profit != null ? t.total_profit : (t.profit || 0);
+        const time = t.closed_at_human || humanTime(t.closed_at || t.created_at || t.opened_at);
+        const pnl = Number(t.total_profit != null ? t.total_profit : (t.profit || 0));
         const side = (t.side || '').toUpperCase();
         const isBuy = side.includes('BUY') || side.includes('LONG');
         const sideIcon = isBuy ? '▲' : '▼';
         const sideLabel = isBuy ? 'BUY' : 'SELL';
         const outcome = getTradeOutcome(t);
-        const tf = t.timeframe || '';
+        const pair = escapeHtml(t.pair || '');
+        const tf = escapeHtml(t.timeframe || '');
         const digits = t.pair?.includes('JPY') ? 3 : t.pair?.includes('XAU') ? 2 : 5;
-        const fmt = (v) => v != null ? v.toFixed(digits) : '--';
+        const fmt = (v) => v != null ? Number(v).toFixed(digits) : '--';
         const entry = fmt(t.entry_price);
         const exit = fmt(t.close_price);
         const sl = fmt(t.stop_loss);
 
         return `
           <tr>
-            <td class="text-dim" style="white-space:nowrap">${time.slice(5, 16)}</td>
-            <td style="font-weight:500">${t.pair || ''}</td>
+            <td class="text-dim" style="white-space:nowrap" title="${escapeHtml(t.closed_at || '')}">${escapeHtml(time)}</td>
+            <td style="font-weight:500">${pair}</td>
             <td class="text-dim">${tf}</td>
             <td class="${isBuy ? 'text-green' : 'text-red'}" style="font-weight:600" title="${sideLabel}">${sideIcon}</td>
             <td style="font-family:monospace;font-size:11px">${entry}</td>
             <td style="font-family:monospace;font-size:11px">${exit}</td>
             <td class="text-red" style="font-family:monospace;font-size:11px">${sl}</td>
-            <td><span class="outcome-badge ${outcome.cls}">${outcome.label}</span></td>
-            <td class="text-dim" style="font-size:11px;white-space:nowrap">${outcome.reason}</td>
+            <td><span class="outcome-badge ${outcome.cls}">${escapeHtml(outcome.label)}</span></td>
+            <td class="text-dim" style="font-size:11px;white-space:nowrap">${escapeHtml(outcome.reason)}</td>
             <td class="${pnl >= 0 ? 'text-green' : 'text-red'}" style="font-weight:600;white-space:nowrap">${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}</td>
           </tr>`;
       }).join('');
@@ -1249,6 +1320,7 @@
       setTimeout(fetchSignals, 120);
       setTimeout(fetchHistory, 260);
       setTimeout(fetchModels, 420);
+      setTimeout(fetchLogs, 580);
     }
 
     // Init
@@ -1261,6 +1333,7 @@
     setInterval(fetchModels, 60000);
     setInterval(fetchHistory, 30000);
     setInterval(fetchAutomation, 30000);
+    setInterval(fetchLogs, 45000);
 
     function showPositionDetail(encodedData) {
       let p;

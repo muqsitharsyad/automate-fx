@@ -11,7 +11,7 @@ from loguru import logger
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables"""
-    
+
     # Telegram Configuration
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     GITHUB_REPO: str = ""
     GITHUB_WORKFLOW_REF: str = "main"
     FMP_API_KEY: str = ""
-    
+
     # Trading Configuration
     MIN_CONFIDENCE: float = 0.60  # Lowered from 0.70 to get more daily trades (compensated by smaller lots)
     # Confidence "sweet spot" upper cap. Empirically (2 weeks of live data),
@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     LOT_LOW_CONFIDENCE_MULTIPLIER: float = 0.5  # 60-70% confidence = 0.5x lot (play safe on weak signals)
     LOT_SWEET_SPOT_MIN: float = 0.70   # Lower bound of sweet spot
     LOT_SWEET_SPOT_MAX: float = 0.85   # Upper bound of sweet spot
-    
+
     # Signal Settings
     RR_RATIO: float = 2.0  # Legacy - each strategy mode now has own RR values
     MAX_SIGNALS_PER_DAY: int = 10
@@ -64,7 +64,7 @@ class Settings(BaseSettings):
     ATR_MULT_GOLD_BONUS: float = 1.0      # Gold currently profitable; configurable but no change
     MIN_SL_DISTANCE_GOLD_H1: float = 6.0  # Was 5.0 — extra breathing room during H1 spikes
     JPY_RR_ADJUSTMENT: float = 0.85       # JPY pairs use 85% of standard RR (wider SL = closer TP)
-    
+
     # Risk Management
     REAL_TRADING_SAFETY_MODE: bool = True  # First real-account phase: cap risk/entries until live stats prove stable
     SAFETY_MODE_AUTO_SCALE: bool = False  # Keep explicit safety caps; AI may tune base limits but cannot exceed caps
@@ -77,8 +77,8 @@ class Settings(BaseSettings):
     MAX_DAILY_RISK_PERCENT: float = 5.0  # Max daily risk as % of account
     MAX_DAILY_LOSS_PERCENT: float = 3.0  # Stop trading after this % loss in a day
     DAILY_PROFIT_TARGET_MODE: str = "AUTO"  # AUTO = percentage of balance, FIXED = DAILY_PROFIT_TARGET_USD
-    DAILY_PROFIT_TARGET_PERCENT: float = 0.5  # AUTO target as % of current balance per day
-    DAILY_PROFIT_TARGET_MIN_USD: float = 10.0  # Minimum AUTO target
+    DAILY_PROFIT_TARGET_PERCENT: float = 5.0  # AUTO target as % of current balance per day
+    DAILY_PROFIT_TARGET_MIN_USD: float = 5.0  # Minimum AUTO target; aggressive small-account target
     DAILY_PROFIT_TARGET_MAX_USD: float = 250.0  # Maximum AUTO target; 0 disables cap
     DAILY_PROFIT_TARGET_USD: float = 10.0  # FIXED fallback target
     DAILY_TARGET_ACTION: str = "PROTECT"  # PROTECT = keep trading stronger setups, STOP = stop new entries
@@ -86,7 +86,7 @@ class Settings(BaseSettings):
     POST_TARGET_RISK_MULTIPLIER: float = 0.5
     STOP_TRADING_AFTER_DAILY_TARGET: bool = False  # Legacy override; prefer DAILY_TARGET_ACTION=STOP
     BLOCK_CORRELATED_PAIRS: bool = True  # Don't open if correlated pair already open
-    
+
     # ML Model Quality Safeguards
     MIN_CV_ACCURACY: float = 0.45  # Minimum cross-validation accuracy (lowered to 0.45 to allow more models)
     MIN_REALISTIC_WIN_RATE: float = 0.45  # Minimum realistic backtest win rate (45% + RR 1:2 = Profitable)
@@ -98,16 +98,16 @@ class Settings(BaseSettings):
     ENABLE_PROBABILITY_CALIBRATION: bool = True  # Calibrate ensemble probabilities (isotonic) on a holdout slice
     CALIBRATION_HOLDOUT_FRACTION: float = 0.15   # Fraction of training data reserved for calibration
     BALANCE_CLASS_SAMPLE_WEIGHT: bool = True     # Apply inverse-frequency sample weights to all base models
-    
+
     # Multi-Timeframe Confluence Settings
     ENABLE_MTF_CONFLUENCE: bool = True  # Require multiple timeframes to agree before signal
     MTF_MIN_AGREEMENT: int = 1  # Min 1 TF agreement (more signals for small account growth)
     ONLY_TRADE_TRENDING: bool = True  # Only trade when ADX indicates trending market
-    
+
     # Disable specific timeframes from auto-trading (still used for confluence analysis)
     # Comma-separated, e.g. "H4" or "H4,M15"
     DISABLED_TRADE_TIMEFRAMES: str = ""  # Re-enabled all timeframes for maximum entry opportunities
-    
+
     # Trading Session Filter (UTC hours)
     # Optimized from 134 live trades: hours 02-06 UTC are net losers (-$73.74),
     # while London open (07-08) and NY session (16-19) are profitable.
@@ -116,19 +116,19 @@ class Settings(BaseSettings):
     TRADING_SESSION_END: int = 21    # 9 PM UTC (NY close + buffer)
     TRADING_SESSION_EARLY_START: int = 5  # 5 AM UTC (D1 signals only — less time-sensitive)
     ENABLE_SESSION_FILTER: bool = True  # Enable/disable session filter
-    
+
     # Weekend Protection
     # Block new H4 entries after this hour (UTC) on Friday to avoid weekend gap risk
     WEEKEND_H4_CUTOFF_HOUR: int = 12  # Friday 12:00 UTC = no new H4 after this
     WEEKEND_H1_CUTOFF_HOUR: int = 18  # Friday 18:00 UTC = no new H1 after this
     ENABLE_WEEKEND_PROTECTION: bool = True  # Enable/disable weekend entry protection
     PRE_WEEKEND_CLOSE_H4: bool = True  # Auto-close H4 positions before weekend if in profit
-    
+
     # Model Settings
     RETRAIN_INTERVAL_HOURS: int = 30  # Cloud-trained models stay valid across the 24h training cycle
     RETRAIN_CHECK_INTERVAL_HOURS: int = 4  # How often to check for outdated models (default 4h)
     LOOKBACK_BARS: int = 1000  # Legacy fallback
-    
+
     # Per-Timeframe LOOKBACK_BARS (optimal for each timeframe)
     LOOKBACK_BARS_M5: int = 8000   # M5: ~27 days of data (scalping)
     LOOKBACK_BARS_M15: int = 2500  # M15: broker terminal may reject larger history requests
@@ -136,18 +136,20 @@ class Settings(BaseSettings):
     LOOKBACK_BARS_H1: int = 3000   # H1: ~4 months of data (3000 hours)
     LOOKBACK_BARS_H4: int = 1800   # H4: ~10 months of data (7200 hours)
     LOOKBACK_BARS_D1: int = 1500   # D1: ~6 years of data (1500 days)
-    
+
     RETRAIN_ON_STARTUP: bool = False  # Retrain outdated models before first signal (delays startup, disabled by default to save PC resources)
     FORCE_RETRAIN_AFTER_HOURS: int = 72  # FORCE retrain only after cloud training missed multiple cycles
     ENABLE_AUTO_RETRAIN: bool = False # Enable/disable automatic background retraining (disable to save PC resources)
     ENABLE_CLOUD_TRAINING: bool = True  # Run MT5 export + GitHub cloud training from app scheduler
-    CLOUD_TRAINING_INTERVAL_HOURS: int = 24
+    CLOUD_TRAINING_INTERVAL_HOURS: int = 24  # Backward-compatible status value; scheduler uses fixed UTC clock below
+    CLOUD_TRAINING_UTC_HOUR: int = 22
+    CLOUD_TRAINING_UTC_MINUTE: int = 30
     CLOUD_TRAINING_RUN_ON_STARTUP: bool = False
     CLOUD_TRAINING_TIMEOUT_MINUTES: int = 120
     REQUIRE_ALL_MODELS_ON_STARTUP: bool = True
     STARTUP_TRAIN_MISSING_MODELS: bool = True
     STARTUP_ALLOW_MISSING_MODELS: bool = False
-    
+
     # Backtest Settings (days of recent data to test)
     # Larger windows = more reliable WR estimate (less noise) but slower & may include stale regime
     BACKTEST_DAYS_M5: int = 7     # M5: 1 week
@@ -287,14 +289,14 @@ class Settings(BaseSettings):
     MT5_LOT_SIZE: float = 0.01  # Default lot size for trades
     MT5_LOT_SIZE_XAUUSD: float = 0.01  # Reduced lot for Gold (high volatility)
     MT5_CENT_ACCOUNT: bool = False  # True jika menggunakan akun Standard Cent (lot 1,000 units)
-    
+
     # Max Trade Age per Timeframe (Pro Trader Style)
     # Trade will be auto-closed if older than this (in hours)
     MT5_MAX_TRADE_AGE_H1: int = 24   # H1: max 1 day (intraday)
     MT5_MAX_TRADE_AGE_H4: int = 72   # H4: max 3 days (short swing)
     MT5_MAX_TRADE_AGE_D1: int = 120  # D1: max 5 days (swing)
     MT5_MAX_TRADE_AGE_DEFAULT: int = 48  # Default for other timeframes
-    
+
     # Training Resource Configuration
     # Set based on your PC specs - higher values = faster training but more CPU/RAM usage
     TRAINING_N_JOBS: int = 1        # Number of parallel jobs (-1 = all cores, 1 = single core)
@@ -302,7 +304,7 @@ class Settings(BaseSettings):
     TRAINING_MAX_DEPTH: int = 6     # Max depth of trees (deeper = more complex but slower)
     TRAINING_HIGH_PERFORMANCE: bool = False  # Enable high performance mode (uses all resources)
     BLOCK_SIGNALS_IF_OUTDATED: bool = True  # Block signals if models are outdated, retrain first
-    
+
     # ===== AI Supervisor (LLM sanity check) =====
     # Runs every 6 hours after auto-tuner and signal postmortem to review current bot state
     # and suggest/apply setting overrides via LLM. Rate-limited to 4 calls/day.
@@ -312,12 +314,12 @@ class Settings(BaseSettings):
     AI_SUPERVISOR_MODEL: str = "cx/gpt-5.4-mini"  # e.g. gpt-4o-mini, anthropic/claude-3.5-sonnet, google/gemini-flash-1.5
 
     LOG_LEVEL: str = "INFO"
-    
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
         extra = "ignore"
-    
+
     def update_account_size(self, new_size: float):
         """Update account size dynamically (from MT5 balance)"""
         self.ACCOUNT_SIZE = new_size
@@ -339,9 +341,9 @@ def get_dynamic_daily_profit_target(account_size: float | None = None) -> float:
         return round(max(fixed_target, 0.0), 2)
 
     balance = float(account_size if account_size is not None else getattr(settings, "ACCOUNT_SIZE", 0.0))
-    percent = max(float(getattr(settings, "DAILY_PROFIT_TARGET_PERCENT", 0.5)), 0.0)
+    percent = max(float(getattr(settings, "DAILY_PROFIT_TARGET_PERCENT", 5.0)), 0.0)
     target = balance * percent / 100.0
-    target = max(target, float(getattr(settings, "DAILY_PROFIT_TARGET_MIN_USD", 10.0)))
+    target = max(target, float(getattr(settings, "DAILY_PROFIT_TARGET_MIN_USD", 5.0)))
 
     max_target = float(getattr(settings, "DAILY_PROFIT_TARGET_MAX_USD", 250.0))
     if max_target > 0:
@@ -390,26 +392,26 @@ def get_balance_scaled_safety_limits(account_size: float | None = None) -> dict:
 
 def sync_account_size_from_mt5():
     """Sync account size from MT5 balance if connected
-    
+
     Standard Cent accounts report balance in cents (USC).
     e.g., $100 deposit → MT5 shows 10,000 USC.
     We convert to real USD for all internal calculations.
     """
     try:
         from app.trading.mt5_trader import mt5_trader
-        
+
         if mt5_trader.connected:
             account_info = mt5_trader.get_account_info()
             if account_info and account_info.get('balance'):
                 new_balance = account_info['balance']
                 settings = get_settings()
-                
+
                 # Cent account: convert from cents to USD
                 if settings.MT5_CENT_ACCOUNT:
                     new_balance = new_balance / 100.0
-                
+
                 old_balance = settings.ACCOUNT_SIZE
-                
+
                 # Update if balance changed significantly (>1% difference)
                 if abs(new_balance - old_balance) / max(old_balance, 1) > 0.01:
                     settings.update_account_size(new_balance)
@@ -427,17 +429,17 @@ def sync_account_size_from_mt5():
 def get_lookback_bars(timeframe: str) -> int:
     """
     Get optimal LOOKBACK_BARS for specific timeframe.
-    
+
     Args:
         timeframe: Trading timeframe (H1, H4, D1, etc.)
-    
+
     Returns:
         Number of bars to fetch for training/analysis
     """
     settings = get_settings()
-    
+
     timeframe_upper = timeframe.upper()
-    
+
     if timeframe_upper == "M5":
         return getattr(settings, 'LOOKBACK_BARS_M5', 8000)
     elif timeframe_upper == "M15":
@@ -592,7 +594,7 @@ CORRELATED_PAIRS = {
 
 def _parse_log_date(filename: str) -> datetime | None:
     """Parse date from log filename (e.g. app_2026-04-29_14-31-30_470558.log).
-    
+
     Using filename date is more reliable than mtime on Windows, where mtime
     can be updated when a file is opened/read, making old files appear recent.
     """
@@ -609,17 +611,17 @@ def cleanup_old_logs(max_age_days: int = 3) -> int:
     """
     Delete log files older than specified days.
     Uses filename date (not mtime) for reliable detection on Windows.
-    
+
     Args:
         max_age_days: Maximum age of log files to keep (default 3 days)
-        
+
     Returns:
         Number of files deleted
     """
     deleted_count = 0
     cutoff_date = datetime.now() - timedelta(days=max_age_days)
     cutoff_date_errors = datetime.now() - timedelta(days=7)  # Error logs kept 7 days
-    
+
     try:
         # Clean up app logs (3 days retention)
         for log_file in LOGS_DIR.glob("app_*.log"):
@@ -627,26 +629,26 @@ def cleanup_old_logs(max_age_days: int = 3) -> int:
             if file_date is None:
                 # Fallback to mtime if filename format is unexpected
                 file_date = datetime.fromtimestamp(log_file.stat().st_mtime)
-            
+
             if file_date < cutoff_date:
                 log_file.unlink()
                 deleted_count += 1
                 logger.debug(f"Deleted old log: {log_file.name}")
-        
+
         # Clean up error logs (7 days retention)
         for log_file in LOGS_DIR.glob("errors_*.log"):
             file_date = _parse_log_date(log_file.name)
             if file_date is None:
                 file_date = datetime.fromtimestamp(log_file.stat().st_mtime)
-            
+
             if file_date < cutoff_date_errors:
                 log_file.unlink()
                 deleted_count += 1
                 logger.debug(f"Deleted old error log: {log_file.name}")
-        
+
         if deleted_count > 0:
             logger.info(f"🗑️ Cleaned up {deleted_count} old log files (app: {max_age_days}d, errors: 7d)")
-        
+
         return deleted_count
     except Exception as e:
         logger.error(f"Error cleaning up logs: {e}")

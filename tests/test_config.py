@@ -13,3 +13,15 @@ def test_small_balance_auto_scale_allows_two_positions(monkeypatch):
     assert limits["max_signals_per_day"] == 4
     assert limits["max_risk_per_trade"] == 0.003
     assert limits["max_daily_loss_percent"] == 1.0
+
+def test_aggressive_daily_target_defaults(monkeypatch):
+    monkeypatch.delenv("DAILY_PROFIT_TARGET_PERCENT", raising=False)
+    monkeypatch.delenv("DAILY_PROFIT_TARGET_MIN_USD", raising=False)
+    get_settings.cache_clear()
+    try:
+        settings = get_settings()
+        assert settings.DAILY_PROFIT_TARGET_PERCENT == 5.0
+        assert settings.DAILY_PROFIT_TARGET_MIN_USD == 5.0
+        assert settings.POST_TARGET_MIN_CONFIDENCE == 0.80
+    finally:
+        get_settings.cache_clear()

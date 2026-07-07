@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import List, Dict, Optional
 import time
+import re
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -24,7 +25,7 @@ import numpy as np
 
 from .config import get_settings, TRADING_PAIRS, PAIR_NAMES, TIMEFRAMES, LOGS_DIR, cleanup_old_logs
 from .schemas import (
-    Signal, TradingPair, TrainRequest, TrainResult, 
+    Signal, TradingPair, TrainRequest, TrainResult,
     SystemStatus, MonitorStatus, SignalSide
 )
 from .signals.generator import signal_generator
@@ -43,10 +44,10 @@ class NaNSafeJSONEncoder(json.JSONEncoder):
         if isinstance(obj, np.ndarray):
             return obj.tolist()
         return super().default(obj)
-    
+
     def encode(self, obj):
         return super().encode(self._sanitize(obj))
-    
+
     def _sanitize(self, obj):
         if isinstance(obj, dict):
             return {k: self._sanitize(v) for k, v in obj.items()}
@@ -82,6 +83,68 @@ def sanitize_float(value, default=None):
         if math.isnan(value) or math.isinf(value):
             return default
     return value
+
+
+def format_human_datetime(value) -> Optional[str]:
+    """Return dashboard-friendly local date/time without changing stored raw value."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+                try:
+                    dt = datetime.strptime(text[:19], fmt)
+                    break
+                except ValueError:
+                    continue
+            else:
+                return text
+    return dt.strftime("%d %b %Y %H:%M")
+
+
+IMPORTANT_LOG_LEVELS = {"WARNING", "ERROR", "CRITICAL"}
+IMPORTANT_LOG_KEYWORDS = (
+    "failed", "error", "warning", "blocked", "skip", "rejected", "executed", "closed",
+    "daily", "risk", "target", "mt5", "ai supervisor", "trade", "signal",
+)
+SECRET_RE = re.compile(r"(?i)(api[_-]?key|token|password|secret|authorization)(\s*[=:]\s*)([^\s,;]+)")
+
+
+def redact_log_line(line: str) -> str:
+    return SECRET_RE.sub(r"\1\2[REDACTED]", line).strip()
+
+
+def parse_log_line(line: str) -> dict:
+    text = redact_log_line(line)
+    parts = [p.strip() for p in text.split(" | ", 2)]
+    if len(parts) == 3:
+        timestamp, level, rest = parts
+        source, _, message = rest.partition(" - ")
+        source = source or None
+        message = message or rest
+    else:
+        timestamp, level, source, message = None, "INFO", None, text
+
+    return {
+        "timestamp": timestamp,
+        "timestamp_human": format_human_datetime(timestamp),
+        "level": level.strip().upper(),
+        "source": source,
+        "message": message,
+    }
+
+
+def is_important_log(entry: dict) -> bool:
+    level = entry.get("level", "").upper()
+    message = (entry.get("message") or "").lower()
+    return level in IMPORTANT_LOG_LEVELS or any(keyword in message for keyword in IMPORTANT_LOG_KEYWORDS)
 
 
 def ensure_signal_generation_allowed():
@@ -136,10 +199,10 @@ _monitor_start_task: asyncio.Task | None = None
 async def lifespan(app: FastAPI):
     """Application lifespan handler"""
     logger.info("Starting Automate Analysis Forex...")
-    
+
     # Cleanup old logs on startup
     cleanup_old_logs(max_age_days=3)
-    
+
     # Restore AI Supervisor overrides from last cycle (survive restart)
     try:
         from .ai_supervisor import restore_overrides
@@ -162,9 +225,9 @@ async def lifespan(app: FastAPI):
 
     global _monitor_start_task
     _monitor_start_task = asyncio.create_task(start_monitor_background())
-    
+
     yield
-    
+
     # Cleanup
     logger.info("Shutting down...")
     try:
@@ -223,7 +286,7 @@ async def get_configured_pairs():
             parts = model_file.stem.split("_")
             if len(parts) >= 1:
                 trained_pairs.add(parts[0])
-    
+
     return {
         "pairs": TRADING_PAIRS,
         "pair_names": PAIR_NAMES,
@@ -238,16 +301,16 @@ async def get_configured_pairs():
 async def get_status():
     """Get system status"""
     settings = get_settings()
-    
+
     models_dir = Path("models")
     models_loaded = {
         pair: (models_dir / f"{pair}_H1.joblib").exists()
         for pair in TRADING_PAIRS
     }
-    
+
     # Get risk management status
     risk_status = market_monitor.get_risk_management_status()
-    
+
     return SystemStatus(
         status="running",
         version="2.0.0",
@@ -266,6 +329,30 @@ async def get_status():
 async def health_check():
     """Health check endpoint"""
     return {"status": "healthy", "timestamp": datetime.now().isoformat()}
+
+
+@app.get("/api/logs/recent")
+async def get_recent_logs(limit: int = 80, important_only: bool = True):
+    """Return recent redacted operational logs for remote dashboard diagnostics."""
+    limit = max(1, min(limit, 300))
+    entries = []
+    log_files = sorted(LOGS_DIR.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:6]
+
+    for log_file in log_files:
+        try:
+            lines = log_file.read_text(encoding="utf-8", errors="ignore").splitlines()[-500:]
+        except OSError:
+            continue
+        for line in reversed(lines):
+            entry = parse_log_line(line)
+            if important_only and not is_important_log(entry):
+                continue
+            entry["file"] = log_file.name
+            entries.append(entry)
+            if len(entries) >= limit:
+                return {"entries": entries, "limit": limit, "important_only": important_only}
+
+    return {"entries": entries, "limit": limit, "important_only": important_only}
 
 
 @app.post("/api/logs/cleanup")
@@ -307,18 +394,18 @@ async def get_signal(pair: str, timeframe: str = "H1"):
     """Get signal for a specific pair"""
     ensure_signal_generation_allowed()
     pair = pair.upper().replace("/", "")
-    
+
     if pair not in TRADING_PAIRS:
         raise HTTPException(status_code=404, detail=f"Pair {pair} not supported")
-    
+
     if timeframe not in TIMEFRAMES:
         raise HTTPException(status_code=400, detail=f"Invalid timeframe: {timeframe}")
-    
+
     signal = signal_generator.generate_signal(pair, timeframe)
-    
+
     if signal is None:
         raise HTTPException(status_code=500, detail="Failed to generate signal")
-    
+
     return signal
 
 
@@ -327,12 +414,12 @@ async def get_multi_timeframe_signal(pair: str):
     """Get multi-timeframe signal with confluence analysis"""
     ensure_signal_generation_allowed()
     pair = pair.upper().replace("/", "")
-    
+
     if pair not in TRADING_PAIRS:
         raise HTTPException(status_code=404, detail=f"Pair {pair} not supported")
-    
+
     mtf_signal = signal_generator.generate_multi_timeframe_signal(pair)
-    
+
     return mtf_signal
 
 
@@ -341,20 +428,20 @@ async def get_market_health(pair: str, timeframe: str = "H1"):
     """Get market health for a pair"""
     ensure_signal_generation_allowed()
     pair = pair.upper().replace("/", "")
-    
+
     if pair not in TRADING_PAIRS:
         raise HTTPException(status_code=404, detail=f"Pair {pair} not supported")
-    
+
     df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=500)
-    
+
     if df.empty:
         raise HTTPException(status_code=500, detail="Failed to fetch data")
-    
+
     signal = signal_generator.generate_signal(pair, timeframe)
-    
+
     if signal and signal.market_health:
         return signal.market_health
-    
+
     return {"error": "Could not compute market health"}
 
 
@@ -363,12 +450,12 @@ async def get_market_health(pair: str, timeframe: str = "H1"):
 @app.post("/api/train")
 async def train_all_models(background_tasks: BackgroundTasks, request: TrainRequest = None):
     """Train models for all pairs"""
-    
+
     async def train_task():
         results = []
         pairs = [request.pair] if request and request.pair else TRADING_PAIRS
         timeframes = request.timeframes if request and request.timeframes else ["H1"]
-        
+
         for pair in pairs:
             for tf in timeframes:
                 try:
@@ -379,12 +466,12 @@ async def train_all_models(background_tasks: BackgroundTasks, request: TrainRequ
                 except Exception as e:
                     logger.error(f"Training error for {pair} {tf}: {e}")
                     results.append({"pair": pair, "timeframe": tf, "error": str(e)})
-        
+
         return results
-    
+
     # Run training in background
     background_tasks.add_task(train_task)
-    
+
     return {"message": "Training started in background", "pairs": TRADING_PAIRS}
 
 
@@ -392,17 +479,17 @@ async def train_all_models(background_tasks: BackgroundTasks, request: TrainRequ
 async def train_pair_model(pair: str, timeframe: str = "H1"):
     """Train model for a specific pair"""
     pair = pair.upper().replace("/", "")
-    
+
     if pair not in TRADING_PAIRS:
         raise HTTPException(status_code=404, detail=f"Pair {pair} not supported")
-    
+
     df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=1000)
-    
+
     if df.empty:
         raise HTTPException(status_code=500, detail="Failed to fetch data")
-    
+
     result = train_model(df, pair, timeframe)
-    
+
     return result
 
 
@@ -410,15 +497,15 @@ async def train_pair_model(pair: str, timeframe: str = "H1"):
 async def get_models_info():
     """Get info about all trained models"""
     from .ml.trainer import get_training_models
-    
+
     models = get_all_models_info()
     settings = get_settings()
     retrain_hours = settings.RETRAIN_INTERVAL_HOURS
-    
+
     # Get currently training models
     training_models = get_training_models()
     training_keys = {m['key'] for m in training_models}
-    
+
     # Calculate summary
     total = len(models)
     trained = sum(1 for m in models if m['exists'])
@@ -427,7 +514,7 @@ async def get_models_info():
     # Need retrain = trained but age > RETRAIN_INTERVAL_HOURS
     need_retrain = sum(1 for m in models if m['exists'] and (m['age_hours'] is None or m['age_hours'] > retrain_hours))
     training_count = len(training_models)
-    
+
     # Add training status to each model
     for model in models:
         key = f"{model['pair']}_{model['timeframe']}"
@@ -437,7 +524,7 @@ async def get_models_info():
             if tm['key'] == key:
                 model['training_elapsed'] = tm['elapsed_seconds']
                 break
-    
+
     return {
         "summary": {
             "total": total,
@@ -455,9 +542,9 @@ async def get_models_info():
 async def get_training_status():
     """Get status of models currently being trained"""
     from .ml.trainer import get_training_models, is_any_training_in_progress
-    
+
     training_models = get_training_models()
-    
+
     return {
         "is_training": is_any_training_in_progress(),
         "training_count": len(training_models),
@@ -469,21 +556,21 @@ async def get_training_status():
 async def retrain_outdated_models(background_tasks: BackgroundTasks):
     """Manually trigger retraining of outdated models"""
     from .ml.trainer import get_outdated_models
-    
+
     outdated = get_outdated_models(get_settings().RETRAIN_INTERVAL_HOURS)
-    
+
     if not outdated:
         return {
             "message": "All models are up-to-date",
             "outdated_count": 0,
             "models": []
         }
-    
+
     async def retrain_task():
         await market_monitor._check_and_retrain_outdated_models()
-    
+
     background_tasks.add_task(retrain_task)
-    
+
     return {
         "message": f"Retraining {len(outdated)} outdated models in background",
         "outdated_count": len(outdated),
@@ -524,7 +611,7 @@ async def get_scheduler_status():
             "running": False,
             "message": "Scheduler not initialized"
         }
-    
+
     jobs = []
     for job in market_monitor.scheduler.get_jobs():
         next_run = job.next_run_time.isoformat() if job.next_run_time else None
@@ -534,7 +621,7 @@ async def get_scheduler_status():
             "next_run": next_run,
             "trigger": str(job.trigger)
         })
-    
+
     return {
         "running": market_monitor.scheduler.running,
         "jobs": jobs,
@@ -547,16 +634,16 @@ async def sync_account_balance():
     """Manually sync account size from MT5 balance"""
     from app.config import sync_account_size_from_mt5
     from app.trading.mt5_trader import mt5_trader
-    
+
     if not mt5_trader.connected:
         raise HTTPException(status_code=400, detail="MT5 not connected")
-    
+
     success = sync_account_size_from_mt5()
     account_info = mt5_trader.get_account_info()
-    
+
     # Convert cent balance to USD for display
     is_cent = getattr(_settings, 'MT5_CENT_ACCOUNT', False)
-    
+
     if success and account_info:
         display_balance = account_info['balance'] / 100.0 if is_cent else account_info['balance']
         display_equity = account_info['equity'] / 100.0 if is_cent else account_info['equity']
@@ -581,14 +668,14 @@ async def sync_account_balance():
 async def get_model_reliability(pair: str, timeframe: str = "H1"):
     """Get model reliability score and metrics"""
     pair = pair.upper()
-    
+
     trainer = get_trainer(pair, timeframe)
     if not trainer.models:
         raise HTTPException(status_code=404, detail=f"Model not found for {pair} {timeframe}")
-    
+
     reliability = trainer.get_reliability_score()
     metrics = trainer.get_metrics()
-    
+
     return {
         "pair": pair,
         "timeframe": timeframe,
@@ -603,26 +690,26 @@ async def get_model_reliability(pair: str, timeframe: str = "H1"):
 async def run_backtest(pair: str, timeframe: str = "H1", test_size: float = 0.2):
     """Run backtest on a model to evaluate its out-of-sample performance"""
     pair = pair.upper()
-    
+
     trainer = get_trainer(pair, timeframe)
     if not trainer.models:
         raise HTTPException(status_code=404, detail=f"Model not found for {pair} {timeframe}")
-    
+
     # Fetch data (sync function, run in thread pool)
     loop = asyncio.get_event_loop()
     df = await loop.run_in_executor(None, lambda: data_fetcher.fetch_ohlcv(pair, timeframe, limit=2000))
     if df is None or df.empty:
         raise HTTPException(status_code=500, detail="Failed to fetch data for backtesting")
-    
+
     # Run backtest with correct timeframe parameters
     results = trainer.backtest(df, test_size=test_size, timeframe=timeframe)
-    
+
     if 'error' in results:
         raise HTTPException(status_code=400, detail=results['error'])
-    
+
     # Save updated model with backtest results
     trainer.save(pair, timeframe)
-    
+
     return {
         "pair": pair,
         "timeframe": timeframe,
@@ -634,7 +721,7 @@ async def run_backtest(pair: str, timeframe: str = "H1", test_size: float = 0.2)
 @app.get("/api/models/reliability-summary")
 async def get_all_models_reliability(refresh: bool = False):
     """Get reliability summary for all models
-    
+
     Args:
         refresh: If True, force reload models from file to get latest backtest results
     """
@@ -646,9 +733,9 @@ async def get_all_models_reliability(refresh: bool = False):
         and now - float(_MODEL_SUMMARY_CACHE.get("timestamp", 0.0)) < _MODEL_SUMMARY_CACHE_SECONDS
     ):
         return _MODEL_SUMMARY_CACHE["data"]
-    
+
     results = []
-    
+
     for pair in TRADING_PAIRS:
         for tf in SIGNAL_TIMEFRAMES:
             # Use force_reload when refresh=True to get latest backtest results
@@ -674,26 +761,26 @@ async def get_all_models_reliability(refresh: bool = False):
                     "total_trades": reliability.get('total_trades'),
                     "needs_backtest": not bool(trainer.backtest_results)
                 })
-    
+
     # Sort by realistic_win_rate first, then score
     results.sort(key=lambda x: (sanitize_float(x.get('realistic_win_rate'), 0), sanitize_float(x['score'], 0)), reverse=True)
-    
+
     # Calculate overall stats
     if results:
         # Only include models with valid scores in average
         valid_scores = [r['score'] for r in results if r['score'] and r['score'] > 0]
         avg_score = sum(valid_scores) / len(valid_scores) if valid_scores else 0
-        
+
         # Calculate average realistic win rate
         valid_wr = [r['realistic_win_rate'] for r in results if r.get('realistic_win_rate') and r['realistic_win_rate'] > 0]
         avg_realistic_wr = sum(valid_wr) / len(valid_wr) if valid_wr else 0
-        
+
         excellent = sum(1 for r in results if r['rating'] == 'Excellent')
         good = sum(1 for r in results if r['rating'] == 'Good')
         fair = sum(1 for r in results if r['rating'] == 'Fair')
         poor = sum(1 for r in results if r['rating'] == 'Poor')
         unknown = sum(1 for r in results if r['rating'] == 'Unknown')
-        
+
         # Total TP/SL hits
         total_tp = sum(r.get('tp_hits') or 0 for r in results)
         total_sl = sum(r.get('sl_hits') or 0 for r in results)
@@ -702,9 +789,9 @@ async def get_all_models_reliability(refresh: bool = False):
         avg_realistic_wr = 0
         excellent = good = fair = poor = unknown = 0
         total_tp = total_sl = 0
-    
+
     from .ml.trainer import is_any_training_in_progress, get_retrain_epoch
-    
+
     payload = {
         "summary": {
             "average_score": sanitize_float(round(avg_score, 1), 0),
@@ -857,7 +944,7 @@ async def start_monitor():
     """Start real-time monitoring"""
     if market_monitor.is_running:
         return {"message": "Monitor already running", "status": market_monitor.get_status().model_dump()}
-    
+
     await market_monitor.start()
     return {"message": "Monitor started", "status": market_monitor.get_status().model_dump()}
 
@@ -867,7 +954,7 @@ async def stop_monitor():
     """Stop real-time monitoring"""
     if not market_monitor.is_running:
         return {"message": "Monitor not running"}
-    
+
     await market_monitor.stop()
     return {"message": "Monitor stopped"}
 
@@ -885,9 +972,9 @@ async def trigger_analysis(pair: str = None):
         pair = pair.upper().replace("/", "")
         if pair not in TRADING_PAIRS:
             raise HTTPException(status_code=404, detail=f"Pair {pair} not supported")
-    
+
     signals = await market_monitor.analyze_now(pair)
-    
+
     return {"analyzed": len(signals), "signals": {k: v.model_dump() for k, v in signals.items()}}
 
 
@@ -905,7 +992,7 @@ async def send_telegram_message(message: str):
     """Send a custom message to Telegram"""
     if not message:
         raise HTTPException(status_code=400, detail="Message required")
-    
+
     sent = await telegram_notifier.send_message(message)
     return {"sent": sent}
 
@@ -916,19 +1003,19 @@ async def send_telegram_message(message: str):
 async def get_market_data(pair: str, timeframe: str = "H1", limit: int = 100):
     """Get market data for a pair"""
     pair = pair.upper().replace("/", "")
-    
+
     if pair not in TRADING_PAIRS:
         raise HTTPException(status_code=404, detail=f"Pair {pair} not supported")
-    
+
     df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=limit)
-    
+
     if df.empty:
         raise HTTPException(status_code=500, detail="Failed to fetch data")
-    
+
     # Convert to list of records
     df = df.reset_index()
     df.columns = df.columns.str.lower()
-    
+
     return df.to_dict(orient='records')
 
 
@@ -947,11 +1034,11 @@ async def get_signal_history(pair: str = None, limit: int = 50):
     # For now, return last signals from monitor
     # In a full implementation, this would query a database
     signals = market_monitor.get_last_signals()
-    
+
     if pair:
         pair = pair.upper().replace("/", "")
         signals = {k: v for k, v in signals.items() if k.startswith(pair)}
-    
+
     return {"signals": {k: v.model_dump() for k, v in signals.items()}}
 
 
@@ -961,16 +1048,16 @@ async def get_signal_history(pair: str = None, limit: int = 50):
 async def get_mt5_status():
     """Get MT5 connection status and positions"""
     from .trading import mt5_trader
-    
+
     settings = get_settings()
-    
+
     if not settings.MT5_AUTO_TRADE:
         return {
             "enabled": False,
             "connected": False,
             "message": "MT5 Auto Trading is disabled in settings"
         }
-    
+
     now = time.time()
     cached = _MT5_STATUS_CACHE.get("data")
     if cached is not None and now - float(_MT5_STATUS_CACHE.get("timestamp", 0.0)) < _MT5_STATUS_CACHE_SECONDS:
@@ -986,23 +1073,23 @@ async def get_mt5_status():
 async def get_mt5_account():
     """Get MT5 account information (balance, equity, etc.)"""
     from .trading import mt5_trader
-    
+
     settings = get_settings()
-    
+
     if not settings.MT5_AUTO_TRADE:
         return {
             "connected": False,
             "account": None,
             "message": "MT5 Auto Trading is disabled"
         }
-    
+
     if not mt5_trader.connected:
         return {
             "connected": False,
             "account": None,
             "message": "MT5 not connected"
         }
-    
+
     account_info = await asyncio.to_thread(mt5_trader.get_account_info)
     return {
         "connected": True,
@@ -1014,12 +1101,12 @@ async def get_mt5_account():
 async def get_mt5_positions():
     """Get current MT5 positions"""
     from .trading import mt5_trader
-    
+
     settings = get_settings()
-    
+
     if not settings.MT5_AUTO_TRADE:
         return {"positions": [], "message": "MT5 Auto Trading is disabled"}
-    
+
     positions = await asyncio.to_thread(mt5_trader.get_positions)
     return {"positions": positions}
 
@@ -1028,14 +1115,14 @@ async def get_mt5_positions():
 async def connect_mt5():
     """Manually connect to MT5"""
     from .trading import mt5_trader
-    
+
     settings = get_settings()
-    
+
     if not settings.MT5_ACCOUNT or not settings.MT5_PASSWORD or not settings.MT5_SERVER:
         raise HTTPException(status_code=400, detail="MT5 credentials not configured")
-    
+
     connected = await mt5_trader.connect()
-    
+
     if connected:
         return {"success": True, "message": "Connected to MT5"}
     else:
@@ -1046,7 +1133,7 @@ async def connect_mt5():
 async def disconnect_mt5():
     """Manually disconnect from MT5"""
     from .trading import mt5_trader
-    
+
     mt5_trader.disconnect()
     return {"success": True, "message": "Disconnected from MT5"}
 
@@ -1055,9 +1142,9 @@ async def disconnect_mt5():
 async def close_mt5_position(ticket: int):
     """Close a specific MT5 position"""
     from .trading import mt5_trader
-    
+
     result = await mt5_trader.close_position(ticket)
-    
+
     if result.get('success'):
         return result
     else:
@@ -1068,7 +1155,7 @@ async def close_mt5_position(ticket: int):
 async def close_all_mt5_positions():
     """Close all MT5 positions"""
     from .trading import mt5_trader
-    
+
     results = await mt5_trader.close_all_positions()
     return {"results": results}
 
@@ -1077,9 +1164,9 @@ async def close_all_mt5_positions():
 async def move_to_breakeven(ticket: int):
     """Manually move SL to breakeven for a position"""
     from .trading import mt5_trader
-    
+
     result = await mt5_trader.move_to_breakeven(ticket)
-    
+
     if result.get('success'):
         return result
     else:
@@ -1094,32 +1181,32 @@ async def test_mt5_trade(pair: str, side: str = "buy", timeframe: str = "H1"):
     """
     ensure_signal_generation_allowed()
     from .trading import mt5_trader
-    
+
     settings = get_settings()
-    
+
     if not settings.MT5_AUTO_TRADE:
         raise HTTPException(status_code=400, detail="MT5 Auto Trading is disabled")
-    
+
     pair = pair.upper().replace("/", "")
-    
+
     if pair not in TRADING_PAIRS:
         raise HTTPException(status_code=404, detail=f"Pair {pair} not supported")
-    
+
     # Generate fresh signal
     signal = signal_generator.generate_signal(pair, timeframe)
-    
+
     if signal is None:
         raise HTTPException(status_code=500, detail="Failed to generate signal")
-    
+
     # Override signal side if specified
     if side.lower() == "buy":
         signal.side = SignalSide.LONG
     elif side.lower() == "sell":
         signal.side = SignalSide.SHORT
-    
+
     # Execute trade
     result = await mt5_trader.execute_signal(signal)
-    
+
     return {
         "signal": {
             "pair": signal.pair,
@@ -1138,13 +1225,13 @@ async def reset_signal_cooldown():
     """Reset all signal cooldowns to allow re-sending signals"""
     market_monitor.last_signals.clear()
     market_monitor._signal_cooldown.clear()
-    
+
     # Delete the persisted signals file
     from .config import DATA_DIR
     active_signals_file = DATA_DIR / "active_signals.json"
     if active_signals_file.exists():
         active_signals_file.unlink()
-    
+
     return {"success": True, "message": "All signal cooldowns reset"}
 
 
@@ -1157,29 +1244,29 @@ async def cleanup_mt5_trades():
     from .trading import mt5_trader
     from .config import DATA_DIR
     import json
-    
+
     trades_file = DATA_DIR / "mt5_trades.json"
-    
+
     if not trades_file.exists():
         return {"success": True, "message": "No trade file to cleanup", "removed": 0}
-    
+
     # Load current trades
     try:
         with open(trades_file, 'r') as f:
             trades_info = json.load(f)
     except:
         return {"success": False, "error": "Failed to read trades file"}
-    
+
     # Get current MT5 positions
     if not mt5_trader.connected:
         return {"success": False, "error": "MT5 not connected"}
-    
+
     positions = await asyncio.to_thread(mt5_trader.get_positions)
     active_tickets = {str(pos['ticket']) for pos in positions}
-    
+
     # Find stale trades
     stale_tickets = [ticket for ticket in trades_info.keys() if ticket not in active_tickets]
-    
+
     # Remove stale trades
     removed = []
     for ticket in stale_tickets:
@@ -1190,12 +1277,12 @@ async def cleanup_mt5_trades():
             "side": trade.get("side"),
             "realized_profit": trade.get("realized_profit", 0)
         })
-    
+
     # Save cleaned trades
     if removed:
         with open(trades_file, 'w') as f:
             json.dump(trades_info, f, indent=2)
-    
+
     return {
         "success": True,
         "message": f"Removed {len(removed)} stale trade records",
@@ -1213,14 +1300,14 @@ async def get_mt5_positions_detailed():
     from .trading import mt5_trader
     from .config import DATA_DIR
     import json
-    
+
     settings = get_settings()
-    
+
     if not settings.MT5_AUTO_TRADE:
         return {"positions": [], "message": "MT5 Auto Trading is disabled"}
-    
+
     positions = mt5_trader.get_positions()
-    
+
     # Load trade info from file
     trades_file = DATA_DIR / "mt5_trades.json"
     trades_info = {}
@@ -1230,13 +1317,13 @@ async def get_mt5_positions_detailed():
                 trades_info = json.load(f)
         except:
             pass
-    
+
     # Merge position data with trade info
     detailed_positions = []
     for pos in positions:
         ticket = str(pos.get('ticket', ''))
         trade_info = trades_info.get(ticket, {})
-        
+
         detailed_positions.append({
             **pos,
             "timeframe": trade_info.get("timeframe", "?"),
@@ -1254,7 +1341,7 @@ async def get_mt5_positions_detailed():
             "opened_at": trade_info.get("opened_at", ""),
             "recovered": trade_info.get("recovered", False)
         })
-    
+
     return {"positions": detailed_positions}
 
 
@@ -1264,15 +1351,15 @@ async def sync_mt5_deals():
     from .trading import mt5_trader
     from .config import DATA_DIR, HISTORY_DIR
     import json
-    
+
     try:
         import MetaTrader5 as mt5
     except ImportError:
         return {"success": False, "error": "MetaTrader5 not installed"}
-    
+
     if not mt5_trader.connected:
         return {"success": False, "error": "Not connected to MT5"}
-    
+
     # Load current trades
     trades_file = DATA_DIR / "mt5_trades.json"
     trades_info = {}
@@ -1282,7 +1369,7 @@ async def sync_mt5_deals():
                 trades_info = json.load(f)
         except:
             pass
-    
+
     # Load existing partial closes to check for duplicates
     partial_closes_file = HISTORY_DIR / "partial_closes.json"
     existing_closes = []
@@ -1292,51 +1379,51 @@ async def sync_mt5_deals():
                 existing_closes = json.load(f)
         except:
             pass
-    
+
     # Build set of already processed deal tickets (ensure they are integers for comparison)
     existing_deal_tickets = set()
     for pc in existing_closes:
         dt = pc.get("deal_ticket")
         if dt is not None:
             existing_deal_tickets.add(int(dt))
-    
+
     # Also check processed_deals in trades_info
     for ticket, trade_info in trades_info.items():
         for dt in trade_info.get("processed_deals", []):
             existing_deal_tickets.add(int(dt))
-    
+
     # Get deals from MT5 (last 30 days)
     from datetime import datetime, timedelta
     from_date = datetime.now() - timedelta(days=30)
     to_date = datetime.now()
-    
+
     deals = mt5.history_deals_get(from_date, to_date)
-    
+
     if deals is None:
         return {"success": False, "error": "Failed to get deals from MT5"}
-    
+
     updated_tickets = []
     new_partial_closes = []
     skipped_duplicates = 0
-    
+
     for deal in deals:
         # Only look at partial close deals (our magic number, DEAL_ENTRY_OUT)
         if deal.magic != mt5_trader.magic_number:
             continue
         if deal.entry != 1:  # DEAL_ENTRY_OUT = 1
             continue
-        
+
         # Skip if this deal was already processed (compare as int)
         if int(deal.ticket) in existing_deal_tickets:
             skipped_duplicates += 1
             continue
-        
+
         position_id = str(deal.position_id)
-        
+
         # Check if this position is in our trades
         if position_id in trades_info:
             trade_info = trades_info[position_id]
-            
+
             # Record this as a partial close
             partial_close_entry = {
                 "ticket": position_id,
@@ -1352,43 +1439,43 @@ async def sync_mt5_deals():
                 "type": "partial"
             }
             new_partial_closes.append(partial_close_entry)
-            
+
             # Update trade info with realized profit (only for NEW deals)
             if "realized_profit" not in trade_info:
                 trade_info["realized_profit"] = 0
             trade_info["realized_profit"] += deal.profit
-            
+
             # Track processed deals in trade_info to prevent future duplicates
             if "processed_deals" not in trade_info:
                 trade_info["processed_deals"] = []
             trade_info["processed_deals"].append(int(deal.ticket))
-            
+
             # Determine which TP this was
             if "TP1" in (deal.comment or "") and "tp1_profit" not in trade_info:
                 trade_info["tp1_profit"] = deal.profit
             elif "TP2" in (deal.comment or "") and "tp2_profit" not in trade_info:
                 trade_info["tp2_profit"] = deal.profit
-            
+
             if position_id not in updated_tickets:
                 updated_tickets.append(position_id)
-    
+
     # Save updated trades info
     if updated_tickets:
         with open(trades_file, 'w') as f:
             json.dump(trades_info, f, indent=2)
-    
+
     # Save new partial closes to history
     if new_partial_closes:
         existing_closes.extend(new_partial_closes)
         with open(partial_closes_file, 'w') as f:
             json.dump(existing_closes, f, indent=2)
-    
+
     # ================== DETECT FULLY CLOSED TRADES ==================
     # Compare trades in mt5_trades.json with current MT5 positions
     # If a trade is in our records but NOT in MT5 positions, it's fully closed
     positions = mt5_trader.get_positions()
     active_tickets = {str(pos['ticket']) for pos in positions}
-    
+
     # Load trade history for recording closed trades
     history_file = HISTORY_DIR / "trade_history.json"
     trade_history = []
@@ -1398,26 +1485,26 @@ async def sync_mt5_deals():
                 trade_history = json.load(f)
         except:
             pass
-    
+
     # Get already recorded history tickets
     history_tickets = {str(h.get('ticket', '')) for h in trade_history}
-    
+
     closed_trades = []
     tickets_to_remove = []
-    
+
     for ticket, trade_info in trades_info.items():
         # Skip if still open in MT5
         if ticket in active_tickets:
             continue
-        
+
         # Skip if already in trade history
         if ticket in history_tickets:
             tickets_to_remove.append(ticket)
             continue
-        
+
         # This trade is fully closed - record it
         realized = trade_info.get('realized_profit', 0)
-        
+
         history_entry = {
             "ticket": int(ticket),
             "pair": trade_info.get("pair", "UNKNOWN"),
@@ -1433,18 +1520,18 @@ async def sync_mt5_deals():
             "opened_at": trade_info.get("opened_at"),
             "closed_at": datetime.now().isoformat()
         }
-        
+
         trade_history.append(history_entry)
         closed_trades.append(ticket)
         tickets_to_remove.append(ticket)
-        
+
         logger.info(f"📊 Trade {ticket} ({trade_info.get('pair')}) fully closed, profit=${realized:.2f}")
-    
+
     # Save updated trade history
     if closed_trades:
         with open(history_file, 'w') as f:
             json.dump(trade_history, f, indent=2)
-    
+
     # Remove closed trades from mt5_trades.json
     if tickets_to_remove:
         for ticket in tickets_to_remove:
@@ -1452,7 +1539,7 @@ async def sync_mt5_deals():
                 del trades_info[ticket]
         with open(trades_file, 'w') as f:
             json.dump(trades_info, f, indent=2)
-    
+
     return {
         "success": True,
         "deals_found": len([d for d in deals if d.magic == mt5_trader.magic_number and d.entry == 1]),
@@ -1468,10 +1555,10 @@ async def recalculate_profits():
     """Recalculate realized profits from partial_closes.json to fix duplicate counting"""
     from .config import DATA_DIR, HISTORY_DIR
     import json
-    
+
     trades_file = DATA_DIR / "mt5_trades.json"
     partial_closes_file = HISTORY_DIR / "partial_closes.json"
-    
+
     # Load current trades
     trades_info = {}
     if trades_file.exists():
@@ -1480,7 +1567,7 @@ async def recalculate_profits():
                 trades_info = json.load(f)
         except:
             pass
-    
+
     # Load partial closes
     partial_closes = []
     if partial_closes_file.exists():
@@ -1489,17 +1576,17 @@ async def recalculate_profits():
                 partial_closes = json.load(f)
         except:
             pass
-    
+
     # STEP 1: Deduplicate partial_closes
     # Priority: entries with deal_ticket > entries without
     seen_deal_tickets = set()  # For entries with deal_ticket
     unique_by_deal = []  # Entries with unique deal_ticket
     entries_without_deal = []  # Entries without deal_ticket
     duplicates_removed = 0
-    
+
     for pc in partial_closes:
         deal_ticket = pc.get("deal_ticket")
-        
+
         if deal_ticket is not None:
             deal_ticket_int = int(deal_ticket)
             if deal_ticket_int not in seen_deal_tickets:
@@ -1511,14 +1598,14 @@ async def recalculate_profits():
                 duplicates_removed += 1
         else:
             entries_without_deal.append(pc)
-    
+
     # STEP 2: For entries without deal_ticket, check if there's a matching synced version
     cleaned_closes = unique_by_deal.copy()
-    
+
     for pc in entries_without_deal:
         ticket = str(pc.get("ticket", ""))
         profit = pc.get("profit", 0)
-        
+
         # Check if a synced version exists with similar profit
         has_synced_version = False
         for synced in unique_by_deal:
@@ -1527,21 +1614,21 @@ async def recalculate_profits():
                 if abs(synced.get("profit", 0) - profit) < 0.5:
                     has_synced_version = True
                     break
-        
+
         if has_synced_version:
             duplicates_removed += 1
         else:
             cleaned_closes.append(pc)
-    
+
     # STEP 3: Reset and recalculate realized_profit for each trade
     recalculated = {}
     for ticket, trade_info in trades_info.items():
         old_profit = trade_info.get("realized_profit", 0)
-        
+
         # Reset
         trade_info["realized_profit"] = 0
         trade_info["processed_deals"] = []
-        
+
         # Sum up profits from cleaned partial closes for this ticket
         for pc in cleaned_closes:
             pc_ticket = str(pc.get("ticket", ""))
@@ -1550,24 +1637,24 @@ async def recalculate_profits():
                 deal_ticket = pc.get("deal_ticket")
                 if deal_ticket is not None:
                     trade_info["processed_deals"].append(int(deal_ticket))
-        
+
         # Round for comparison
         trade_info["realized_profit"] = round(trade_info["realized_profit"], 2)
-        
+
         if round(old_profit, 2) != trade_info["realized_profit"]:
             recalculated[ticket] = {
                 "old": round(old_profit, 2),
                 "new": trade_info["realized_profit"]
             }
-    
+
     # Save cleaned partial closes
     with open(partial_closes_file, 'w') as f:
         json.dump(cleaned_closes, f, indent=2)
-    
+
     # Save updated trades info
     with open(trades_file, 'w') as f:
         json.dump(trades_info, f, indent=2)
-    
+
     return {
         "success": True,
         "duplicates_removed": duplicates_removed,
@@ -1584,9 +1671,9 @@ async def get_signal_history():
     from .config import LOGS_DIR, HISTORY_DIR
     import json
     import re
-    
+
     history = []
-    
+
     # Try to load from history file first
     history_file = HISTORY_DIR / "signal_history.json"
     if history_file.exists():
@@ -1595,16 +1682,16 @@ async def get_signal_history():
                 history = json.load(f)
         except:
             pass
-    
+
     # Parse recent logs for signals sent
     log_files = sorted(LOGS_DIR.glob("*.log"), reverse=True)[:5]  # Last 5 log files
-    
+
     signal_pattern = re.compile(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}).*Signal sent: (\w+) (\w+) \(([0-9.]+)%\)')
     trade_pattern = re.compile(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}).*Trade executed: (\w+) (\w+) ([0-9.]+) lots @ ([0-9.]+)')
-    
+
     signals_from_logs = []
     trades_from_logs = {}
-    
+
     for log_file in log_files:
         try:
             with open(log_file, 'r', encoding='utf-8') as f:
@@ -1621,7 +1708,7 @@ async def get_signal_history():
                             "status": "sent",
                             "trade_executed": False
                         })
-                    
+
                     # Parse trade executed
                     trade_match = trade_pattern.search(line)
                     if trade_match:
@@ -1633,7 +1720,7 @@ async def get_signal_history():
                         }
         except:
             continue
-    
+
     # Mark signals that were traded
     for signal in signals_from_logs:
         key = f"{signal['pair']}_{signal['timestamp'][:10]}"
@@ -1641,10 +1728,10 @@ async def get_signal_history():
             signal["trade_executed"] = True
             signal["entry_price"] = trades_from_logs[key]["entry_price"]
             signal["lots"] = trades_from_logs[key]["lots"]
-    
+
     # Combine with saved history
     all_signals = signals_from_logs + history
-    
+
     # Remove duplicates based on timestamp + pair
     seen = set()
     unique_signals = []
@@ -1652,11 +1739,12 @@ async def get_signal_history():
         key = f"{s.get('timestamp', '')}_{s.get('pair', '')}"
         if key not in seen:
             seen.add(key)
+            s["timestamp_human"] = format_human_datetime(s.get("timestamp"))
             unique_signals.append(s)
-    
+
     # Sort by timestamp descending
     unique_signals.sort(key=lambda x: x.get('timestamp', ''), reverse=True)
-    
+
     return {"history": unique_signals[:100]}  # Last 100 signals
 
 
@@ -1666,7 +1754,7 @@ async def get_signal_statistics():
     from .trading import mt5_trader
     from .config import DATA_DIR, HISTORY_DIR
     import json
-    
+
     stats = {
         "total_signals": 0,
         "total_trades": 0,
@@ -1691,7 +1779,7 @@ async def get_signal_statistics():
         "by_pair": {},
         "by_side": {"long": {"wins": 0, "losses": 0}, "short": {"wins": 0, "losses": 0}}
     }
-    
+
     # Load active trades info (from mt5_trades.json)
     trades_file = DATA_DIR / "mt5_trades.json"
     active_trades = {}
@@ -1701,15 +1789,15 @@ async def get_signal_statistics():
                 active_trades = json.load(f)
         except:
             pass
-    
+
     # Count TP hits from active trades and calculate realized profit
     for ticket, trade_info in active_trades.items():
         pair = trade_info.get("pair", "UNKNOWN")
-        
+
         # Initialize pair stats if not exists
         if pair not in stats["by_pair"]:
             stats["by_pair"][pair] = {"wins": 0, "losses": 0, "profit": 0, "partial_profit": 0}
-        
+
         if trade_info.get("tp1_hit", False):
             stats["tp1_hits"] += 1
             # Use recorded realized profit or estimate from tp1_profit
@@ -1721,17 +1809,17 @@ async def get_signal_statistics():
                 tp1_profit = trade_info.get("tp1_profit", 0)
                 stats["realized_profit"] += tp1_profit
                 stats["by_pair"][pair]["partial_profit"] += tp1_profit
-                
+
         if trade_info.get("tp2_hit", False):
             stats["tp2_hits"] += 1
             if "tp2_profit" in trade_info:
                 tp2_profit = trade_info.get("tp2_profit", 0)
                 stats["realized_profit"] += tp2_profit
                 stats["by_pair"][pair]["partial_profit"] += tp2_profit
-                
+
         if trade_info.get("tp3_hit", False):
             stats["tp3_hits"] += 1
-    
+
     # Load partial closes history
     partial_closes_file = HISTORY_DIR / "partial_closes.json"
     partial_closes = []
@@ -1741,30 +1829,30 @@ async def get_signal_statistics():
                 partial_closes = json.load(f)
         except:
             pass
-    
+
     # Calculate realized profit from partial closes (avoid double counting)
     recorded_tickets = set()
     for pc in partial_closes:
         profit = pc.get("profit", 0)
         pair = pc.get("pair", "UNKNOWN")
         ticket = str(pc.get("ticket", ""))
-        
+
         # Avoid double counting if already counted from mt5_trades.json
         pc_key = f"{ticket}_{pc.get('reason', '')}"
         if pc_key in recorded_tickets:
             continue
         recorded_tickets.add(pc_key)
-        
+
         stats["partial_closes"] += 1
-        
+
         # Only add if not already counted from trade_info
         if ticket not in active_trades or "realized_profit" not in active_trades.get(ticket, {}):
             stats["realized_profit"] += profit
-            
+
             if pair not in stats["by_pair"]:
                 stats["by_pair"][pair] = {"wins": 0, "losses": 0, "profit": 0, "partial_profit": 0}
             stats["by_pair"][pair]["partial_profit"] += profit
-    
+
     # Load trade history (fully closed trades)
     history_file = HISTORY_DIR / "trade_history.json"
     trade_history = []
@@ -1774,24 +1862,24 @@ async def get_signal_statistics():
                 trade_history = json.load(f)
         except:
             pass
-    
+
     # Count current positions and floating profit
     if mt5_trader.connected:
         positions = mt5_trader.get_positions()
         stats["open_positions"] = len(positions)
-        
+
         # Sum floating profit
         for pos in positions:
             profit = pos.get("profit", 0)
             stats["floating_profit"] += profit
-    
+
     # Analyze trade history (fully closed trades)
     for trade in trade_history:
         # Use total_profit (from _record_trade_history) with fallback to profit
         profit = trade.get("total_profit", trade.get("final_profit", trade.get("profit", 0))) or 0
         pair = trade.get("pair", "UNKNOWN")
         side = trade.get("side", "long")
-        
+
         # Normalize side to long/short
         if side in ("buy", "long"):
             side = "long"
@@ -1799,12 +1887,12 @@ async def get_signal_statistics():
             side = "short"
         else:
             side = "long"  # Default
-        
+
         stats["closed_trades"] += 1
-        
+
         # Handle SL hit with 0 profit (missing deal data)
         sl_hit = trade.get("sl_hit", False) or trade.get("close_reason") == "SL"
-        
+
         if profit > 0:
             stats["winning_trades"] += 1
             stats["total_profit"] += profit
@@ -1819,62 +1907,62 @@ async def get_signal_statistics():
             stats["by_side"][side]["losses"] = stats["by_side"][side].get("losses", 0) + 1
         else:
             stats["breakeven_trades"] += 1
-        
+
         if profit > stats["best_trade"]:
             stats["best_trade"] = profit
         if profit < stats["worst_trade"]:
             stats["worst_trade"] = profit
-        
+
         # By pair
         if pair not in stats["by_pair"]:
             stats["by_pair"][pair] = {"wins": 0, "losses": 0, "profit": 0, "partial_profit": 0}
-        
+
         if profit > 0:
             stats["by_pair"][pair]["wins"] += 1
         elif profit < 0:
             stats["by_pair"][pair]["losses"] += 1
         stats["by_pair"][pair]["profit"] += profit
-    
-    # Calculate rates  
+
+    # Calculate rates
     stats["total_trades"] = stats["closed_trades"] + stats["open_positions"]
-    
+
     # Trading P/L = closed trades profit - loss (total_profit already from deal history)
     trading_pl = stats["total_profit"] - stats["total_loss"]
-    
+
     # Net profit = closed trades P/L + realized from open partials + floating
     # Note: realized_profit is from ACTIVE open positions' partial closes only
     stats["net_profit"] = trading_pl + stats["realized_profit"] + stats["floating_profit"]
-    
+
     # Also expose trading_pl separately for the dashboard
     stats["trading_pl"] = trading_pl
-    
+
     # Win rate based on closed trades only (more accurate than mixing TP hits)
     total_closed = stats["winning_trades"] + stats["losing_trades"] + stats["breakeven_trades"]
-    
+
     if total_closed > 0:
         stats["win_rate"] = (stats["winning_trades"] / total_closed) * 100
-    
+
     if stats["closed_trades"] > 0:
         stats["avg_profit_per_trade"] = (stats["total_profit"] - stats["total_loss"]) / stats["closed_trades"]
-    
+
     # Get signal count from monitor
     stats["total_signals"] = market_monitor.signals_sent_today
-    
+
     return stats
 
 
 @app.post("/api/trades/rebuild-history")
 async def rebuild_trade_history():
     """Rebuild trade history from actual MT5 deal data.
-    
-    Re-reads each trade's deals from MT5 to fix incorrect profit values 
+
+    Re-reads each trade's deals from MT5 to fix incorrect profit values
     and close reasons. Creates a backup before modifying.
     """
     from .trading.mt5_trader import mt5_trader
-    
+
     if not mt5_trader or not mt5_trader.connected:
         return {"error": "MT5 not connected", "success": False}
-    
+
     result = await mt5_trader.rebuild_trade_history_from_mt5()
     result["success"] = "error" not in result
     return result
@@ -1882,12 +1970,12 @@ async def rebuild_trade_history():
 
 @app.get("/api/trades/history")
 async def get_trade_history(
-    pair: str = None, 
+    pair: str = None,
     limit: int = 50,
     include_active: bool = False
 ):
     """Get detailed trade history with SL/TP information
-    
+
     Args:
         pair: Filter by currency pair (e.g., 'EURUSD')
         limit: Maximum number of trades to return (default 50)
@@ -1895,7 +1983,7 @@ async def get_trade_history(
     """
     from .config import DATA_DIR, HISTORY_DIR
     import json
-    
+
     result = {
         "history": [],
         "active": [],
@@ -1910,7 +1998,7 @@ async def get_trade_history(
             "sl_hits": 0
         }
     }
-    
+
     # Load trade history
     history_file = HISTORY_DIR / "trade_history.json"
     history = []
@@ -1920,21 +2008,21 @@ async def get_trade_history(
                 history = json.load(f)
         except:
             pass
-    
+
     # Filter by pair if specified
     if pair:
         pair = pair.upper().replace("/", "")
         history = [h for h in history if pair in h.get("pair", "").upper()]
-    
+
     # Sort by closed_at descending (most recent first)
     history.sort(key=lambda x: x.get("closed_at", ""), reverse=True)
-    
+
     # Normalize and calculate stats
     normalized_history = []
     for trade in history:
         result["stats"]["total_trades"] += 1
         profit = trade.get("total_profit", trade.get("final_profit", trade.get("profit", 0))) or 0
-        
+
         # Check if this trade has data issue (close_price equals entry_price with 0 profit)
         # Use relative tolerance for different price ranges (XAUUSD ~4500, EURUSD ~1.1)
         close_price = trade.get("close_price", 0)
@@ -1943,15 +2031,15 @@ async def get_trade_history(
             relative_diff = abs(close_price - entry_price) / entry_price if close_price else 1
         else:
             relative_diff = 1
-        
+
         # Data issue = profit is exactly 0 AND close price is suspiciously close to entry
         # But NOT if SL was explicitly hit (that's a real trade, just missing profit data)
         sl_hit_explicit = trade.get("sl_hit", False) or trade.get("close_reason") == "SL"
         has_data_issue = (profit == 0 and relative_diff < 0.0001 and not sl_hit_explicit)
-        
+
         # Add to total profit
         result["stats"]["total_profit"] += profit
-        
+
         # Infer close_reason for legacy trades
         close_reason = trade.get("close_reason")
         if not close_reason:
@@ -1963,21 +2051,25 @@ async def get_trade_history(
                 close_reason = "PROFIT"
             else:
                 close_reason = "CLOSED"
-        
+
         # Infer sl_hit for legacy trades
         sl_hit = trade.get("sl_hit", False)
         if not sl_hit and profit < 0 and not trade.get("tp1_hit") and not trade.get("tp2_hit"):
             sl_hit = True
-        
+
         # Normalize trade data
+        opened_at = trade.get("opened_at") or trade.get("created_at")
+        closed_at = trade.get("closed_at")
         normalized_trade = {
             **trade,
             "close_reason": close_reason,
             "sl_hit": sl_hit,
-            "has_data_issue": has_data_issue
+            "has_data_issue": has_data_issue,
+            "opened_at_human": format_human_datetime(opened_at),
+            "closed_at_human": format_human_datetime(closed_at),
         }
         normalized_history.append(normalized_trade)
-        
+
         # Count wins/losses
         if profit > 0:
             result["stats"]["winning_trades"] += 1
@@ -1992,7 +2084,7 @@ async def get_trade_history(
         else:
             # Breakeven
             pass
-        
+
         if trade.get("tp1_hit"):
             result["stats"]["tp1_hits"] += 1
         if trade.get("tp2_hit"):
@@ -2001,10 +2093,10 @@ async def get_trade_history(
             result["stats"]["tp3_hits"] += 1
         if sl_hit:
             result["stats"]["sl_hits"] += 1
-    
+
     # Limit results
     result["history"] = normalized_history[:limit]
-    
+
     # Include active trades if requested
     if include_active:
         trades_file = DATA_DIR / "mt5_trades.json"
@@ -2019,7 +2111,7 @@ async def get_trade_history(
                     result["active"].append(trade)
             except:
                 pass
-    
+
     return result
 
 
@@ -2028,7 +2120,7 @@ async def record_trade_close(ticket: int, profit: float, close_price: float):
     """Record a closed trade for statistics"""
     from .config import DATA_DIR, HISTORY_DIR
     import json
-    
+
     # Load trade info
     trades_file = DATA_DIR / "mt5_trades.json"
     trade_info = {}
@@ -2039,7 +2131,7 @@ async def record_trade_close(ticket: int, profit: float, close_price: float):
                 trade_info = all_trades.get(str(ticket), {})
         except:
             pass
-    
+
     # Create history entry
     history_entry = {
         "ticket": ticket,
@@ -2053,7 +2145,7 @@ async def record_trade_close(ticket: int, profit: float, close_price: float):
         "breakeven_set": trade_info.get("breakeven_set", False),
         "closed_at": datetime.now().isoformat()
     }
-    
+
     # Load and update history
     history_file = HISTORY_DIR / "trade_history.json"
     history = []
@@ -2063,12 +2155,12 @@ async def record_trade_close(ticket: int, profit: float, close_price: float):
                 history = json.load(f)
         except:
             pass
-    
+
     history.append(history_entry)
-    
+
     with open(history_file, 'w') as f:
         json.dump(history, f, indent=2)
-    
+
     # Remove from active trades
     if trades_file.exists():
         try:
@@ -2080,7 +2172,7 @@ async def record_trade_close(ticket: int, profit: float, close_price: float):
                     json.dump(all_trades, f, indent=2)
         except:
             pass
-    
+
     return {"success": True, "entry": history_entry}
 
 

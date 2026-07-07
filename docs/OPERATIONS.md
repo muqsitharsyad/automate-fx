@@ -120,7 +120,9 @@ Cloud training is enabled by:
 ```env
 ENABLE_AUTO_RETRAIN=false
 ENABLE_CLOUD_TRAINING=true
-CLOUD_TRAINING_INTERVAL_HOURS=24
+CLOUD_TRAINING_INTERVAL_HOURS=24  # status/backward compatibility
+CLOUD_TRAINING_UTC_HOUR=22
+CLOUD_TRAINING_UTC_MINUTE=30
 STARTUP_TRAIN_MISSING_MODELS=true
 STARTUP_ALLOW_MISSING_MODELS=false
 ```
@@ -135,14 +137,14 @@ Default target policy:
 
 ```env
 DAILY_PROFIT_TARGET_MODE=AUTO
-DAILY_PROFIT_TARGET_PERCENT=0.5
-DAILY_PROFIT_TARGET_MIN_USD=10.0
+DAILY_PROFIT_TARGET_PERCENT=5.0
+DAILY_PROFIT_TARGET_MIN_USD=5.0
 DAILY_TARGET_ACTION=PROTECT
 POST_TARGET_MIN_CONFIDENCE=0.80
 POST_TARGET_RISK_MULTIPLIER=0.5
 ```
 
-`$10` is the minimum target. If balance grows, the AUTO target can grow with balance. `PROTECT` means the bot can still take stronger setups after target is reached, but with stricter confidence and reduced risk.
+`$5` is the current aggressive minimum target. If balance grows, the AUTO target can grow with balance. `PROTECT` means the bot can still take stronger setups after target is reached, but with stricter confidence and reduced risk.
 
 ## TP And Trailing Rules
 
