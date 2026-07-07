@@ -226,6 +226,8 @@ This keeps the app automatic but caps risk while live data is still being collec
 
 Pair blacklist remains active to protect against combinations that recently lost money. A blacklisted pair can still be traded only when `BLACKLIST_ALLOW_HIGH_SCORE_OVERRIDE=true`, confidence is at least `BLACKLIST_OVERRIDE_MIN_CONFIDENCE`, and the pair-timeframe score is at least `BLACKLIST_OVERRIDE_MIN_PAIR_TF_SCORE`.
 
+The dashboard includes an `Ops Insights` card backed by `GET /api/ops/insights`. It summarizes the active daily target/protect rules, stale model count, blocked pair/timeframe reasons, and live-vs-backtest gaps so remote monitoring does not require shell access.
+
 ## API Endpoints
 
 | Method | Endpoint                        | Description                            |
@@ -240,6 +242,7 @@ Pair blacklist remains active to protect against combinations that recently lost
 | POST   | `/api/cloud-training/start`     | Trigger cloud training in background   |
 | GET    | `/api/pair-timeframe/scores`    | Pair/timeframe scoring state           |
 | POST   | `/api/pair-timeframe/evaluate`  | Refresh pair/timeframe scores          |
+| GET    | `/api/ops/insights`             | Dashboard ops insight summary          |
 | GET    | `/api/health/{pair}`            | Get market health for pair             |
 | GET    | `/api/history`                  | Signal history                         |
 | POST   | `/api/telegram/test`            | Test Telegram connection               |

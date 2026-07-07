@@ -146,6 +146,24 @@ POST_TARGET_RISK_MULTIPLIER=0.5
 
 `$5` is the current aggressive minimum target. If balance grows, the AUTO target can grow with balance. `PROTECT` means the bot can still take stronger setups after target is reached, but with stricter confidence and reduced risk.
 
+## Dashboard Ops Insights
+
+Use these read-only endpoints for remote checks through ngrok:
+
+```text
+GET /api/ops/insights
+GET /api/logs/recent?limit=80&important_only=true
+GET /api/pair-timeframe/scores
+GET /api/models/reliability-summary
+```
+
+`/api/ops/insights` powers the dashboard `Ops Insights` card and summarizes:
+
+- current daily target and post-target protect rules
+- blocked pair/timeframe count and reason
+- stale model count (`>30h`) and critical model count (`>72h`)
+- live-vs-backtest win-rate gaps and lot multiplier impact
+
 ## TP And Trailing Rules
 
 Partial close depends on position volume:
