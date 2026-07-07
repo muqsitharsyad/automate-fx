@@ -603,6 +603,80 @@ async def evaluate_pair_timeframe_scores_endpoint():
     return evaluate_pair_timeframe_scores()
 
 
+@app.get("/api/ops/insights")
+async def get_ops_insights():
+    """Compact dashboard insights for target, blocked gates, model age, and live-vs-backtest gap."""
+    from .config import get_dynamic_daily_profit_target, get_settings
+    from .monitor import live_performance
+    from .trading.mt5_trader import mt5_trader
+
+    settings = get_settings()
+    account = mt5_trader.get_account_info() if getattr(mt5_trader, "connected", False) else None
+    balance = float((account or {}).get("balance") or settings.ACCOUNT_SIZE)
+    if bool(getattr(settings, "MT5_CENT_ACCOUNT", False)) and account:
+        balance = balance / 100.0
+
+    target_usd = get_dynamic_daily_profit_target(balance)
+    target = {
+        "balance": round(balance, 2),
+        "daily_target_usd": round(float(target_usd), 2),
+        "daily_target_percent": float(getattr(settings, "DAILY_PROFIT_TARGET_PERCENT", 0.0)),
+        "action": getattr(settings, "DAILY_TARGET_ACTION", "PROTECT"),
+        "post_target_min_confidence": float(getattr(settings, "POST_TARGET_MIN_CONFIDENCE", 0.0)),
+        "post_target_risk_multiplier": float(getattr(settings, "POST_TARGET_RISK_MULTIPLIER", 1.0)),
+    }
+
+    scores = load_pair_timeframe_scores()
+    blocked = sorted(
+        [v for v in scores.get("scores", {}).values() if v.get("blocked")],
+        key=lambda x: (x.get("reason") != "poor_live_performance", x.get("score", 0)),
+    )[:8]
+    blocked_summary = [{
+        "pair": b.get("pair"),
+        "timeframe": b.get("timeframe"),
+        "score": b.get("score"),
+        "source": b.get("source"),
+        "reason": b.get("reason"),
+        "live_trades": (b.get("live") or {}).get("trades", 0),
+        "live_win_rate": (b.get("live") or {}).get("win_rate", 0.0),
+        "live_total_profit": (b.get("live") or {}).get("total_profit", 0.0),
+    } for b in blocked]
+
+    model_payload = await get_all_models_reliability()
+    models = model_payload.get("models", [])
+    stale_30h = sum(1 for m in models if float(m.get("age_hours") or 0) > settings.RETRAIN_INTERVAL_HOURS)
+    stale_72h = sum(1 for m in models if float(m.get("age_hours") or 0) > settings.FORCE_RETRAIN_AFTER_HOURS)
+
+    gaps = []
+    for model in models:
+        backtest_wr = float(model.get("realistic_win_rate") or model.get("win_rate") or 0) / 100.0
+        if backtest_wr <= 0:
+            continue
+        live = live_performance.evaluate_live_performance(model["pair"], model["timeframe"], backtest_wr)
+        if not live.get("applicable"):
+            continue
+        stats = live.get("live_stats", {})
+        gaps.append({
+            "pair": model["pair"],
+            "timeframe": model["timeframe"],
+            "backtest_wr": round(backtest_wr * 100, 1),
+            "live_wr": round(float(stats.get("live_win_rate", 0.0)) * 100, 1),
+            "ratio": round(float(live.get("ratio", 0.0)) * 100, 1),
+            "lot_multiplier": live.get("lot_multiplier"),
+            "blocked": live.get("should_block", False),
+            "reason": live.get("reason"),
+        })
+    gaps.sort(key=lambda x: (not x["blocked"], x["ratio"]))
+
+    return {
+        "target": target,
+        "blocked_count": len(scores.get("blocked", [])),
+        "blocked": blocked_summary,
+        "model_age": {"stale_30h": stale_30h, "critical_72h": stale_72h, "total": len(models)},
+        "live_backtest_gaps": gaps[:8],
+    }
+
+
 @app.get("/api/scheduler/status")
 async def get_scheduler_status():
     """Get scheduler status and job information"""

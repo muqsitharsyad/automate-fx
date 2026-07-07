@@ -4,6 +4,7 @@ Configuration module for Automate Analysis Forex
 from pathlib import Path
 from typing import List
 from datetime import datetime, timedelta
+from pydantic import ConfigDict
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 from loguru import logger
@@ -315,10 +316,11 @@ class Settings(BaseSettings):
 
     LOG_LEVEL: str = "INFO"
 
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
-        extra = "ignore"
+    model_config = ConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     def update_account_size(self, new_size: float):
         """Update account size dynamically (from MT5 balance)"""

@@ -101,3 +101,74 @@ async def test_recent_logs_redacts_and_filters(monkeypatch, tmp_path):
     assert entry["level"] == "WARNING"
     assert "[REDACTED]" in entry["message"]
     assert "secret123" not in entry["message"]
+
+
+@pytest.mark.asyncio
+async def test_ops_insights_summarizes_target_blocks_and_gaps(monkeypatch):
+    import app.main as main
+
+    monkeypatch.setattr(
+        main,
+        "load_pair_timeframe_scores",
+        lambda: {
+            "blocked": ["XAUUSD_M30"],
+            "scores": {
+                "XAUUSD_M30": {
+                    "pair": "XAUUSD",
+                    "timeframe": "M30",
+                    "score": 20,
+                    "source": "live",
+                    "blocked": True,
+                    "reason": "poor_live_performance",
+                    "live": {"trades": 5, "win_rate": 0.2, "total_profit": -9.5},
+                }
+            },
+        },
+    )
+    monkeypatch.setattr(
+        main,
+        "get_all_models_reliability",
+        lambda: {
+            "models": [{
+                "pair": "XAUUSD",
+                "timeframe": "M30",
+                "realistic_win_rate": 60,
+                "age_hours": 31,
+            }]
+        },
+    )
+
+    async def model_summary():
+        return {
+            "models": [{
+                "pair": "XAUUSD",
+                "timeframe": "M30",
+                "realistic_win_rate": 60,
+                "age_hours": 31,
+            }]
+        }
+
+    monkeypatch.setattr(main, "get_all_models_reliability", model_summary)
+
+    import app.monitor.live_performance as live_performance
+    monkeypatch.setattr(
+        live_performance,
+        "evaluate_live_performance",
+        lambda *args: {
+            "applicable": True,
+            "ratio": 0.4,
+            "lot_multiplier": 0.0,
+            "should_block": True,
+            "reason": "LIVE FAILING",
+            "live_stats": {"live_win_rate": 0.24},
+        },
+    )
+
+    result = await main.get_ops_insights()
+
+    assert result["target"]["daily_target_usd"] == 5.0
+    assert result["target"]["post_target_min_confidence"] == 0.8
+    assert result["blocked_count"] == 1
+    assert result["blocked"][0]["reason"] == "poor_live_performance"
+    assert result["model_age"]["stale_30h"] == 1
+    assert result["live_backtest_gaps"][0]["blocked"] is True

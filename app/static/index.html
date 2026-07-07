@@ -580,6 +580,24 @@
     .log-level.INFO { color: var(--cyan); }
     .log-msg { overflow-wrap: anywhere; color: var(--ink); }
 
+    .insight-list {
+      display: grid;
+      gap: 8px;
+      font-family: var(--font-data);
+      font-size: 11px;
+    }
+    .insight-row {
+      display: grid;
+      grid-template-columns: 120px 1fr;
+      gap: 10px;
+      padding: 8px 10px;
+      border: 1px solid rgba(59,95,101,0.35);
+      border-radius: 7px;
+      background: rgba(5, 12, 14, 0.36);
+    }
+    .insight-key { color: var(--muted); }
+    .insight-val { color: var(--ink); overflow-wrap: anywhere; }
+
     .empty {
       padding: 22px;
       text-align: center;
@@ -835,6 +853,31 @@
       <div id="auto-cloud-message" class="text-dim" style="margin-top:10px;font-size:12px">Cloud status loading...</div>
     </div>
 
+    <!-- Ops Insights -->
+    <div class="card full-width">
+      <div class="card-header">
+        <span class="card-title">Ops Insights</span>
+        <span id="ops-insights-count" class="badge badge-dim">--</span>
+      </div>
+      <div class="metrics">
+        <div class="metric">
+          <div id="insight-target-mode" class="metric-value">--</div>
+          <div class="metric-label">Target Mode</div>
+        </div>
+        <div class="metric">
+          <div id="insight-model-age" class="metric-value">--</div>
+          <div class="metric-label">Model Age</div>
+        </div>
+        <div class="metric">
+          <div id="insight-gap" class="metric-value">--</div>
+          <div class="metric-label">Live Gap</div>
+        </div>
+      </div>
+      <div id="ops-insights-list" class="insight-list">
+        <div class="empty">Loading insights...</div>
+      </div>
+    </div>
+
     <!-- Console Logs -->
     <div class="card full-width">
       <div class="card-header">
@@ -1082,6 +1125,32 @@
       `).join('');
     }
 
+    async function fetchOpsInsights() {
+      const data = await api('/api/ops/insights');
+      if (!data) return;
+
+      const t = data.target || {};
+      document.getElementById('insight-target-mode').textContent = `$${Number(t.daily_target_usd || 0).toFixed(0)} ${escapeHtml(t.action || '')}`;
+      document.getElementById('insight-model-age').textContent = `${data.model_age?.stale_30h || 0}/${data.model_age?.total || 0}`;
+      document.getElementById('insight-gap').textContent = `${data.live_backtest_gaps?.length || 0}`;
+      document.getElementById('ops-insights-count').textContent = `${data.blocked_count || 0} blocked`;
+
+      const rows = [];
+      rows.push(['Target', `$${Number(t.daily_target_usd || 0).toFixed(2)} / ${Number(t.daily_target_percent || 0).toFixed(1)}% balance; after target ${Number(t.post_target_min_confidence || 0) * 100}% conf, ${Number(t.post_target_risk_multiplier || 1) * 100}% risk`]);
+      rows.push(['Model Age', `${data.model_age?.stale_30h || 0} stale >30h, ${data.model_age?.critical_72h || 0} critical >72h`]);
+
+      (data.blocked || []).slice(0, 4).forEach(b => {
+        rows.push([`${b.pair} ${b.timeframe}`, `${b.reason} | score ${b.score} | ${b.source} | live ${Number(b.live_win_rate || 0) * 100}% / $${Number(b.live_total_profit || 0).toFixed(2)}`]);
+      });
+      (data.live_backtest_gaps || []).slice(0, 3).forEach(g => {
+        rows.push([`${g.pair} ${g.timeframe}`, `live ${g.live_wr}% vs backtest ${g.backtest_wr}% = ${g.ratio}% | lot ${Number(g.lot_multiplier || 0) * 100}%`]);
+      });
+
+      document.getElementById('ops-insights-list').innerHTML = rows.length
+        ? rows.map(([k, v]) => `<div class="insight-row"><span class="insight-key">${escapeHtml(k)}</span><span class="insight-val">${escapeHtml(v)}</span></div>`).join('')
+        : '<div class="empty">No ops insight yet</div>';
+    }
+
     async function fetchAutomation() {
       const [cloud, scores, ai] = await Promise.all([
         api('/api/cloud-training/status'),
@@ -1320,6 +1389,7 @@
       setTimeout(fetchSignals, 120);
       setTimeout(fetchHistory, 260);
       setTimeout(fetchModels, 420);
+      setTimeout(fetchOpsInsights, 500);
       setTimeout(fetchLogs, 580);
     }
 
@@ -1333,6 +1403,7 @@
     setInterval(fetchModels, 60000);
     setInterval(fetchHistory, 30000);
     setInterval(fetchAutomation, 30000);
+    setInterval(fetchOpsInsights, 45000);
     setInterval(fetchLogs, 45000);
 
     function showPositionDetail(encodedData) {
