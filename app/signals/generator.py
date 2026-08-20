@@ -787,8 +787,7 @@ class SignalGenerator:
         Final lot size will be validated against margin at execution time.
         """
         if stop_loss is None:
-            # A position without a stop cannot be sized safely.
-            return 0.0
+            return 0.01  # Return minimum lot if no SL
 
         # Honor explicit fixed-lot mode
         if not getattr(self.settings, 'ENABLE_DYNAMIC_LOT_SIZING', True):
@@ -963,28 +962,18 @@ class SignalGenerator:
             else:
                 max_lot = 5.0  # Max 5 lots for larger accounts
         
-        # A broker minimum lot is not a risk limit. Do not force a trade when
-        # the calculated risk-safe size is smaller than the minimum volume.
-        if position_size < min_lot:
-            logger.warning(
-                f"[{pair}] Risk-based lot {position_size:.4f} is below minimum "
-                f"{min_lot:.2f}; skipping instead of forcing minimum lot"
-            )
-            return 0.0
-
         # Apply caps
+        if position_size < min_lot:
+            position_size = min_lot
         if position_size > max_lot:
             logger.info(f"⚠️ Position size {position_size:.2f} capped to {max_lot} (account: ${account_size:.2f})")
             position_size = max_lot
         
-        # MT5_LOT_SIZE must not increase risk beyond the calculated amount.
+        # Apply configured minimum lot size (MT5_LOT_SIZE as floor)
         configured_lot = getattr(self.settings, 'MT5_LOT_SIZE', 0.01)
         if position_size < configured_lot:
-            logger.warning(
-                f"[{pair}] Risk-based lot {position_size:.4f} is below configured "
-                f"MT5_LOT_SIZE={configured_lot}; skipping instead of increasing risk"
-            )
-            return 0.0
+            logger.info(f"[{pair}] Risk-based lot {position_size:.2f} below MT5_LOT_SIZE={configured_lot}, using {configured_lot}")
+            position_size = configured_lot
         
         logger.info(f"[{pair}] Position size: {position_size:.2f} {'cent ' if is_cent else ''}lots "
                     f"(risk ${risk_amount:.2f}, {pips:.0f} pips)")
