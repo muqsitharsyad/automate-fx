@@ -2048,6 +2048,23 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Auto-tuner cycle failed: {e}", exc_info=True)
 
+    async def _run_ai_supervisor(self):
+        """Run one fail-safe AI Supervisor review cycle."""
+        try:
+            from ..ai_supervisor import run_ai_supervisor
+
+            result = await run_ai_supervisor()
+            verdict = result.get("verdict") if isinstance(result, dict) else None
+            logger.info(
+                f"[ai_supervisor] Scheduled review complete: "
+                f"verdict={verdict or 'NONE'}"
+            )
+        except Exception as exc:
+            logger.error(
+                f"[ai_supervisor] Scheduled review failed: {exc}",
+                exc_info=True,
+            )
+
     async def _evaluate_pair_blacklist(self):
         """Periodically evaluate pair performance and update blacklist.
 
@@ -2492,6 +2509,35 @@ class MarketMonitor:
             coalesce=True,
             misfire_grace_time=600
         )
+
+        # Run the AI review after the operational snapshot is stable. Provider
+        # failures are isolated by _run_ai_supervisor and never stop monitoring.
+        if getattr(self.settings, 'ENABLE_AI_SUPERVISOR', False):
+            ai_interval_hours = max(
+                1,
+                int(getattr(self.settings, 'AI_SUPERVISOR_INTERVAL_HOURS', 6)),
+            )
+            ai_initial_delay = max(
+                0,
+                int(getattr(self.settings, 'AI_SUPERVISOR_INITIAL_DELAY_MINUTES', 30)),
+            )
+            self.scheduler.add_job(
+                self._run_ai_supervisor,
+                IntervalTrigger(
+                    hours=ai_interval_hours,
+                    start_date=datetime.now() + timedelta(minutes=ai_initial_delay),
+                ),
+                id='ai_supervisor',
+                name='AI Supervisor Review',
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=600,
+            )
+            logger.info(
+                f"📅 AI Supervisor review scheduled every {ai_interval_hours}h "
+                f"(first run in {ai_initial_delay}m)"
+            )
 
         # Add pair blacklist evaluation job - re-evaluate every 6 hours
         # Auto-disable consistently losing pairs and auto-recover when they improve
