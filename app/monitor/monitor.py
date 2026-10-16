@@ -1866,6 +1866,8 @@ class MarketMonitor:
                         )
                     except Exception:
                         pass
+            elif return_code == 75:
+                logger.info("Cloud training already owned by another process; duplicate skipped")
             else:
                 logger.error(f"Scheduled cloud training failed with exit code {return_code}")
                 if telegram_notifier._connected:
