@@ -22,6 +22,7 @@ if str(ROOT_DIR) not in sys.path:
 from app.config import SIGNAL_TIMEFRAMES, TRADING_PAIRS, get_lookback_bars, get_settings
 from app.data.fetcher import data_fetcher
 from app.github_config import resolve_github_config
+from workflow_runtime import WorkflowBusy, WorkflowLock, atomic_zip_directory
 
 
 ASSET_NAME = "latest_mt5_data.zip"
@@ -39,6 +40,7 @@ REMOTE_SYNC_FILES = [
     "app/signals/generator.py",
     "download_cloud_models.py",
     "upload_mt5_training_data.py",
+    "workflow_runtime.py",
 ]
 
 
@@ -123,13 +125,7 @@ def export_mt5_data(output_dir: Path) -> int:
 
 
 def zip_directory(source_dir: Path, zip_path: Path) -> Path:
-    if zip_path.exists():
-        zip_path.unlink()
-
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for file_path in source_dir.glob("*.csv"):
-            zf.write(file_path, arcname=file_path.name)
-
+    atomic_zip_directory(source_dir, zip_path)
     logger.info(f"Created {zip_path} ({zip_path.stat().st_size / 1024 / 1024:.2f} MB)")
     return zip_path
 
@@ -330,6 +326,23 @@ def main():
     parser.add_argument("--timeout-minutes", type=int, default=120, help="Max minutes to wait for cloud training")
     args = parser.parse_args()
 
+    try:
+        with WorkflowLock(ROOT_DIR / "data" / "cloud_training.lock"):
+            try:
+                return run_workflow(args)
+            except SystemExit as exc:
+                if exc.code:
+                    write_status("failed", str(exc) or "Cloud training exited with an error")
+                raise
+            except Exception as exc:
+                write_status("failed", f"Unhandled cloud training error: {exc}")
+                raise
+    except WorkflowBusy:
+        logger.warning("Cloud training already active; skipping duplicate workflow (exit 75)")
+        raise SystemExit(75)
+
+
+def run_workflow(args):
     settings = get_settings()
     owner, repo, token = resolve_github_config(settings, ROOT_DIR)
     ref = settings.GITHUB_WORKFLOW_REF or os.getenv("GITHUB_WORKFLOW_REF", "") or _infer_current_branch()
@@ -385,13 +398,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit as e:
-        code = e.code if isinstance(e.code, int) else 1
-        if code:
-            write_status("failed", str(e) or "Cloud training exited with an error")
-        raise
-    except Exception as e:
-        write_status("failed", f"Unhandled cloud training error: {e}")
-        raise
+    main()
