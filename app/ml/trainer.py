@@ -173,6 +173,7 @@ class EnsembleTrainer:
         self.trained_at = None
         self.metrics = {}  # Store training metrics
         self.backtest_results = {}  # Store backtest results
+        self.training_provenance = {}
     
     def _get_training_config(self) -> dict:
         """Get training configuration from settings"""
@@ -448,6 +449,13 @@ class EnsembleTrainer:
             n_bars = self._get_adaptive_n_bars(df, timeframe, n_bars)
         
         logger.info(f"Using n_bars={n_bars}, threshold={optimal_threshold} for {timeframe}")
+        self.training_provenance = {
+            'data_source': df.attrs.get('data_source', 'unknown'),
+            'data_first_bar': df.index[0].isoformat() if len(df) and hasattr(df.index[0], 'isoformat') else None,
+            'data_last_bar': df.index[-1].isoformat() if len(df) and hasattr(df.index[-1], 'isoformat') else None,
+            'raw_rows': len(df),
+            'label_horizon_bars': int(n_bars),
+        }
         
         # Prepare data with timeframe-appropriate threshold + pair/timeframe for label alignment
         X, y = prepare_training_data(df, n_bars=n_bars, threshold=optimal_threshold,
@@ -489,7 +497,7 @@ class EnsembleTrainer:
         cv_gap = {'H1': 24, 'H4': 6, 'D1': 3, 'M15': 48, 'M30': 24}.get(timeframe, 12)
         # Adapt gap to data size: if gap is too large for the dataset, reduce it
         max_gap = max(1, len(X) // 15)  # Gap should be at most ~6.7% of data
-        cv_gap = min(cv_gap, max_gap)
+        cv_gap = max(int(n_bars), min(cv_gap, max_gap))
         tscv = TimeSeriesSplit(n_splits=5, gap=cv_gap)  # 5 folds with proper gap
         
         # All expected classes for multi-class classification
@@ -681,7 +689,7 @@ class EnsembleTrainer:
         avg_cv_accuracy = self.get_average_cv_accuracy()
         if avg_cv_accuracy < min_cv_accuracy:
             logger.warning(f"⚠️ Model {pair} {timeframe} CV accuracy TOO LOW: {avg_cv_accuracy:.2%} < {min_cv_accuracy:.0%}")
-            logger.warning(f"⚠️ Model will be saved but FLAGGED as unreliable")
+            logger.warning(f"⚠️ Candidate FLAGGED as unreliable")
             self.metrics['model_quality'] = 'UNRELIABLE'
             self.metrics['avg_cv_accuracy'] = avg_cv_accuracy
         else:
@@ -689,8 +697,8 @@ class EnsembleTrainer:
             self.metrics['model_quality'] = 'RELIABLE'
             self.metrics['avg_cv_accuracy'] = avg_cv_accuracy
         
-        # Save model
-        self.save(pair, timeframe)
+        # Fit only. Installation belongs to train_model's holdout/promotion gate;
+        # direct callers must not overwrite an incumbent before evaluation.
         
         logger.info(f"Training complete for {pair} {timeframe}")
         
@@ -743,7 +751,8 @@ class EnsembleTrainer:
         prediction = label_map.get(pred, 0)
         
         # Get probability for predicted class
-        confidence = float(proba[pred])
+        model_classes = np.asarray(getattr(model, 'classes_', np.arange(len(proba))))
+        confidence = float(proba[np.flatnonzero(model_classes == pred)[0]])
         
         # Build full 3-class probability dict
         # Handle models trained with fewer than 3 classes
@@ -791,7 +800,7 @@ class EnsembleTrainer:
                 
                 results[name] = {
                     'prediction': label_map.get(pred, 0),
-                    'confidence': float(proba[pred]),
+                    'confidence': float(proba[np.flatnonzero(np.asarray(model_classes) == pred)[0]]),
                     'probabilities': {
                         'short': full_proba[0],
                         'neutral': full_proba[1],
@@ -803,10 +812,11 @@ class EnsembleTrainer:
         
         return results
     
-    def save(self, pair: str, timeframe: str) -> Dict[str, Any]:
-        """Save trained models to disk"""
+    def save(self, pair: str, timeframe: str, model_path: Optional[Path] = None) -> Dict[str, Any]:
+        """Serialize models, optionally to an isolated candidate path."""
         try:
-            model_path = MODELS_DIR / f"{pair}_{timeframe}.joblib"
+            model_path = Path(model_path) if model_path is not None else MODELS_DIR / f"{pair}_{timeframe}.joblib"
+            model_path.parent.mkdir(parents=True, exist_ok=True)
             
             artifact = {
                 'models': self.models,
@@ -814,7 +824,8 @@ class EnsembleTrainer:
                 'feature_columns': self.feature_columns,
                 'trained_at': self.trained_at,
                 'metrics': self.metrics,
-                'backtest_results': self.backtest_results
+                'backtest_results': self.backtest_results,
+                'training_provenance': self.training_provenance,
             }
             
             joblib.dump(artifact, model_path)
@@ -849,6 +860,7 @@ class EnsembleTrainer:
             self.trained_at = artifact.get('trained_at')
             self.metrics = artifact.get('metrics', {})
             self.backtest_results = artifact.get('backtest_results', {})
+            self.training_provenance = artifact.get('training_provenance', {})
             
             # Set n_jobs=1 for all loaded models to prevent parallel processing leaks
             for model_name, model in self.models.items():
@@ -1175,7 +1187,11 @@ class EnsembleTrainer:
     def backtest(self, df: pd.DataFrame, test_size: float = 0.2, timeframe: str = 'H1', 
                  min_confidence: float = None, pair: str = None, disable_filters: bool = False) -> Dict[str, Any]:
         """
-        Perform REALISTIC backtesting on held-out test data
+        Perform a diagnostic in-sample replay, NOT independent validation.
+
+        Training currently selects features and fits preprocessing using the
+        full dataset. Calibration may also use the replay tail. Windowed
+        stability below does not refit models and is not out-of-sample WF.
         
         This backtest now:
         1. Uses correct threshold per timeframe (matching training)
@@ -1266,6 +1282,23 @@ class EnsembleTrainer:
         
         X_test = X.iloc[split_idx:]
         y_test = y.iloc[split_idx:]
+
+        # A boundary is installed only by train_model, before fitting starts.
+        # Historical context may build trailing indicators, but evaluated rows
+        # must be outside feature selection, fitting and calibration populations.
+        holdout_boundary = getattr(self, '_holdout_boundary', None)
+        evaluation_verified = False
+        if holdout_boundary is not None:
+            X_test = X.loc[X.index >= holdout_boundary]
+            y_test = y.loc[X_test.index]
+            trained_end = self.training_provenance.get('data_last_bar')
+            if trained_end and len(X_test):
+                train_end_position = df.index.get_indexer([pd.Timestamp(trained_end)])[0]
+                eval_start_position = df.index.get_indexer([X_test.index[0]])[0]
+                horizon = int(self.training_provenance.get('label_horizon_bars', 0))
+                evaluation_verified = train_end_position >= 0 and horizon > 0 and eval_start_position - train_end_position > horizon
+            if not evaluation_verified:
+                return {'error': 'Holdout overlaps training targets or provenance is missing'}
         
         # Filter to only use selected features (same as training)
         if self.feature_columns:
@@ -1661,7 +1694,7 @@ class EnsembleTrainer:
                     # (signal generated at close of bar `pos`, order fills at open of bar pos+1)
                     if use_next_bar and (pos + 1) < len(df):
                         entry = df['open'].iloc[pos + 1]
-                        sim_start_offset = 2  # Start checking SL/TP from bar pos+2 (after entry)
+                        sim_start_offset = 1  # Entry occurs at this candle's open; its range can stop us out.
                     else:
                         entry = df['close'].iloc[pos]
                         sim_start_offset = 1
@@ -2070,6 +2103,9 @@ class EnsembleTrainer:
         
         # Store results
         self.backtest_results = {
+            'evaluation_scope': 'untouched_holdout' if evaluation_verified else 'in_sample',
+            'evaluation_verified': bool(evaluation_verified),
+            'evaluation_first_bar': X_test.index[0].isoformat() if len(X_test) and hasattr(X_test.index[0], 'isoformat') else None,
             'test_samples': len(X_test),
             'accuracy': float(accuracy),
             'precision': float(precision),
@@ -2273,7 +2309,7 @@ def get_trainer(pair: str, timeframe: str, force_reload: bool = False) -> Ensemb
 
 
 def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
-    """Train model for a pair/timeframe with auto-backtest"""
+    """Fit an isolated candidate; install/cache only after holdout and policy approval."""
     
     # Check if shutdown is in progress
     if not is_training_allowed():
@@ -2293,20 +2329,18 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
         mark_training_started(pair, timeframe)
         
         trainer = EnsembleTrainer()
-        result = trainer.train(df, pair, timeframe)
+        if not df.index.is_monotonic_increasing or not df.index.is_unique or len(df) < 500:
+            return {'error': 'Training requires 500+ uniquely ordered bars for untouched holdout'}
+        split = int(len(df) * 0.8)
+        base_horizon, _ = trainer._get_timeframe_params(timeframe)
+        horizon = trainer._get_adaptive_n_bars(df.iloc[:split], timeframe, base_horizon)
+        # Purge targets that could otherwise reach into the held-out population.
+        fit_frame = df.iloc[:split - horizon].copy()
+        trainer._holdout_boundary = df.index[split]
+        result = trainer.train(fit_frame, pair, timeframe, n_bars=horizon)
+        result['promotion'] = {'promoted': False, 'reason': 'not_evaluated'}
         
         if 'error' not in result:
-            # Don't update cache yet - wait until backtest is done
-            # _trainers[f"{pair}_{timeframe}"] = trainer  # Moved to after backtest
-            
-            # Save model first
-            save_result = trainer.save(pair, timeframe)
-            if save_result and save_result.get('success'):
-                logger.info(f"✅ Model saved for {pair} {timeframe}: {save_result.get('path')}")
-            else:
-                logger.error(f"❌ Failed to save model for {pair} {timeframe}: {save_result.get('error') if save_result else 'Unknown error'}")
-                result['save_error'] = save_result.get('error') if save_result else 'Failed to save'
-            
             # Auto-backtest after training - MANDATORY
             # Check again if shutdown is in progress
             if not is_training_allowed():
@@ -2316,6 +2350,11 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
             try:
                 logger.info(f"🔍 Running auto-backtest for {pair} {timeframe}...")
                 backtest_results = trainer.backtest(df, test_size=0.2, timeframe=timeframe, pair=pair)
+                if 'error' in backtest_results:
+                    # Never let a partial/failed evaluation retain stale approval.
+                    backtest_results = {**backtest_results, 'evaluation_verified': False}
+                    result['backtest_error'] = str(backtest_results['error'])
+                    result['error'] = result['backtest_error']
                 
                 # Store backtest results
                 trainer.backtest_results = backtest_results
@@ -2330,12 +2369,40 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
                 result['total_trades'] = trading_sim.get('tp_hits', 0) + trading_sim.get('sl_hits', 0) + trading_sim.get('expired_trades', 0)
                 result['total_signals'] = trading_sim.get('total_signals', 0)
                 
-                # Save again with backtest results included
-                save_result = trainer.save(pair, timeframe)
-                if save_result and save_result.get('success'):
-                    logger.info(f"✅ Model saved with backtest results for {pair} {timeframe}")
-                
-                # NOW update cache - after backtest is complete and saved
+                # Preserve a cloud-exportable artifact without touching the active
+                # model. Keep its basename for the cloud ZIP consumer's policy gate.
+                candidate_path = MODELS_DIR / '.candidates' / f"{pair}_{timeframe}.joblib"
+                save_result = trainer.save(pair, timeframe, model_path=candidate_path)
+                if not save_result or not save_result.get('success'):
+                    result['save_error'] = (save_result or {}).get('error', 'Failed to save candidate')
+                    result['error'] = result['save_error']
+                    result['promotion'] = {'promoted': False, 'reason': 'candidate_save_failed'}
+                    return result
+                result['candidate_path'] = str(candidate_path)
+
+                # Lazy import avoids coupling trainer module initialization to the
+                # downloader. Local and cloud installs must use the same policy.
+                from download_cloud_models import _should_promote_model
+                from app.config import get_settings as get_promotion_settings
+                # The shared helper has legacy fallback defaults on config errors;
+                # local installation must fail closed rather than enable promotion.
+                policy_settings = get_promotion_settings()
+                float(getattr(policy_settings, 'MODEL_PROMOTION_MIN_SCORE_DELTA', -5.0))
+                active_path = MODELS_DIR / f"{pair}_{timeframe}.joblib"
+                promote, record = _should_promote_model(candidate_path, active_path)
+                result['promotion'] = record
+                if not promote:
+                    logger.info(f"Candidate retained without installation: {record['reason']}")
+                    return result
+                if not is_training_allowed():
+                    result['promotion'] = {'promoted': False, 'reason': 'shutdown'}
+                    return result
+
+                # Same-filesystem atomic replacement: failures retain the incumbent.
+                candidate_path.replace(active_path)
+                result['model_path'] = str(active_path)
+
+                # Cache changes only after the approved artifact is installed.
                 key = f"{pair}_{timeframe}"
                 _trainers[key] = trainer
                 _trainers.move_to_end(key)
@@ -2354,6 +2421,8 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
                 import traceback
                 logger.error(f"Traceback: {traceback.format_exc()}")
                 result['backtest_error'] = str(e)
+                result['error'] = str(e)
+                result['promotion'] = {'promoted': False, 'reason': 'evaluation_or_promotion_failed'}
         else:
             logger.error(f"❌ Training FAILED for {pair} {timeframe}: {result.get('error')}")
         
@@ -2482,7 +2551,8 @@ def retrain_all_models(force_all: bool = False, max_age_hours: int = 6) -> Dict[
                 logger.info(f"📊 Retraining {pair} {timeframe}...")
                 
                 # Fetch data
-                df = fetcher.fetch_ohlcv(pair, timeframe)
+                from ..config import get_lookback_bars
+                df = fetcher.fetch_ohlcv(pair, timeframe, limit=get_lookback_bars(timeframe))
                 
                 if df is None or len(df) < 200:
                     logger.warning(f"⚠️ Insufficient data for {pair} {timeframe}")
