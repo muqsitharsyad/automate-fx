@@ -16,6 +16,7 @@ import joblib
 from loguru import logger
 
 from ..config import HISTORY_DIR, MODELS_DIR, DATA_DIR, TRADING_PAIRS, SIGNAL_TIMEFRAMES, get_settings
+from ..trade_evidence import account_scope, scope_closed_trades
 
 
 TRADE_HISTORY_FILE = HISTORY_DIR / "trade_history.json"
@@ -129,7 +130,7 @@ def evaluate_pair_timeframe_scores() -> Dict[str, Any]:
     min_live_trades = int(getattr(settings, "PAIR_TF_MIN_LIVE_TRADES", 4))
     min_score = float(getattr(settings, "PAIR_TF_MIN_SCORE", 45.0))
 
-    history = _load_history()
+    history = scope_closed_trades(_load_history(), settings)
     scores: Dict[str, Any] = {}
     blocked = []
 
@@ -173,6 +174,7 @@ def evaluate_pair_timeframe_scores() -> Dict[str, Any]:
                 blocked.append(key)
 
     result = {
+        "scope": account_scope(settings),
         "updated_at": datetime.now().isoformat(),
         "lookback_days": lookback_days,
         "min_score": min_score,
@@ -188,9 +190,13 @@ def load_pair_timeframe_scores() -> Dict[str, Any]:
     if not SCORE_FILE.exists():
         return evaluate_pair_timeframe_scores()
     try:
-        return json.loads(SCORE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(SCORE_FILE.read_text(encoding="utf-8"))
+        scope = account_scope(get_settings())
+        if scope is not None and isinstance(data, dict) and data.get("scope") == scope:
+            return data
     except Exception:
-        return evaluate_pair_timeframe_scores()
+        pass
+    return evaluate_pair_timeframe_scores()
 
 
 def should_block_pair_timeframe(pair: str, timeframe: str) -> Dict[str, Any]:
