@@ -60,6 +60,12 @@ class SignalGenerator:
         self.settings = get_settings()
         self._mtf_cache: Dict[str, Dict[str, int]] = {}  # Cache for MTF bias
         self._mtf_cache_time: Dict[str, datetime] = {}
+        self.generation_diagnostics: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    def get_generation_diagnostic(self, pair: str, timeframe: str) -> Dict[str, Any]:
+        return dict(self.generation_diagnostics.get((pair, timeframe), {
+            'stage': 'generation', 'reason': 'generation_no_signal'
+        }))
     
     def _get_candle_maturity(self, timeframe: str, now: datetime) -> float:
         """Calculate how much of the current candle has elapsed (0.0 to 1.0).
@@ -182,6 +188,8 @@ class SignalGenerator:
         tf_details = []
         
         for tf, tf_bias in bias.items():
+            if tf == current_tf:
+                continue  # A signal cannot corroborate itself.
             if tf_bias == direction:
                 agreements += 1
                 total_with_opinion += 1
@@ -194,12 +202,8 @@ class SignalGenerator:
         
         detail_str = " ".join(tf_details)
         
-        # If no TF has opinion, pass (no conflicting info)
-        if total_with_opinion == 0:
-            return True, f"MTF OK (no conflicting TFs): {detail_str}"
-        
-        # Need majority of TFs with opinion to agree
-        needed = max(1, (total_with_opinion + 1) // 2)
+        # Require configured independent confirmations and a strict majority.
+        needed = max(1, int(min_agreement), total_with_opinion // 2 + 1)
         
         if agreements >= needed:
             return True, f"MTF OK ({agreements}/{total_with_opinion} agree): {detail_str}"
@@ -787,7 +791,8 @@ class SignalGenerator:
         Final lot size will be validated against margin at execution time.
         """
         if stop_loss is None:
-            return 0.01  # Return minimum lot if no SL
+            # A position without a stop cannot be sized safely.
+            return 0.0
 
         # Honor explicit fixed-lot mode
         if not getattr(self.settings, 'ENABLE_DYNAMIC_LOT_SIZING', True):
@@ -962,18 +967,28 @@ class SignalGenerator:
             else:
                 max_lot = 5.0  # Max 5 lots for larger accounts
         
-        # Apply caps
+        # A broker minimum lot is not a risk limit. Do not force a trade when
+        # the calculated risk-safe size is smaller than the minimum volume.
         if position_size < min_lot:
-            position_size = min_lot
+            logger.warning(
+                f"[{pair}] Risk-based lot {position_size:.4f} is below minimum "
+                f"{min_lot:.2f}; skipping instead of forcing minimum lot"
+            )
+            return 0.0
+
+        # Apply caps
         if position_size > max_lot:
             logger.info(f"⚠️ Position size {position_size:.2f} capped to {max_lot} (account: ${account_size:.2f})")
             position_size = max_lot
         
-        # Apply configured minimum lot size (MT5_LOT_SIZE as floor)
+        # MT5_LOT_SIZE must not increase risk beyond the calculated amount.
         configured_lot = getattr(self.settings, 'MT5_LOT_SIZE', 0.01)
         if position_size < configured_lot:
-            logger.info(f"[{pair}] Risk-based lot {position_size:.2f} below MT5_LOT_SIZE={configured_lot}, using {configured_lot}")
-            position_size = configured_lot
+            logger.warning(
+                f"[{pair}] Risk-based lot {position_size:.4f} is below configured "
+                f"MT5_LOT_SIZE={configured_lot}; skipping instead of increasing risk"
+            )
+            return 0.0
         
         logger.info(f"[{pair}] Position size: {position_size:.2f} {'cent ' if is_cent else ''}lots "
                     f"(risk ${risk_amount:.2f}, {pips:.0f} pips)")
@@ -1253,6 +1268,8 @@ class SignalGenerator:
             Signal object or None
         """
         logger.debug(f"Generating signal for {pair} {timeframe}")
+        diagnostic = {'stage': 'generation', 'reason': 'generation_no_signal'}
+        self.generation_diagnostics[(pair, timeframe)] = diagnostic
         
         # Get timeframe-specific parameters
         tf_params = self._get_timeframe_params(timeframe)
@@ -1261,9 +1278,12 @@ class SignalGenerator:
         from ..config import get_lookback_bars
         lookback = get_lookback_bars(timeframe)
         df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=lookback)
+        if not df.empty:
+            diagnostic['data_last_bar'] = df.index[-1].isoformat()
         
         if df.empty or len(df) < 100:
             logger.warning(f"Insufficient data for {pair} {timeframe}")
+            diagnostic.update(stage='data', reason='insufficient_data')
             return None
         
         # Compute indicators
@@ -1284,9 +1304,11 @@ class SignalGenerator:
         # Block signals from unreliable models (low CV accuracy or no backtest)
         reliability_status = trainer.get_reliability_status()
         rel_state = reliability_status.get('status', 'blocked')
+        diagnostic['model_quality'] = rel_state
         if rel_state == 'blocked':
             avg_cv = reliability_status.get('cv_accuracy', 0)
             reason = reliability_status.get('reason', 'unreliable')
+            diagnostic.update(stage='model_reliability', reason=reason)
             logger.warning(
                 f"🚫 {pair} {timeframe} BLOCKED - {reason} "
                 f"(CV {avg_cv:.1%}, n={reliability_status.get('executed_trades', 0)})"
