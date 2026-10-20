@@ -13,7 +13,11 @@ for smarter future decisions.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from threading import RLock
+from ..trade_evidence import scope_closed_trades, evidence_id, account_scope, parse_time, atomic_json
+
+_POSTMORTEM_LOCK = RLock()
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -57,22 +61,25 @@ def _load_trade_history() -> List[Dict[str, Any]]:
         return []
 
 
-def _load_postmortem_log() -> List[Dict[str, Any]]:
+def _load_postmortem_log(strict=False) -> List[Dict[str, Any]]:
     """Load existing postmortem log."""
     if not POSTMORTEM_LOG_FILE.exists():
         return []
     try:
         with open(POSTMORTEM_LOG_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+            data = json.load(f)
+        if not isinstance(data, list) or any(not isinstance(r, dict) for r in data):
+            raise ValueError("Invalid postmortem store")
+        return data
+    except (OSError, ValueError):
+        if strict:
+            raise
         return []
 
 
 def _save_postmortem_log(log: List[Dict[str, Any]]):
     """Save postmortem log, keeping last 200 entries."""
-    log = log[-200:]
-    with open(POSTMORTEM_LOG_FILE, "w") as f:
-        json.dump(log, f, indent=2, default=str)
+    atomic_json(POSTMORTEM_LOG_FILE, log)
 
 
 def analyze_trade(trade: Dict[str, Any]) -> Dict[str, Any]:
@@ -157,7 +164,7 @@ def analyze_trade(trade: Dict[str, Any]) -> Dict[str, Any]:
         insights.append("Only TP1 hit — price reversed after partial profit")
         score += 5
     elif close_reason == "SL":
-        insights.append("Stop loss hit — signal was wrong or entry timing poor")
+        insights.append("Stop-loss close recorded; signal quality and execution causes are unproven")
         score -= 20
     elif close_reason == "TRAILING":
         insights.append("Trailing stop closed — captured partial move")
@@ -213,12 +220,23 @@ def analyze_trade(trade: Dict[str, Any]) -> Dict[str, Any]:
     
     return {
         "ticket": ticket,
+        "account_login": str(trade.get("account_login", "")),
+        "account_server": trade.get("account_server"),
+        "evidence_id": evidence_id(trade),
+        "closed_at": trade.get("closed_at"),
+        "total_profit": total_profit,
+        "lessons": [{"rule": ("Stop-loss close observed; investigate entry and execution, not proven causes"
+                             if close_reason == "SL" else
+                             "Realized " + outcome.lower() + " observed; compare matching setups before changing risk"),
+                     "outcome": outcome, "close_reason": close_reason,
+                     "evidence_ids": [evidence_id(trade)]}],
         "pair": pair,
         "timeframe": timeframe,
         "side": side,
         "outcome": outcome,
         "profit_usd": round(total_profit, 2),
         "profit_r": round(profit_r, 2),
+        "r_method": "approximate price-movement R; partial deal volumes not modeled",
         "close_reason": close_reason,
         "duration_hours": duration_hours,
         "tp1_hit": tp1_hit,
@@ -239,40 +257,18 @@ def run_postmortem(lookback_days: int = 7) -> Dict[str, Any]:
     - summary: aggregate stats (win_rate, avg_r, worst patterns)
     - reports: individual trade reports
     """
-    trades = _load_trade_history()
-    reviewed = _load_reviewed_tickets()
-    
-    # Filter: un-reviewed trades within lookback window
-    cutoff = datetime.now() - timedelta(days=lookback_days)
-    new_trades = []
-    for t in trades:
-        ticket = t.get("ticket")
-        if ticket in reviewed or str(ticket) in reviewed:
-            continue
-        closed_at = t.get("closed_at")
-        if closed_at:
-            try:
-                if datetime.fromisoformat(closed_at) < cutoff:
-                    continue
-            except Exception:
-                pass
-        new_trades.append(t)
-    
-    if not new_trades:
-        return {"total_analyzed": 0, "summary": {}, "reports": []}
-    
-    # Analyze each trade
-    reports = [analyze_trade(t) for t in new_trades]
-    
-    # Mark as reviewed
-    for t in new_trades:
-        reviewed.add(str(t.get("ticket", "")))
-    _save_reviewed_tickets(reviewed)
-    
-    # Save to postmortem log
-    log = _load_postmortem_log()
-    log.extend(reports)
-    _save_postmortem_log(log)
+    with _POSTMORTEM_LOCK:
+        trades = scope_closed_trades(_load_trade_history(), get_settings())
+        log = _load_postmortem_log(strict=True)
+        reviewed = {r.get("evidence_id") for r in log if isinstance(r, dict)}
+        cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+        new_trades = [t for t in trades if evidence_id(t) not in reviewed
+                      and parse_time(t["closed_at"]) >= cutoff]
+        if not new_trades:
+            return {"total_analyzed": 0, "summary": {}, "reports": []}
+        reports = [analyze_trade(t) for t in new_trades]
+        # The reports ARE the reviewed marker: one atomic commit, no crash gap.
+        _save_postmortem_log(log + reports)
     
     # Build summary
     wins = [r for r in reports if r["outcome"] == "WIN"]
@@ -355,15 +351,10 @@ def get_postmortem_summary(lookback_days: int = 30) -> Dict[str, Any]:
     if not log:
         return {"total_trades": 0, "message": "No postmortem data yet"}
     
-    cutoff = datetime.now() - timedelta(days=lookback_days)
-    recent = []
-    for entry in log:
-        try:
-            analyzed = datetime.fromisoformat(entry.get("analyzed_at", ""))
-            if analyzed >= cutoff:
-                recent.append(entry)
-        except Exception:
-            recent.append(entry)  # Include if can't parse date
+    cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    recent = [r for r in scope_closed_trades(log, get_settings())
+              if r.get("evidence_id") == evidence_id(r)
+              and parse_time(r["closed_at"]) >= cutoff]
     
     if not recent:
         return {"total_trades": 0, "message": "No recent postmortem data"}
