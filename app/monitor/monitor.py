@@ -172,6 +172,9 @@ class MarketMonitor:
             with open(TRADE_HISTORY_FILE, 'r', encoding='utf-8-sig') as f:
                 trades = json.load(f)
 
+            from ..trade_evidence import parse_time, scope_closed_trades
+            trades = scope_closed_trades(trades, self.settings)
+
             if not trades:
                 self._consecutive_losses = 0
                 return
@@ -182,7 +185,7 @@ class MarketMonitor:
                 closed_at = t.get('closed_at')
                 if closed_at:
                     try:
-                        dt = datetime.fromisoformat(closed_at)
+                        dt = parse_time(closed_at)
                         trades_with_dates.append((dt, t))
                     except:
                         pass
@@ -192,11 +195,10 @@ class MarketMonitor:
             # Count consecutive losses from most recent trades
             consecutive = 0
             for dt, trade in trades_with_dates:
-                profit = trade.get('profit', 0) or trade.get('final_profit', 0) or 0
-                sl_hit = trade.get('sl_hit', False)
+                profit = float(trade['total_profit'])
 
-                # Loss = negative profit OR SL hit
-                if profit < 0 or sl_hit:
+                # A locked profitable stop or net breakeven is not a loss.
+                if profit < 0:
                     consecutive += 1
                 else:
                     break  # First win breaks the streak
@@ -1811,6 +1813,20 @@ class MarketMonitor:
             await self._download_cloud_models_task()
             outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
             if outdated and not self._cloud_training_in_progress:
+                version_file = DATA_DIR / 'cloud_model_version.txt'
+                if version_file.exists():
+                    try:
+                        from ..trade_evidence import parse_time
+                        published = parse_time(version_file.read_text().strip().split(':', 1)[1])
+                        age = parse_time(datetime.now().isoformat()) - published
+                        if timedelta(0) <= age < timedelta(hours=6):
+                            logger.warning(
+                                f"{len(outdated)} models remain outdated after a recent processed cloud release; "
+                                "keeping quality/freshness gates and deferring duplicate recovery training"
+                            )
+                            return
+                    except (OSError, ValueError, IndexError, TypeError):
+                        pass
                 logger.warning(
                     f"⚠️ {len(outdated)} models are still outdated after cloud download; "
                     "starting cloud training recovery in background"
@@ -2254,10 +2270,12 @@ class MarketMonitor:
                 logger.error(f"Error loading trade history for evaluation: {e}")
                 return
 
+            from ..trade_evidence import parse_time, scope_closed_trades
+            trades = scope_closed_trades(trades, self.settings)
             if not trades:
                 return
 
-            now = datetime.now()
+            now = parse_time(datetime.now().isoformat())
             eval_window_days = 14  # Evaluate last 2 weeks
             eval_start = now - timedelta(days=eval_window_days)
 
@@ -2265,7 +2283,7 @@ class MarketMonitor:
             recent_trades = []
             for t in trades:
                 try:
-                    closed_at = datetime.fromisoformat(t.get('closed_at', ''))
+                    closed_at = parse_time(t.get('closed_at', ''))
                     if closed_at >= eval_start:
                         recent_trades.append(t)
                 except (ValueError, TypeError):
