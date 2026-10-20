@@ -51,7 +51,8 @@ def _parse_iso(ts: str) -> Optional[datetime]:
     if not ts:
         return None
     try:
-        return datetime.fromisoformat(ts.replace('Z', '+00:00').split('+')[0])
+        from ..trade_evidence import parse_time
+        return parse_time(ts.replace('Z', '+00:00')).astimezone().replace(tzinfo=None)
     except (ValueError, AttributeError):
         return None
 
@@ -328,6 +329,10 @@ def _load_blacklist() -> Dict[str, Any]:
     try:
         with open(BLACKLIST_FILE, 'r', encoding='utf-8') as f:
             data = json.load(f)
+        from ..trade_evidence import account_scope
+        scope = account_scope(get_settings())
+        if not scope or not isinstance(data, dict) or data.get('scope') != scope:
+            return {"blacklisted_pairs": [], "last_updated": None, "reasons": {}}
         return data
     except (json.JSONDecodeError, OSError) as e:
         logger.warning(f"PairBlacklist: failed to load {BLACKLIST_FILE}: {e}")
@@ -337,6 +342,8 @@ def _load_blacklist() -> Dict[str, Any]:
 def _save_blacklist(data: Dict[str, Any]) -> None:
     """Persist blacklist to disk."""
     try:
+        from ..trade_evidence import account_scope
+        data = {**data, 'scope': account_scope(get_settings())}
         BLACKLIST_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(BLACKLIST_FILE, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2, default=str)
@@ -403,10 +410,7 @@ def get_pair_performance_stats(pair: str, lookback_days: Optional[int] = None) -
         tf = str(t.get('timeframe', 'unknown')).upper()
         trades_by_tf[tf] = trades_by_tf.get(tf, 0) + 1
 
-        close_reason = str(t.get('close_reason', '')).upper()
-        if close_reason == 'SL' and not t.get('tp1_hit', False):
-            losses += 1
-        elif profit > 0:
+        if profit > 0:
             wins += 1
         elif profit < 0:
             losses += 1
