@@ -15,6 +15,7 @@ from typing import Dict, Optional, Tuple
 from loguru import logger
 
 from ..config import get_settings, DATA_DIR, HISTORY_DIR
+from ..trade_evidence import account_scope, scope_closed_trades, parse_time
 
 HOUR_PERF_FILE = DATA_DIR / "hour_performance.json"
 TRADE_HISTORY_FILE = HISTORY_DIR / "trade_history.json"
@@ -25,6 +26,7 @@ class TimeOfDayTracker:
         self.settings = get_settings()
         self._hour_stats: Dict[str, Dict[str, Dict]] = {}  # pair -> hour -> {trades, wins, wr}
         self._last_computed: Optional[datetime] = None
+        self._scope = None
         self._load()
 
     def _load(self):
@@ -33,6 +35,10 @@ class TimeOfDayTracker:
             try:
                 with open(HOUR_PERF_FILE, "r") as f:
                     data = json.load(f)
+                scope = account_scope(get_settings())
+                if scope is None or data.get("scope") != scope:
+                    return
+                self._scope = scope
                 self._hour_stats = data.get("stats", {})
                 computed = data.get("computed_at")
                 if computed:
@@ -44,6 +50,7 @@ class TimeOfDayTracker:
         """Save hour performance to disk."""
         try:
             data = {
+                "scope": self._scope,
                 "computed_at": datetime.now(timezone.utc).isoformat(),
                 "stats": self._hour_stats
             }
@@ -67,6 +74,8 @@ class TimeOfDayTracker:
         if not isinstance(trades, list):
             return
 
+        settings = get_settings()
+        trades = scope_closed_trades(trades, settings)
         cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
 
         # Aggregate: pair -> hour -> [wins, total]
@@ -77,9 +86,7 @@ class TimeOfDayTracker:
             if not opened_at:
                 continue
             try:
-                dt = datetime.fromisoformat(opened_at)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
+                dt = parse_time(opened_at)
             except Exception:
                 continue
 
@@ -88,7 +95,7 @@ class TimeOfDayTracker:
 
             pair = trade.get("pair", "").upper().replace("/", "")
             hour = dt.hour
-            profit = trade.get("total_profit", trade.get("final_profit", 0))
+            profit = trade.get("total_profit", trade.get("profit", 0))
 
             agg[pair][hour][1] += 1  # total
             if profit > 0:
@@ -106,6 +113,7 @@ class TimeOfDayTracker:
                     "wr": round(wr, 3)
                 }
 
+        self._scope = account_scope(settings)
         self._last_computed = datetime.now(timezone.utc)
         self._save()
         logger.info(f"[time_tracker] Computed hour performance for {len(self._hour_stats)} pairs")
@@ -117,7 +125,8 @@ class TimeOfDayTracker:
             (multiplier, reason) — multiplier 0.0-1.0, reason if adjusted
         """
         settings = get_settings()
-        if not settings.ENABLE_TIME_OF_DAY_FILTER:
+        if (not settings.ENABLE_TIME_OF_DAY_FILTER or self._scope is None
+                or self._scope != account_scope(settings)):
             return 1.0, None
 
         if hour is None:
@@ -153,12 +162,15 @@ class TimeOfDayTracker:
 
     def get_stats_for_pair(self, pair: str) -> Dict[str, Dict]:
         """Get all hour stats for a pair."""
+        if self._scope is None or self._scope != account_scope(get_settings()):
+            return {}
         pair_upper = pair.upper().replace("/", "")
         return self._hour_stats.get(pair_upper, {})
 
     def needs_recompute(self, max_age_hours: int = 24) -> bool:
         """Check if stats need recomputation."""
-        if self._last_computed is None:
+        if (self._last_computed is None or self._scope is None
+                or self._scope != account_scope(get_settings())):
             return True
         elapsed = (datetime.now(timezone.utc) - self._last_computed).total_seconds() / 3600
         return elapsed > max_age_hours
