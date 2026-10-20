@@ -501,9 +501,9 @@ def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
                 future_return = (close.iloc[i + n_bars] - entry) / entry
                 net_return = abs(future_return) - (spread_cost / entry)
                 if net_return > threshold:
-                    if future_return > 0:
+                    if future_return > 0 and not long_hit_sl:
                         labels.iloc[i] = 1
-                    else:
+                    elif future_return < 0 and not short_hit_sl:
                         labels.iloc[i] = -1
                 # else: stays 0 (neutral) — not enough profit after spread
     
