@@ -27,7 +27,12 @@ except ImportError:
     MT5_AVAILABLE = False
     logger.warning("MetaTrader5 library not installed. Run: pip install MetaTrader5")
 
-from ..config import Settings, DATA_DIR, HISTORY_DIR
+from ..config import (
+    Settings,
+    DATA_DIR,
+    HISTORY_DIR,
+    get_balance_scaled_safety_limits,
+)
 from ..schemas import Signal, SignalSide
 from ..notifications.telegram import telegram_notifier
 
@@ -54,6 +59,23 @@ class MT5Trader:
 
         # Callback for trade close events (used by monitor for consecutive loss tracking)
         self._on_trade_close_callback = None
+
+    def _account_identity(self) -> Optional[Dict]:
+        """Fail closed unless the terminal still matches configured login AND server."""
+        if not self.connected or not MT5_AVAILABLE:
+            return None
+        try:
+            account = mt5.account_info()
+            login = int(getattr(account, "login", 0) or 0)
+            server = str(getattr(account, "server", "") or "")
+            expected = int(getattr(self.settings, "MT5_ACCOUNT", 0) or 0)
+            expected_server = str(getattr(self.settings, "MT5_SERVER", "") or "")
+            if not expected or not expected_server or login != expected or server != expected_server:
+                logger.error("MT5 account identity unavailable or changed; refusing mutation")
+                return None
+            return {"account_login": login, "account_server": server}
+        except Exception:
+            return None
 
     def _get_strategy_mode(self) -> str:
         """Determine strategy mode from account balance.
@@ -93,24 +115,39 @@ class MT5Trader:
             logger.warning("MT5 account not configured. Set MT5_ACCOUNT in .env")
             return False
         
-        # Initialize MT5
-        if not mt5.initialize():
+        # Initialize MT5.  Pass the explicit terminal path when configured so
+        # non-standard installs (e.g. "MetaTrader 5 EXNESS") can attach; without
+        # it initialize() returns -6 'Authorization failed'.
+        init_kwargs = {}
+        terminal_path = getattr(self.settings, "MT5_TERMINAL_PATH", "") or None
+        if terminal_path:
+            init_kwargs["path"] = terminal_path
+        if not mt5.initialize(**init_kwargs):
             logger.error(f"MT5 initialize failed: {mt5.last_error()}")
             return False
         
-        # Login to account
-        authorized = mt5.login(
+        # Login to account.  mt5.login() can return False with -6
+        # 'Authorization failed' even when the account actually switched
+        # (e.g. the terminal was already authenticated to the same account).
+        # Trust the terminal's account_info() over the boolean return so a
+        # spurious -6 does not abort a valid connection.
+        login_result = mt5.login(
             login=self.settings.MT5_ACCOUNT,
             password=self.settings.MT5_PASSWORD,
             server=self.settings.MT5_SERVER
         )
-        
-        if not authorized:
-            logger.error(f"MT5 login failed: {mt5.last_error()}")
+        current = mt5.account_info()
+        expected_login = int(self.settings.MT5_ACCOUNT)
+        actual_login = int(getattr(current, "login", 0) or 0)
+        if actual_login != expected_login:
+            logger.error(
+                f"MT5 login failed: requested={expected_login} "
+                f"actual={actual_login} err={mt5.last_error()}"
+            )
             mt5.shutdown()
             return False
-        
-        self.account_info = mt5.account_info()
+
+        self.account_info = current
         self.connected = True
         
         # Load persisted trades
@@ -315,8 +352,50 @@ class MT5Trader:
                 logger.error(f"[{symbol}] ❌ Cannot afford min lot ({min_lot}): need ${margin_required:.2f}, have ${free_margin:.2f}")
                 return 0.0
         
-        logger.warning(f"[{symbol}] Max attempts reached, returning min lot")
-        return min_lot
+        logger.error(f"[{symbol}] Max margin-check attempts reached; refusing order")
+        return 0.0
+
+    def _get_max_trade_risk_usd(self) -> Optional[float]:
+        """Return the effective per-trade risk budget."""
+        if not MT5_AVAILABLE:
+            return None
+
+        account = mt5.account_info()
+        if account is None or float(getattr(account, "balance", 0) or 0) <= 0:
+            return None
+
+        is_cent = bool(getattr(self.settings, "MT5_CENT_ACCOUNT", False))
+        balance = float(account.balance) / 100.0 if is_cent else float(account.balance)
+        configured_risk = max(float(getattr(self.settings, "RISK_PER_TRADE", 0) or 0), 0.0)
+        safety = get_balance_scaled_safety_limits(balance)
+        effective_risk = min(
+            configured_risk,
+            float(safety.get("max_risk_per_trade", 0) or 0),
+        )
+        return balance * effective_risk
+
+    def _estimate_stop_loss_risk(
+        self,
+        symbol: str,
+        order_type: int,
+        volume: float,
+        entry_price: float,
+        stop_loss: float,
+    ) -> Optional[float]:
+        """Estimate loss at SL using MT5's contract calculation."""
+        if not MT5_AVAILABLE or volume <= 0 or entry_price <= 0 or stop_loss <= 0:
+            return None
+
+        estimated = mt5.order_calc_profit(
+            order_type, symbol, volume, entry_price, stop_loss
+        )
+        if estimated is None:
+            return None
+
+        risk = abs(float(estimated))
+        if getattr(self.settings, "MT5_CENT_ACCOUNT", False):
+            risk /= 100.0
+        return risk if risk > 0 else None
     
     def _validate_stops(self, symbol: str, price: float, sl: float, tp: float, is_buy: bool) -> tuple:
         """Validate and adjust SL/TP to meet broker's minimum stop distance
@@ -435,6 +514,8 @@ class MT5Trader:
     
     async def execute_signal(self, signal: Signal) -> Dict:
         """Execute a trade based on signal"""
+        if not self._account_identity():
+            return {"success": False, "error": "MT5 account identity mismatch"}
         if not self.connected:
             logger.warning("MT5 not connected, cannot execute trade")
             return {"success": False, "error": "MT5 not connected"}
@@ -457,7 +538,10 @@ class MT5Trader:
         
         # ==================== ANTI-HEDGING PROTECTION ====================
         # Check if there's already an open position for this symbol
-        existing_position = self.get_existing_position_for_symbol(symbol)
+        try:
+            existing_position = self.get_existing_position_for_symbol(symbol)
+        except RuntimeError:
+            return {"success": False, "error": "Broker position snapshot unavailable", "reason": "positions_unavailable"}
         if existing_position:
             existing_side = existing_position['type']  # 'buy' or 'sell'
             new_side = 'buy' if signal.side == SignalSide.LONG else 'sell'
@@ -597,10 +681,17 @@ class MT5Trader:
                 logger.info(f"📐 [{symbol}] SL/TP recalculated for {entry_deviation*pip_mult:.1f}pip entry shift: "
                            f"SL={signal.stop_loss:.5f}, TP1={signal.take_profit_1:.5f}")
         
-        # Calculate volume first (needed to determine TP strategy)
-        volume = self._normalize_volume(symbol, signal.position_size)
-        if volume <= 0:
-            volume = self._normalize_volume(symbol, 0.01)  # Minimum lot
+        # Calculate volume first (needed to determine TP strategy). Never
+        # invent a minimum lot when sizing rejected the trade for risk.
+        requested_volume = float(signal.position_size or 0.0)
+        if requested_volume <= 0:
+            logger.warning(f"[{symbol}] Signal has no risk-valid position size; skipping")
+            return {
+                "success": False,
+                "error": "Position size below risk-safe minimum",
+                "reason": "minimum_lot_exceeds_risk_budget",
+            }
+        volume = self._normalize_volume(symbol, requested_volume)
         
         # Apply per-pair lot size cap (e.g., XAUUSD has separate limit due to high volatility)
         pair_upper = signal.pair.upper() if signal.pair else ""
@@ -631,6 +722,40 @@ class MT5Trader:
         
         if stops_adjusted:
             logger.info(f"⚠️ Stops adjusted for {symbol}: SL={valid_sl:.5f}, TP={valid_tp:.5f}")
+
+        # Hard broker-aware risk gate. A normalized minimum lot must not
+        # silently exceed the effective account risk budget.
+        max_risk = self._get_max_trade_risk_usd()
+        estimated_risk = self._estimate_stop_loss_risk(
+            symbol,
+            order_type,
+            volume,
+            price,
+            valid_sl,
+        )
+        if max_risk is None or estimated_risk is None:
+            logger.error(f"[{symbol}] Cannot verify stop-loss risk; refusing order")
+            return {
+                "success": False,
+                "error": "Unable to verify broker risk budget",
+                "reason": "risk_check_unavailable",
+            }
+
+        if estimated_risk > max_risk:
+            logger.warning(
+                f"🚫 [{symbol}] Risk budget exceeded: estimated SL loss "
+                f"${estimated_risk:.2f} > allowed ${max_risk:.2f}; skipping"
+            )
+            return {
+                "success": False,
+                "error": (
+                    f"Minimum lot risks ${estimated_risk:.2f}, "
+                    f"budget ${max_risk:.2f}"
+                ),
+                "reason": "minimum_lot_exceeds_risk_budget",
+                "estimated_risk": round(estimated_risk, 2),
+                "max_risk": round(max_risk, 2),
+            }
         
         logger.info(f"[{symbol}] Trading {volume} lots @ {price:.5f} (SL={valid_sl:.5f}, TP={valid_tp:.5f})")
         
@@ -661,6 +786,8 @@ class MT5Trader:
             return {"success": False, "error": result.comment, "retcode": result.retcode}
         
         actual_entry = result.price
+        # Use the exact accepted SL for management, modifications and persistence.
+        signal.stop_loss = valid_sl
         logger.info(f"✅ Trade executed: {signal.pair} {signal.side.value} {volume} lots @ {actual_entry}")
         
         # Recalculate TP levels based on actual entry price to maintain proper RR
@@ -753,6 +880,7 @@ class MT5Trader:
             self._trades = {}
         
         self._trades[ticket] = {
+            **self._account_identity(),
             "signal_id": signal.id,
             "pair": signal.pair,
             "timeframe": signal.timeframe,  # Store timeframe for age-based closing
@@ -868,6 +996,8 @@ class MT5Trader:
         Returns:
             True if modification succeeded
         """
+        if not self._account_identity():
+            return False
         if not self.connected:
             return False
         
@@ -901,6 +1031,7 @@ class MT5Trader:
             self._trades = {}
         
         self._trades[ticket] = {
+            **self._account_identity(),
             "signal_id": signal.id,
             "pair": signal.pair,
             "timeframe": signal.timeframe,
@@ -936,7 +1067,7 @@ class MT5Trader:
         
         positions = mt5.positions_get()
         if positions is None:
-            return []
+            raise RuntimeError("Broker position snapshot unavailable")
         
         # Load stored trade info
         if not hasattr(self, '_trades'):
@@ -1116,6 +1247,8 @@ class MT5Trader:
     
     async def move_to_breakeven(self, ticket: int) -> Dict:
         """Manually move SL to breakeven for a position"""
+        if not self._account_identity():
+            return {"success": False, "error": "MT5 account identity mismatch"}
         if not self.connected:
             return {"success": False, "error": "Not connected to MT5"}
         
@@ -1149,6 +1282,8 @@ class MT5Trader:
     
     async def check_and_manage_positions(self):
         """Check positions and manage TP/Breakeven/Age"""
+        if not self._account_identity():
+            return
         if not self.connected:
             return
         
@@ -1212,6 +1347,8 @@ class MT5Trader:
         
         # Get current open positions
         positions = mt5.positions_get()
+        if positions is None:
+            return  # Unavailable is not an authoritative empty snapshot.
         open_tickets = set()
         if positions:
             for pos in positions:
@@ -1232,15 +1369,19 @@ class MT5Trader:
             
             # Try to get deal info from history to determine close reason
             close_reason, final_profit, close_price = await self._get_close_info(ticket, trade_info)
+            if close_reason == "PENDING":
+                continue
             
             # Record to trade history
-            self._record_trade_history(
+            recorded = self._record_trade_history(
                 ticket=ticket,
                 trade_info=trade_info,
                 close_reason=close_reason,
                 final_profit=final_profit,
                 close_price=close_price
             )
+            if not recorded:
+                continue
             
             # Send notification based on close reason
             try:
@@ -1339,6 +1480,14 @@ class MT5Trader:
                 if deals and len(deals) > 0:
                     logger.info(f"📋 Position {ticket}: Found {len(deals)} deals with wide date range")
             
+            if not deals or not any(d.position_id == ticket and d.entry in (1, 2, 3) for d in deals):
+                return ("PENDING", 0.0, 0.0)
+            position_deals = [d for d in deals if d.position_id == ticket]
+            entry_volume = sum(d.volume for d in position_deals if d.entry == 0)
+            exit_volume = sum(d.volume for d in position_deals if d.entry in (1, 2, 3))
+            if entry_volume <= 0 or exit_volume + 1e-8 < entry_volume:
+                return ("PENDING", 0.0, 0.0)
+
             entry_price = trade_info.get("entry_price", 0)
             close_price = entry_price  # default
             net_profit = 0.0
@@ -1366,8 +1515,8 @@ class MT5Trader:
                     
                     # Count CLOSING deals (entry=1 means "out") and also
                     # "in/out" deals (entry=2, for partial close that creates new position)
-                    if deal.entry in (1, 2):  # Closing or in/out deal
-                        closing_profit += deal.profit + deal.swap + deal.commission
+                    closing_profit += deal.profit + deal.swap + deal.commission + getattr(deal, "fee", 0.0)
+                    if deal.entry in (1, 2, 3):  # OUT, INOUT, OUT_BY
                         close_price = deal.price
                         has_closing_deal = True
                         
@@ -1463,26 +1612,15 @@ class MT5Trader:
                 elif not is_buy and close_price < entry_price:
                     return ("TP1", net_profit, close_price)
             
-            # Absolute fallback: try to use tracked partial profits
-            realized_profit = trade_info.get("realized_profit", 0)
-            tp1_profit = trade_info.get("tp1_profit", 0)
-            tp2_profit = trade_info.get("tp2_profit", 0)
-            if realized_profit or tp1_profit or tp2_profit:
-                fallback_profit = realized_profit if realized_profit else (tp1_profit + tp2_profit)
-                logger.warning(f"Using tracked partials as fallback: ${fallback_profit:.2f}")
-                reason = "SL" if fallback_profit < 0 else "TP1"
-                return (reason, fallback_profit, close_price)
-            
-            logger.error(f"🚨 Position {ticket}: Could not determine close info! "
-                        f"No deals, no orders, no tracked data. entry={entry_price}, "
-                        f"close_price={close_price}")
-            return ("CLOSED", 0, close_price)
+            # A complete broker ledger may legitimately net to zero after costs.
+            # Missing/incomplete deals already returned PENDING above.
+            return ("CLOSED", net_profit, close_price)
                 
         except Exception as e:
             logger.error(f"Error getting close info for ticket {ticket}: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            return ("CLOSED", 0, trade_info.get("entry_price", 0))
+            return ("PENDING", 0.0, 0.0)
     
     def _determine_tp_level(self, trade_info: Dict, close_price: float, is_buy: bool) -> str:
         """Determine which TP level was hit based on close price
@@ -1577,6 +1715,9 @@ class MT5Trader:
     def _record_trade_history(self, ticket: int, trade_info: Dict, close_reason: str, 
                               final_profit: float, close_price: float):
         """Record completed trade to history file"""
+        identity = self._account_identity()
+        if not identity:
+            return False
         try:
             # final_profit from _get_close_info already contains NET profit from MT5 deals
             # which includes partial closes + final close
@@ -1590,6 +1731,7 @@ class MT5Trader:
             entry = {
                 "ticket": ticket,
                 "signal_id": trade_info.get("signal_id"),
+                **identity,
                 "pair": trade_info.get("pair"),
                 "timeframe": trade_info.get("timeframe"),
                 "side": trade_info.get("side"),
@@ -1624,7 +1766,7 @@ class MT5Trader:
             # Dedup: skip if same ticket already recorded
             if any(h.get("ticket") == ticket for h in history):
                 logger.warning(f"⚠️ Trade {ticket} already in history, skipping duplicate")
-                return
+                return True
             
             history.append(entry)
             
@@ -1640,14 +1782,16 @@ class MT5Trader:
             
             # Call trade close callback for consecutive loss tracking
             if self._on_trade_close_callback:
-                is_loss = close_reason == "SL" or total_profit < 0
+                is_loss = total_profit < 0
                 try:
                     self._on_trade_close_callback(is_loss, entry)
                 except Exception as cb_e:
                     logger.error(f"Trade close callback error: {cb_e}")
+            return True
             
         except Exception as e:
             logger.error(f"Failed to record trade history: {e}")
+            return False
 
     async def rebuild_trade_history_from_mt5(self) -> Dict:
         """Rebuild trade history by re-reading actual deal data from MT5.
@@ -1657,6 +1801,8 @@ class MT5Trader:
         
         Returns summary of what was fixed.
         """
+        if not self._account_identity():
+            return {"error": "MT5 account identity mismatch"}
         if not self.connected or not MT5_AVAILABLE:
             return {"error": "MT5 not connected"}
         
@@ -1702,8 +1848,8 @@ class MT5Trader:
                 # Only process deals belonging to THIS position
                 if deal.position_id != ticket:
                     continue
-                if deal.entry in (1, 2):  # Closing or in/out
-                    closing_profit += deal.profit + deal.swap + deal.commission
+                closing_profit += deal.profit + deal.swap + deal.commission + getattr(deal, "fee", 0.0)
+                if deal.entry in (1, 2, 3):  # OUT, INOUT, OUT_BY
                     close_price = deal.price
                     has_closing = True
                     
@@ -1895,44 +2041,8 @@ class MT5Trader:
             
             if result.get('success'):
                 close_reason = f"TIME_EXIT_{tf_label}"
-                
-                # Record to partial closes log
-                self._record_partial_close(
-                    position.ticket,
-                    symbol,
-                    f"{close_reason} ({age_hours:.0f}h) +${profit:.2f}",
-                    position.volume,
-                    position.price_current,
-                    profit
-                )
-                
-                # Also record to trade_history.json for proper tracking
-                if position.ticket in self._trades:
-                    self._record_trade_history(
-                        ticket=position.ticket,
-                        trade_info=self._trades[position.ticket],
-                        close_reason=close_reason,
-                        final_profit=profit,
-                        close_price=position.price_current
-                    )
-
-                    await telegram_notifier.send_trade_closed_notification(
-                        self._trades[position.ticket],
-                        close_reason=close_reason,
-                        profit=profit,
-                        close_price=position.price_current,
-                    )
-                
-                logger.info(f"💰 Closed {symbol} ({tf_label}) on time exit. Profit: ${profit:.2f}")
-                
-                # Remove from trades
-                if position.ticket in self._trades:
-                    del self._trades[position.ticket]
-                    self._save_trades()
-                # Clean up aged trade log tracking
-                if position.ticket in self._aged_trade_log_times:
-                    del self._aged_trade_log_times[position.ticket]
-                
+                trade_info["requested_close_reason"] = close_reason
+                await self._check_closed_positions()
                 return True
             else:
                 logger.error(f"Failed to close profitable aged trade: {result.get('error')}")
@@ -1983,42 +2093,8 @@ class MT5Trader:
         
         if result.get('success'):
             close_reason = "PRE_WEEKEND_H4"
-            
-            # Record to partial closes log
-            self._record_partial_close(
-                ticket, symbol,
-                f"{close_reason} +${profit:.2f}",
-                position.volume,
-                position.price_current,
-                profit
-            )
-            
-            # Record to trade_history.json
-            if ticket in self._trades:
-                self._record_trade_history(
-                    ticket=ticket,
-                    trade_info=self._trades[ticket],
-                    close_reason=close_reason,
-                    final_profit=profit,
-                    close_price=position.price_current
-                )
-
-                await telegram_notifier.send_trade_closed_notification(
-                    self._trades[ticket],
-                    close_reason=close_reason,
-                    profit=profit,
-                    close_price=position.price_current,
-                )
-            
-            logger.info(f"🌅 Closed {symbol} H4 before weekend. Profit: ${profit:.2f}")
-            
-            # Remove from trades
-            if ticket in self._trades:
-                del self._trades[ticket]
-                self._save_trades()
-            if ticket in self._aged_trade_log_times:
-                del self._aged_trade_log_times[ticket]
-            
+            trade_info["requested_close_reason"] = close_reason
+            await self._check_closed_positions()
             return True
         else:
             logger.error(f"Failed to pre-weekend close {symbol}: {result.get('error')}")
@@ -2109,6 +2185,7 @@ class MT5Trader:
     
     async def _check_tp_levels(self, position, trade_info: Dict, is_buy: bool):
         """Check if TP levels are hit and do partial close (or SL trail for small lots)"""
+        strategy_mode = self._get_strategy_mode()
         current_price = position.price_current
         entry_price = trade_info["entry_price"]
         can_partial = position.volume >= 0.03  # Need >= 0.03 for 33% = 0.01
@@ -2158,31 +2235,11 @@ class MT5Trader:
                     # Default: ALL small lots get full close at TP1. A 0.01 lot cannot
                     # partial-close, so leaving it to BE/trailing can turn a valid +1R
                     # touch into a scratch result after spread/noise.
-                    if full_close_small_lot_tp1:
-                        unrealized = position.profit
+                    if full_close_small_lot_tp1 or strategy_mode == 'AGGRESSIVE' or is_wide_spread:
                         result = await self.close_position(position.ticket)
                         if result.get('success'):
-                            trade_info["tp1_hit"] = True
-                            trade_info["tp1_profit"] = unrealized
-                            trade_info["tp1_notified"] = True
-                            self._save_trades()
-                            logger.info(
-                                f"🎯 TP1 hit for {position.symbol} (small lot {position.volume}) → "
-                                f"FULL CLOSE @ ${unrealized:.2f} "
-                                f"(prevents BE/trailing from returning to $0)"
-                            )
-                            self._record_partial_close(
-                                position.ticket, position.symbol,
-                                f"TP1_FULL_SMALL_LOT +${unrealized:.2f}",
-                                position.volume, current_price, unrealized,
-                            )
-                            try:
-                                await telegram_notifier.send_tp_hit_notification(
-                                    trade_info, tp_level=1, profit=unrealized,
-                                    close_price=current_price, partial_closed=True,
-                                )
-                            except Exception as e:
-                                logger.error(f"Failed to send TP1 notification: {e}")
+                            await self._check_closed_positions()
+                            return
                         else:
                             trade_info["tp1_hit"] = True
                             trade_info["tp1_notified"] = True
@@ -2199,91 +2256,7 @@ class MT5Trader:
                             except Exception as e:
                                 logger.error(f"Failed to send TP1 notification: {e}")
 
-                    # Legacy fallback if MT5_SMALL_LOT_FULL_CLOSE_TP1 is disabled.
-                    elif strategy_mode == 'AGGRESSIVE':
-                        # AGGRESSIVE: lock +1R immediately for ALL pairs (small account)
-                        unrealized = position.profit
-                        result = await self.close_position(position.ticket)
-                        if result.get('success'):
-                            trade_info["tp1_hit"] = True
-                            trade_info["tp1_profit"] = unrealized
-                            trade_info["tp1_notified"] = True
-                            self._save_trades()
-                            logger.info(
-                                f"🎯 TP1 hit for {position.symbol} (small lot {position.volume}, "
-                                f"AGGRESSIVE mode) → FULL CLOSE @ ${unrealized:.2f} "
-                                f"(locks +1R win for small account compounding)"
-                            )
-                            self._record_partial_close(
-                                position.ticket, position.symbol,
-                                f"TP1_FULL_AGGRESSIVE +${unrealized:.2f}",
-                                position.volume, current_price, unrealized,
-                            )
-                            try:
-                                await telegram_notifier.send_tp_hit_notification(
-                                    trade_info, tp_level=1, profit=unrealized,
-                                    close_price=current_price, partial_closed=True,
-                                )
-                            except Exception as e:
-                                logger.error(f"Failed to send TP1 notification: {e}")
-                        else:
-                            # Close failed → fall back to BE+trailing path
-                            trade_info["tp1_hit"] = True
-                            trade_info["tp1_notified"] = True
-                            self._save_trades()
-                            logger.warning(
-                                f"⚠️ TP1 full-close failed for {position.symbol}: "
-                                f"{result.get('error')}. Falling back to BE+trailing."
-                            )
-                            try:
-                                await telegram_notifier.send_tp_hit_notification(
-                                    trade_info, tp_level=1, profit=position.profit,
-                                    close_price=current_price, partial_closed=False,
-                                )
-                            except Exception as e:
-                                logger.error(f"Failed to send TP1 notification: {e}")
-                    elif is_wide_spread:
-                        # HYBRID/PRO_TRADER + wide-spread pair: full close to avoid trailing failure
-                        unrealized = position.profit
-                        result = await self.close_position(position.ticket)
-                        if result.get('success'):
-                            trade_info["tp1_hit"] = True
-                            trade_info["tp1_profit"] = unrealized
-                            trade_info["tp1_notified"] = True
-                            self._save_trades()
-                            logger.info(
-                                f"🎯 TP1 hit for {position.symbol} (small lot {position.volume}, "
-                                f"wide-spread) → FULL CLOSE @ ${unrealized:.2f} "
-                                f"(avoids trailing-stop failure on tiny lots)"
-                            )
-                            self._record_partial_close(
-                                position.ticket, position.symbol,
-                                f"TP1_FULL_SMALL_LOT +${unrealized:.2f}",
-                                position.volume, current_price, unrealized,
-                            )
-                            try:
-                                await telegram_notifier.send_tp_hit_notification(
-                                    trade_info, tp_level=1, profit=unrealized,
-                                    close_price=current_price, partial_closed=True,
-                                )
-                            except Exception as e:
-                                logger.error(f"Failed to send TP1 notification: {e}")
-                        else:
-                            # Close failed → fall back to BE+trailing path
-                            trade_info["tp1_hit"] = True
-                            trade_info["tp1_notified"] = True
-                            self._save_trades()
-                            logger.warning(
-                                f"⚠️ TP1 full-close failed for {position.symbol}: "
-                                f"{result.get('error')}. Falling back to BE+trailing."
-                            )
-                            try:
-                                await telegram_notifier.send_tp_hit_notification(
-                                    trade_info, tp_level=1, profit=position.profit,
-                                    close_price=current_price, partial_closed=False,
-                                )
-                            except Exception as e:
-                                logger.error(f"Failed to send TP1 notification: {e}")
+
                     else:
                         # HYBRID/PRO_TRADER + tight-spread small lot — keep BE + trailing.
                         # Profit reported is FLOATING (not realized), notification
@@ -2336,28 +2309,10 @@ class MT5Trader:
                         # Rationale: with lot < 0.03 we cannot do 50% partial. Trailing stop on small
                         # lots (especially XAU/JPY with wide spreads) frequently fails to advance and
                         # the position drifts back to BE for ~$0 profit. Better to lock TP2 profit now.
-                        unrealized = remaining[0].profit
                         result = await self.close_position(position.ticket)
                         if result.get('success'):
-                            trade_info["tp2_hit"] = True
-                            trade_info["tp2_profit"] = unrealized
-                            trade_info["tp2_notified"] = True
-                            self._save_trades()
-                            logger.info(
-                                f"🎯 TP2 hit for {position.symbol} (small lot {remaining_vol}) → "
-                                f"FULL CLOSE @ ${unrealized:.2f} (avoids trailing failure on tiny lots)"
-                            )
-                            # Record close to history immediately (close monitor will also detect)
-                            self._record_partial_close(
-                                position.ticket, position.symbol,
-                                f"TP2_FULL_SMALL_LOT +${unrealized:.2f}",
-                                remaining_vol, current_price, unrealized
-                            )
-                            try:
-                                await telegram_notifier.send_tp_hit_notification(
-                                    trade_info, tp_level=2, profit=unrealized, close_price=current_price)
-                            except Exception as e:
-                                logger.error(f"Failed to send TP2 notification: {e}")
+                            await self._check_closed_positions()
+                            return
                         else:
                             # Close failed (e.g. broker rejected) → at least mark TP2 so trailing tightens
                             trade_info["tp2_hit"] = True
@@ -2721,6 +2676,8 @@ class MT5Trader:
     
     async def _partial_close(self, ticket: int, volume: float, reason: str = "") -> Tuple[bool, float]:
         """Partially close a position. Returns (success, actual_profit)"""
+        if not self._account_identity():
+            return False, 0.0
         position = mt5.positions_get(ticket=ticket)
         if position is None or len(position) == 0:
             return False, 0.0
@@ -2792,6 +2749,9 @@ class MT5Trader:
     
     def _record_partial_close(self, ticket: int, symbol: str, reason: str, volume: float, price: float, profit: float):
         """Record partial close to history file"""
+        identity = self._account_identity()
+        if not identity:
+            return False
         try:
             # Get trade info
             trade_info = self._trades.get(ticket, {})
@@ -2808,6 +2768,7 @@ class MT5Trader:
                 "profit": profit,
                 "closed_at": datetime.now().isoformat(),
                 "type": "partial"
+                , **identity
             }
             
             # Load existing partial closes - handle both list and dict formats
@@ -2847,6 +2808,8 @@ class MT5Trader:
     
     async def _modify_sl(self, ticket: int, new_sl: float) -> bool:
         """Modify stop loss of a position"""
+        if not self._account_identity():
+            return False
         position = mt5.positions_get(ticket=ticket)
         if position is None or len(position) == 0:
             return False
@@ -2891,6 +2854,8 @@ class MT5Trader:
     
     async def close_position(self, ticket: int) -> Dict:
         """Close a specific position"""
+        if not self._account_identity():
+            return {"success": False, "error": "MT5 account identity mismatch"}
         if not self.connected:
             return {"success": False, "error": "Not connected to MT5"}
         
@@ -2926,8 +2891,18 @@ class MT5Trader:
             logger.error(f"Close position failed: {result.comment if result else 'Unknown error'}")
             return {"success": False, "error": result.comment if result else "Unknown error"}
         
-        logger.info(f"✅ Position {ticket} closed")
-        return {"success": True, "ticket": ticket, "profit": pos.profit}
+        remaining = mt5.positions_get(ticket=ticket)
+        if remaining is None or remaining:
+            return {"success": False, "executed": True, "pending": True,
+                    "error": "Close execution awaiting position reconciliation"}
+        reason, profit, close_price = await self._get_close_info(
+            ticket, getattr(self, "_trades", {}).get(ticket, {}))
+        if reason == "PENDING":
+            return {"success": False, "executed": True, "pending": True,
+                    "error": "Close execution awaiting deal history"}
+        logger.info(f"✅ Position {ticket} close confirmed")
+        return {"success": True, "ticket": ticket, "profit": profit,
+                "close_price": close_price, "close_reason": reason}
     
     async def close_all_positions(self) -> List[Dict]:
         """Close all positions opened by this bot"""
