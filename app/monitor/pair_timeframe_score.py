@@ -51,7 +51,7 @@ def _model_score(pair: str, timeframe: str) -> Dict[str, Any]:
         artifact = joblib.load(path, mmap_mode=None)
         bt = artifact.get("backtest_results", {}) or {}
         sim = bt.get("trading_simulation", {}) or {}
-        trades = int(sim.get("total_trades", bt.get("total_trades", 0)) or 0)
+        trades = int(sim.get("executed_trades", sim.get("total_trades", bt.get("total_trades", 0))) or 0)
         win_rate = float(sim.get("win_rate", sim.get("realistic_win_rate", 0)) or 0)
         if win_rate > 1:
             win_rate = win_rate / 100.0
