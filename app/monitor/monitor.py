@@ -35,6 +35,7 @@ from ..monitor.pair_timeframe_score import (
     evaluate_pair_timeframe_scores,
     should_block_pair_timeframe,
 )
+from .decisions import DecisionScan
 
 
 # File path for persisting active signals
@@ -329,6 +330,9 @@ class MarketMonitor:
             existing = mt5_trader.get_existing_position_for_symbol(signal.pair)
             if existing:
                 logger.info(f"⏭️ Skip retry {key}: position already exists")
+                continue
+
+            if not self._should_send_signal(signal):
                 continue
 
             retry_count += 1
@@ -1037,18 +1041,18 @@ class MarketMonitor:
                     blacklisted.discard(signal.pair.upper())
             if signal.pair.upper() in blacklisted:
                 logger.info(f"🚫 {signal.pair} blacklisted (underperforming) — skipping signal")
-                return False
+                return self._reject_signal(signal, "pair_blacklist")
 
         # === CHECK CONSECUTIVE LOSS PROTECTION ===
         if self._is_trading_blocked_by_consecutive_losses():
             logger.warning(f"🚫 Trading blocked due to {self._consecutive_losses} consecutive losses - skipping {signal.pair}")
-            return False
+            return self._reject_signal(signal, "consecutive_losses")
 
         # === CHECK IF POSITION ALREADY EXISTS (skip entirely if yes) ===
         from ..trading import mt5_trader
         if mt5_trader.connected and mt5_trader.has_open_position(signal.pair, signal.side.value):
             logger.debug(f"⏭️ Skipping {signal.pair} - position already exists")
-            return False
+            return self._reject_signal(signal, "existing_position")
 
         # === MARKET AND SESSION CHECKS (check first to avoid unnecessary processing) ===
 
@@ -1056,33 +1060,33 @@ class MarketMonitor:
         disabled_tfs = getattr(self.settings, 'DISABLED_TRADE_TIMEFRAMES', '')
         if disabled_tfs and signal.timeframe in [tf.strip() for tf in disabled_tfs.split(',') if tf.strip()]:
             logger.debug(f"⏭️ {signal.pair} {signal.timeframe} skipped - timeframe disabled for trading")
-            return False
+            return self._reject_signal(signal, "timeframe_disabled")
 
         # Check if market is open (not weekend)
         if not self._is_market_open():
             logger.debug(f"🌙 Market closed (weekend) - skipping signal for {signal.pair}")
-            return False
+            return self._reject_signal(signal, "market_closed")
 
         # Check if within trading session
         if not self._is_trading_session(signal.timeframe):
             logger.debug(f"⏰ Outside trading session - skipping signal for {signal.pair}")
-            return False
+            return self._reject_signal(signal, "outside_session")
 
         # Check weekend protection (no new H4/H1 entries close to weekend)
         if not self._check_weekend_entry_allowed(signal.timeframe):
             logger.info(f"🌅 Weekend protection: blocking {signal.pair} {signal.timeframe} entry (Friday cutoff)")
-            return False
+            return self._reject_signal(signal, "weekend_protection")
 
         # Check daily loss limit
         if self._check_daily_loss_limit():
             logger.warning(f"🛑 Daily loss limit reached - no more signals today")
-            return False
+            return self._reject_signal(signal, "daily_loss_limit")
 
         # Check daily profit target policy.
         target_state = self._get_daily_profit_target_state()
         if target_state["reached"] and target_state["action"] == "STOP":
             logger.warning("Daily profit target reached - no more new signals today")
-            return False
+            return self._reject_signal(signal, "daily_target_stop")
 
         # Check pair-timeframe operational score
         if getattr(self.settings, 'ENABLE_PAIR_TIMEFRAME_SCORING', True):
@@ -1092,18 +1096,18 @@ class MarketMonitor:
                     f"Skipping {signal.pair} {signal.timeframe}: pair-timeframe score "
                     f"{score_record.get('score')} blocked ({score_record.get('reason')})"
                 )
-                return False
+                return self._reject_signal(signal, "pair_timeframe_score")
 
         # Check daily limit (adaptive based on strategy mode)
         self._reset_daily_counter()
         max_signals = limits['max_signals_per_day']
         if self.signals_sent_today >= max_signals:
             logger.debug(f"Daily signal limit reached ({self.signals_sent_today}/{max_signals}) [{limits['strategy_mode']}]")
-            return False
+            return self._reject_signal(signal, "daily_signal_limit")
 
         # Check signal quality
         if signal.side in [SignalSide.NONE, SignalSide.WAIT]:
-            return False
+            return self._reject_signal(signal, "no_direction")
 
         min_confidence = self.settings.MIN_CONFIDENCE
         if getattr(self.settings, 'REAL_TRADING_SAFETY_MODE', True):
@@ -1120,12 +1124,12 @@ class MarketMonitor:
 
         if signal.confidence < min_confidence:
             logger.debug(f"Signal confidence {signal.confidence:.2%} below minimum {min_confidence:.2%}")
-            return False
+            return self._reject_signal(signal, "confidence")
 
         # Check market health
         if signal.market_health and signal.market_health.score < 50:
             logger.debug(f"Market health score {signal.market_health.score} below 50 for {signal.pair}")
-            return False
+            return self._reject_signal(signal, "market_health")
 
         # === RISK MANAGEMENT CHECKS (adaptive based on strategy mode) ===
 
@@ -1134,19 +1138,19 @@ class MarketMonitor:
         max_positions = limits['max_open_positions']
         if open_positions >= max_positions:
             logger.info(f"🛑 Max open positions reached ({open_positions}/{max_positions}) [{limits['strategy_mode']}]")
-            return False
+            return self._reject_signal(signal, "position_limit")
 
         # Check daily risk limit
         daily_risk = self._get_daily_risk_exposure()
         max_risk = limits['max_daily_risk_percent']
         if daily_risk >= max_risk:
             logger.info(f"🛑 Max daily risk reached ({daily_risk:.2f}%/{max_risk}%) [{limits['strategy_mode']}]")
-            return False
+            return self._reject_signal(signal, "portfolio_risk")
 
         # Check correlation conflicts (only same direction = double exposure)
         if self._check_correlation_conflict(signal.pair, signal.side.value):
             logger.info(f"🛑 Correlation conflict detected for {signal.pair} (same direction as correlated pair)")
-            return False
+            return self._reject_signal(signal, "correlation")
 
         logger.info(f"✅ Signal approved for sending: {signal.pair} {signal.timeframe} {signal.side.value} ({signal.confidence:.2%})")
         return True
@@ -1201,16 +1205,22 @@ class MarketMonitor:
 
             # Retry trade for notified-but-untraded signals
             if should_retry_trade and self.settings.MT5_AUTO_TRADE and mt5_trader.connected:
+                if not self._should_send_signal(signal):
+                    return
                 existing_pos = mt5_trader.get_existing_position_for_symbol(signal.pair)
                 if not existing_pos:
                     logger.info(f"🔄 Retrying untraded signal: {signal.pair} {tf} {existing_signal.side.value}")
                     try:
-                        trade_result = await mt5_trader.execute_signal(existing_signal)
+                        signal.notified = True
+                        signal.id = existing_signal.id
+                        signal.valid_until = existing_signal.valid_until
+                        trade_result = await mt5_trader.execute_signal(signal)
                         if trade_result.get('success'):
-                            existing_signal.traded = True
-                            existing_signal.trade_ticket = trade_result.get('ticket')
-                            self.last_signals[key] = existing_signal
+                            signal.traded = True
+                            signal.trade_ticket = trade_result.get('ticket')
+                            self.last_signals[key] = signal
                             self._save_active_signals()
+                            self._update_signal_history_traded(signal, trade_result.get('ticket'))
                             logger.info(f"🤖 Retry trade executed: {signal.pair} {existing_signal.side.value} - Ticket: {trade_result.get('ticket')}")
                         else:
                             error = trade_result.get('error', 'Unknown')
@@ -1278,6 +1288,13 @@ class MarketMonitor:
             # Manage open positions (trailing stop, breakeven, partial close, trade age)
             await mt5_trader.check_and_manage_positions()
 
+            from ..trade_evidence import account_scope
+            mt5_trader._positions_snapshot = {
+                "positions": mt5_trader.get_positions(),
+                "timestamp": datetime.now().isoformat(),
+                "scope": account_scope(self.settings),
+            }
+
             logger.debug("Position monitoring cycle complete")
 
         except Exception as e:
@@ -1285,6 +1302,7 @@ class MarketMonitor:
 
     async def _signal_monitoring_loop(self):
         """Signal generation loop - runs less frequently to generate new signals"""
+        self._decision_scan = DecisionScan(TRADING_PAIRS, SIGNAL_TIMEFRAMES)
         try:
             self.last_check = datetime.now()
             logger.info("Running signal generation cycle...")
@@ -1295,6 +1313,7 @@ class MarketMonitor:
                 now = datetime.now(timezone.utc)
                 logger.info(f"🌙 Market closed (weekend) - {now.strftime('%A %H:%M UTC')} - skipping analysis")
                 self._was_market_closed = True
+                self._decision_scan.pause("market_closed")
                 return
 
             # Check if market just opened (transition from weekend)
@@ -1317,6 +1336,7 @@ class MarketMonitor:
                     "Cloud training is still running; skipping signal generation cycle "
                     "until refreshed models are ready"
                 )
+                self._decision_scan.pause("cloud_training")
                 return
 
             # Update drawdown / compounding tracker with latest balance
@@ -1382,12 +1402,14 @@ class MarketMonitor:
 
                     # Skip if model is currently training
                     if model_key in training_keys:
+                        self._record_decision(pair, timeframe, "rejected", "model_training")
                         logger.debug(f"⏳ Skipping {pair} {timeframe} - currently training")
                         skipped_count += 1
                         continue
 
                     # Skip if model is outdated (and blocking is enabled)
                     if block_signals and model_key in outdated_keys:
+                        self._record_decision(pair, timeframe, "rejected", "model_outdated")
                         logger.debug(f"⏳ Skipping {pair} {timeframe} - model outdated")
                         skipped_count += 1
                         continue
@@ -1404,6 +1426,11 @@ class MarketMonitor:
                 if result is not None and not isinstance(result, Exception):
                     all_signals.append(result)
 
+            for candidate in all_signals:
+                if candidate.side in [SignalSide.NONE, SignalSide.WAIT] or candidate.confidence < self.settings.MIN_CONFIDENCE:
+                    self._record_decision(candidate.pair, candidate.timeframe, "rejected", "no_actionable_signal",
+                                          confidence=candidate.confidence, rationale=candidate.rationale[:4])
+
             # Sort by confidence (highest first) for priority trading
             actionable_signals = [
                 s for s in all_signals
@@ -1417,6 +1444,10 @@ class MarketMonitor:
             # If H1 says BUY and H4 says SELL, only take the one with higher confidence
             best_per_pair = {}
             for s in actionable_signals:
+                self._last_gate_reason = None
+                if not self._should_send_signal(s):
+                    self._record_decision(s.pair, s.timeframe, "rejected", self._last_gate_reason or "entry_policy")
+                    continue
                 # Normalize pair name (remove suffix)
                 pair_base = s.pair.replace('m', '').replace('M', '').upper()
 
@@ -1424,6 +1455,7 @@ class MarketMonitor:
                     best_per_pair[pair_base] = s
                     logger.debug(f"📊 Best signal for {pair_base}: {s.timeframe} {s.side.value} ({s.confidence:.2%})")
                 else:
+                    self._record_decision(s.pair, s.timeframe, "suppressed", "lower_rank_same_pair")
                     existing = best_per_pair[pair_base]
                     # Log skipped conflicting signal
                     if existing.side != s.side:
@@ -1490,6 +1522,22 @@ class MarketMonitor:
             logger.error(f"Signal monitoring error: {e}")
             import traceback
             logger.debug(f"Signal monitoring traceback: {traceback.format_exc()}")
+        finally:
+            try:
+                self.last_decision_scan = self._decision_scan.finish(DATA_DIR / "decision_scan.json")
+            except Exception as exc:
+                logger.warning(f"Decision scan persistence failed: {exc}")
+            self._decision_scan = None
+
+    def _record_decision(self, pair, timeframe, status, reason, **evidence):
+        scan = getattr(self, "_decision_scan", None)
+        if scan is not None:
+            scan.record(pair, timeframe, status, reason, **evidence)
+
+    def _reject_signal(self, signal, reason):
+        self._last_gate_reason = reason
+        self._record_decision(signal.pair, signal.timeframe, "rejected", reason)
+        return False
 
     async def _monitoring_loop(self):
         """Legacy monitoring loop - calls both position and signal loops"""
@@ -1506,8 +1554,14 @@ class MarketMonitor:
                 pair,
                 timeframe,
             )
+            if signal is None:
+                getter = getattr(signal_generator, "get_generation_diagnostic", None)
+                diagnostic = getter(pair, timeframe) if callable(getter) else {}
+                self._record_decision(pair, timeframe, "rejected", diagnostic.get("reason", "generation_no_signal"),
+                                      generation=diagnostic)
             return signal
         except Exception as e:
+            self._record_decision(pair, timeframe, "error", "generation_exception")
             logger.error(f"Error collecting signal for {pair} {timeframe}: {e}")
             return None
 
@@ -1524,6 +1578,7 @@ class MarketMonitor:
                 logger.info(
                     f"⏸️ {signal.pair} {signal.timeframe} {signal.side.value} skipped — {block_reason}"
                 )
+                self._record_decision(signal.pair, signal.timeframe, "rejected", "post_loss_cooldown")
                 return
 
         # Check if there's an existing valid signal that was notified
@@ -1540,6 +1595,8 @@ class MarketMonitor:
         # The new signal has updated entry/SL/TP from current price, solving stale-entry issues
         if existing_still_valid and not existing_signal.traded and existing_signal.side == signal.side:
             if self.settings.MT5_AUTO_TRADE and mt5_trader.connected:
+                if not self._should_send_signal(signal):
+                    return
                 # Check if position already exists (manual or other timeframe)
                 existing_pos = mt5_trader.get_existing_position_for_symbol(signal.pair)
                 if existing_pos:
@@ -1553,6 +1610,7 @@ class MarketMonitor:
                         f"existing position on {pos_symbol} ({pos_type}, ticket {pos_ticket}). "
                         f"One position per symbol enforced."
                     )
+                    self._record_decision(signal.pair, signal.timeframe, "rejected", "existing_position")
                     return
 
                 logger.info(f"🔄 Retrying untraded signal: {signal.pair} {signal.timeframe} {signal.side.value} "
@@ -1570,12 +1628,14 @@ class MarketMonitor:
                         self.last_signals[key] = signal
                         self._save_active_signals()
                         # Update signal history to reflect successful trade
-                        self._update_signal_history_traded(signal.pair, signal.timeframe, signal.side.value, trade_result.get('ticket'))
+                        self._update_signal_history_traded(signal, trade_result.get('ticket'))
                         logger.info(f"🤖 MT5 Retry trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
+                        self._record_decision(signal.pair, signal.timeframe, "executed", "broker_accepted", ticket=signal.trade_ticket)
                     else:
                         error = trade_result.get('error', 'Unknown')
                         reason = trade_result.get('reason', '')
                         logger.warning(f"MT5 retry failed for {signal.pair}: {error}")
+                        self._record_decision(signal.pair, signal.timeframe, "execution_failed", str(reason or "broker_rejected"))
                         # If signal is stale (SL/TP on wrong side), expire it
                         if 'STALE' in str(error):
                             logger.info(f"📛 Signal {key} expired due to: {error}")
@@ -1585,13 +1645,16 @@ class MarketMonitor:
                         # For entry_deviation, DON'T expire - next cycle will have fresh price
                 except Exception as e:
                     logger.error(f"MT5 retry error for {signal.pair}: {e}")
+                    self._record_decision(signal.pair, signal.timeframe, "error", "execution_exception")
             else:
                 logger.info(f"Signal in cooldown (notified, not traded): {signal.pair} {signal.timeframe}")
+                self._record_decision(signal.pair, signal.timeframe, "rejected", "execution_unavailable")
             return
 
         # Check cooldown (same direction as existing valid signal that IS traded)
         if existing_still_valid and existing_signal.side == signal.side:
             logger.info(f"Signal in cooldown (already traded): {signal.pair} {signal.timeframe}")
+            self._record_decision(signal.pair, signal.timeframe, "suppressed", "already_traded_cooldown")
             return
 
         # Update last_signals
@@ -1604,6 +1667,7 @@ class MarketMonitor:
             trade_ticket = None
             skip_reason: Optional[str] = None
             executed_entry = None
+            trade_result = {}
 
             # Apply drawdown/compounding adjustments to lot size before MT5 execution
             risk_mult = float(getattr(self, "_risk_multiplier", 1.0))
@@ -1656,6 +1720,11 @@ class MarketMonitor:
                     logger.error(f"MT5 auto trade error: {e}")
             else:
                 skip_reason = "MT5 auto-trade disabled"
+
+            self._record_decision(signal.pair, signal.timeframe,
+                                  "executed" if traded else "execution_failed",
+                                  "broker_accepted" if traded else str(trade_result.get('reason') or "execution_unavailable"),
+                                  ticket=trade_ticket)
 
             # Now send Telegram AFTER MT5 execution (with actual trade data)
             sent = await send_signal_notification(signal, traded=traded, skip_reason=skip_reason)
@@ -2050,6 +2119,48 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Auto-tuner cycle failed: {e}", exc_info=True)
 
+    async def _run_postmortem(self):
+        from .signal_postmortem import run_postmortem
+        result = await asyncio.to_thread(run_postmortem, lookback_days=30)
+        self.last_postmortem_at = datetime.now().isoformat()
+        return result
+
+    def _schedule_learning_jobs(self):
+        self.scheduler.add_job(
+            self._run_postmortem,
+            IntervalTrigger(minutes=30, start_date=datetime.now() + timedelta(minutes=2)),
+            id="signal_postmortem", name="Account-scoped Trade Postmortem",
+            replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=600,
+        )
+        if getattr(self.settings, "ENABLE_AI_SUPERVISOR", False):
+            self.scheduler.add_job(
+                self._run_ai_supervisor,
+                IntervalTrigger(
+                    hours=max(1, int(getattr(self.settings, "AI_SUPERVISOR_INTERVAL_HOURS", 6))),
+                    start_date=datetime.now() + timedelta(minutes=max(3, int(getattr(self.settings, "AI_SUPERVISOR_INITIAL_DELAY_MINUTES", 30)))),
+                ),
+                id="ai_supervisor", name="AI Supervisor Review",
+                replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=600,
+            )
+
+    async def _run_ai_supervisor(self):
+        """Run one fail-safe AI Supervisor review cycle."""
+        try:
+            from ..ai_supervisor import run_ai_supervisor
+
+            await self._run_postmortem()
+            result = await run_ai_supervisor()
+            verdict = result.get("verdict") if isinstance(result, dict) else None
+            logger.info(
+                f"[ai_supervisor] Scheduled review complete: "
+                f"verdict={verdict or 'NONE'}"
+            )
+        except Exception as exc:
+            logger.error(
+                f"[ai_supervisor] Scheduled review failed: {exc}",
+                exc_info=True,
+            )
+
     async def _evaluate_pair_blacklist(self):
         """Periodically evaluate pair performance and update blacklist.
 
@@ -2422,7 +2533,7 @@ class MarketMonitor:
         # Check cloud model release periodically. The downloader skips unchanged assets.
         self.scheduler.add_job(
             self._download_cloud_models_task,
-            IntervalTrigger(hours=6),
+            IntervalTrigger(hours=6, start_date=datetime.now() + timedelta(minutes=5)),
             id='download_cloud_models',
             name='Download Cloud Models',
             replace_existing=True,
@@ -2462,7 +2573,7 @@ class MarketMonitor:
         if getattr(self.settings, 'ENABLE_PAIR_TIMEFRAME_SCORING', True):
             self.scheduler.add_job(
                 self._evaluate_pair_timeframe_scores_task,
-                IntervalTrigger(hours=6),
+                IntervalTrigger(hours=6, start_date=datetime.now() + timedelta(minutes=10)),
                 id='pair_timeframe_scoring',
                 name='Pair-Timeframe Scoring',
                 replace_existing=True,
@@ -2474,7 +2585,7 @@ class MarketMonitor:
         # Add timeframe performance evaluation job - check every 6 hours
         self.scheduler.add_job(
             self._evaluate_timeframe_performance,
-            IntervalTrigger(hours=6),
+            IntervalTrigger(hours=6, start_date=datetime.now() + timedelta(minutes=15)),
             id='tf_evaluation',
             name='Timeframe Performance Evaluation',
             replace_existing=True,
@@ -2486,7 +2597,7 @@ class MarketMonitor:
         # Add auto-tuner job - adjust settings based on balance + history every 6 hours
         self.scheduler.add_job(
             self._run_auto_tuner,
-            IntervalTrigger(hours=6),
+            IntervalTrigger(hours=6, start_date=datetime.now() + timedelta(minutes=20)),
             id='auto_tuner',
             name='Auto-Tuner (adaptive settings)',
             replace_existing=True,
@@ -2494,6 +2605,8 @@ class MarketMonitor:
             coalesce=True,
             misfire_grace_time=600
         )
+
+        self._schedule_learning_jobs()
 
         # Add pair blacklist evaluation job - re-evaluate every 6 hours
         # Auto-disable consistently losing pairs and auto-recover when they improve
