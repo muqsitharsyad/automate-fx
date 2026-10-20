@@ -31,7 +31,8 @@ Safe-guards:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from .trade_evidence import scope_closed_trades, parse_time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -73,20 +74,9 @@ def _load_trade_history(lookback_days: int = HISTORY_LOOKBACK_DAYS) -> List[Dict
     if not isinstance(raw, list):
         return []
 
-    cutoff = datetime.now() - timedelta(days=lookback_days)
-    out: List[Dict[str, Any]] = []
-    for tr in raw:
-        closed_at = tr.get("closed_at")
-        if not closed_at:
-            continue
-        try:
-            closed_dt = datetime.fromisoformat(closed_at)
-        except Exception:
-            continue
-        if closed_dt < cutoff:
-            continue
-        out.append(tr)
-    return out
+    cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    return [tr for tr in scope_closed_trades(raw, get_settings())
+            if parse_time(tr["closed_at"]) >= cutoff]
 
 
 def _pair_pip_size(pair: str) -> float:
@@ -394,6 +384,8 @@ def _apply_overrides(settings: Settings, overrides: Dict[str, Any]) -> Dict[str,
     locked_raw = getattr(settings, 'AUTO_TUNER_LOCKED_SETTINGS', '')
     locked_settings = {s.strip().upper() for s in locked_raw.split(',') if s.strip()}
 
+    from .trade_evidence import safe_nonexpanding_overrides
+    overrides = safe_nonexpanding_overrides(overrides, settings)
     changes: Dict[str, Tuple[Any, Any]] = {}
     for key, new_val in overrides.items():
         # Skip locked settings
@@ -471,11 +463,11 @@ def run_auto_tune() -> Dict[str, Any]:
     else:
         logger.info(
             f"[auto_tuner] Only {stats['total']} closed trades (need {MIN_TRADES_FOR_TUNING}) — "
-            f"applying balance-tier rules only."
+            f"advisory proposals only; no settings changed."
         )
 
     # 4. Apply
-    changes = _apply_overrides(settings, proposed)
+    changes = _apply_overrides(settings, proposed) if stats['total'] >= MIN_TRADES_FOR_TUNING else {}
 
     # 5. Log
     if changes:
