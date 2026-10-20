@@ -23,15 +23,17 @@ def install_cloud_data_fetcher():
 
     from app.data.fetcher import DataFetcher
 
-    original_fetch_ohlcv = DataFetcher.fetch_ohlcv
-
-    def fetch_ohlcv_from_csv(self, pair: str, timeframe: str = "H1", limit: int = 500):
+    def fetch_ohlcv_from_csv(self, pair: str, timeframe: str = "H1", limit: int = None, use_cache: bool = True):
+        if limit is None:
+            from app.config import get_lookback_bars
+            limit = get_lookback_bars(timeframe)
         csv_path = data_dir / f"{pair}_{timeframe}.csv"
         if csv_path.exists():
             df = pd.read_csv(csv_path, parse_dates=["time"])
             df.set_index("time", inplace=True)
             expected_cols = ["open", "high", "low", "close", "volume"]
             df = df[[c for c in expected_cols if c in df.columns]].dropna()
+            df.attrs['data_source'] = 'mt5_csv_export'
             return df.tail(limit)
         return pd.DataFrame()
 
