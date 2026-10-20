@@ -20,7 +20,7 @@ def _load_artifact_score(path: Path) -> dict:
         artifact = joblib.load(path, mmap_mode=None)
         bt = artifact.get("backtest_results", {}) or {}
         sim = bt.get("trading_simulation", {}) or {}
-        trades = int(sim.get("total_trades", bt.get("total_trades", 0)) or 0)
+        trades = int(sim.get("executed_trades", sim.get("total_trades", bt.get("total_trades", 0))) or 0)
         win_rate = float(sim.get("win_rate", sim.get("realistic_win_rate", 0)) or 0)
         if win_rate > 1:
             win_rate /= 100.0
@@ -40,6 +40,8 @@ def _load_artifact_score(path: Path) -> dict:
             "trades": trades,
             "avg_pnl_r": round(avg_pnl_r, 4),
             "profit_factor": round(profit_factor, 3) if profit_factor else 0.0,
+            "evaluation_verified": (bt.get("evaluation_scope") == "untouched_holdout"
+                                    and bt.get("evaluation_verified") is True and trades > 0),
         }
     except Exception as e:
         logger.warning(f"Could not score model artifact {path.name}: {e}")
@@ -73,9 +75,15 @@ def _should_promote_model(candidate: Path, existing: Path) -> tuple[bool, dict]:
     existing_score = _load_artifact_score(existing) if existing.exists() else None
     delta = candidate_score["score"] - (existing_score["score"] if existing_score else 0.0)
 
-    if not enabled or not existing.exists():
+    if not candidate_score.get("evaluation_verified", False):
+        promote = False
+        reason = "unverified_evaluation"
+    elif not enabled:
+        promote = False
+        reason = "promotion_disabled"
+    elif not existing.exists():
         promote = True
-        reason = "new_model" if not existing.exists() else "promotion_disabled"
+        reason = "new_model"
     else:
         promote = delta >= min_delta
         reason = "score_ok" if promote else "candidate_score_too_low"
