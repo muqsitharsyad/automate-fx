@@ -42,6 +42,7 @@ REMOTE_SYNC_FILES = [
     "app/auto_tuner.py",
     "app/monitor/decisions.py",
     "app/monitor/live_performance.py",
+    "app/monitor/time_tracker.py",
     "app/monitor/signal_postmortem.py",
     "app/monitor/monitor.py",
     "app/monitor/pair_timeframe_score.py",
@@ -252,6 +253,9 @@ def dispatch_training_workflow(owner: str, repo: str, token: str, ref: str, work
 
 
 def wait_for_workflow(owner: str, repo: str, token: str, workflow: str, ref: str, started_at: datetime, timeout_minutes: int) -> bool:
+    # GitHub created_at truncates fractional seconds; don't discard our own run
+    # when dispatch and creation occur within the same second.
+    started_at = started_at.replace(microsecond=0)
     deadline = time.time() + timeout_minutes * 60
     headers = _github_headers(token)
     runs_url = f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/{workflow}/runs"
