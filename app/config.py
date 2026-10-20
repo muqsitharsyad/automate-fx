@@ -256,6 +256,10 @@ class Settings(BaseSettings):
     MT5_ACCOUNT: int = 0  # MT5 account number
     MT5_PASSWORD: str = ""  # MT5 password
     MT5_SERVER: str = ""  # MT5 server (e.g., "Exness-MT5Real", "ForexIMF-MT5")
+    # Full path to terminal64.exe. Required when the terminal is installed at a
+    # non-standard location (e.g. "C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe").
+    # Without it mt5.initialize() cannot attach to the terminal and returns -6.
+    MT5_TERMINAL_PATH: str = ""
     MT5_AUTO_TRADE: bool = False  # Enable/disable auto trading
     MT5_AUTO_BREAKEVEN: bool = True  # Auto move SL to breakeven after TP1
     # Early breakeven: lock SL to (entry + small buffer) once unrealized profit
@@ -307,12 +311,18 @@ class Settings(BaseSettings):
     BLOCK_SIGNALS_IF_OUTDATED: bool = True  # Block signals if models are outdated, retrain first
 
     # ===== AI Supervisor (LLM sanity check) =====
-    # Runs every 6 hours after auto-tuner and signal postmortem to review current bot state
-    # and suggest/apply setting overrides via LLM. Rate-limited to 4 calls/day.
+    # Runs after auto-tuner and signal postmortem to review current bot state.
+    # Auto-apply is opt-in and disabled by default.
     ENABLE_AI_SUPERVISOR: bool = False  # Set true after configuring API_URL + KEY
     AI_SUPERVISOR_API_URL: str = ""     # OpenAI-compatible base URL, e.g. https://openrouter.ai/api/v1
     AI_SUPERVISOR_API_KEY: str = ""     # API key (Bearer token)
     AI_SUPERVISOR_MODEL: str = "cx/gpt-5.4-mini"  # e.g. gpt-4o-mini, anthropic/claude-3.5-sonnet, google/gemini-flash-1.5
+    AI_SUPERVISOR_AUTO_APPLY: bool = False
+    AI_SUPERVISOR_INTERVAL_HOURS: int = 6
+    AI_SUPERVISOR_INITIAL_DELAY_MINUTES: int = 30
+
+    # Required for every HTTP mutation, including broker and training routes.
+    ADMIN_API_KEY: str = ""
 
     LOG_LEVEL: str = "INFO"
 
