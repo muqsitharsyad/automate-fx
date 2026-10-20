@@ -154,15 +154,13 @@ class DataFetcher:
             if mt5.terminal_info() is not None:
                 return True
 
-            kwargs = {}
-            if self.settings.MT5_ACCOUNT:
-                kwargs["login"] = int(self.settings.MT5_ACCOUNT)
-            if self.settings.MT5_PASSWORD:
-                kwargs["password"] = self.settings.MT5_PASSWORD
-            if self.settings.MT5_SERVER:
-                kwargs["server"] = self.settings.MT5_SERVER
-
-            ok = mt5.initialize(**kwargs) if kwargs else mt5.initialize()
+            # Only pass the terminal path to initialize(). Passing login /
+            # password / server here together makes MT5 try to CREATE the
+            # process with credentials, which fails with -10003 on non-standard
+            # installs. Login is the MT5Trader's responsibility and is done via
+            # mt5.login() after initialize() succeeds.
+            terminal_path = getattr(self.settings, "MT5_TERMINAL_PATH", "") or None
+            ok = mt5.initialize(path=terminal_path) if terminal_path else mt5.initialize()
             if not ok:
                 logger.warning(f"MT5 initialize failed: {mt5.last_error()}")
             return bool(ok)
