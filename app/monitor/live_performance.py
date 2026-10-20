@@ -64,7 +64,8 @@ def _load_trade_history() -> List[Dict[str, Any]]:
         with open(TRADE_HISTORY_FILE, 'r', encoding='utf-8') as f:
             data = json.load(f)
         if isinstance(data, list):
-            return data
+            from ..trade_evidence import scope_closed_trades
+            return scope_closed_trades(data, get_settings())
         return []
     except (json.JSONDecodeError, OSError) as e:
         logger.warning(f"LivePerformance: failed to load {TRADE_HISTORY_FILE}: {e}")
@@ -114,13 +115,8 @@ def _compute_stats_for_key(
     for t in matched:
         profit = float(t.get('total_profit', 0) or 0)
         total_profit += profit
-        # A trade is a "win" if it's profitable. SL after BE that banked TP1
-        # may still be slightly positive — that counts as a win.
-        # Use close_reason for clearer logic: SL with no TP hit = loss
-        close_reason = str(t.get('close_reason', '')).upper()
-        if close_reason == 'SL' and not t.get('tp1_hit', False):
-            losses += 1
-        elif profit > 0:
+        # Exit mechanism does not determine the economic outcome.
+        if profit > 0:
             wins += 1
         elif profit < 0:
             losses += 1
@@ -150,10 +146,13 @@ def _refresh_cache_if_needed(lookback_days: int) -> None:
     with _CACHE_LOCK:
         cache_age = now - _CACHE.get('stats_at', 0.0)
         cache_mtime = _CACHE.get('mtime', 0.0)
-        if mtime == cache_mtime and cache_age < _CACHE_TTL_SECONDS and _CACHE.get('by_key'):
+        from ..trade_evidence import account_scope
+        scope = account_scope(get_settings())
+        if mtime == cache_mtime and cache_age < _CACHE_TTL_SECONDS and _CACHE.get('by_key') and _CACHE.get('scope') == scope:
             return  # Cache fresh
         # Reload + recompute lazily; clear so that get_live_stats recomputes per key
         _CACHE['mtime'] = mtime
+        _CACHE['scope'] = scope
         _CACHE['stats_at'] = now
         _CACHE['by_key'] = {}
         _CACHE['lookback_days'] = lookback_days
