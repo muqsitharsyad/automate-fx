@@ -17,6 +17,12 @@ import pandas as pd
 from loguru import logger
 
 from ..config import TIMEFRAMES, YFINANCE_TICKERS, get_settings
+from ..trade_evidence import account_scope
+
+
+def broker_frame_matches(frame, settings):
+    scope = account_scope(settings)
+    return scope is not None and frame.attrs.get('data_source') == 'mt5' and frame.attrs.get('account_scope') == scope
 
 
 class DataFetcher:
@@ -38,22 +44,34 @@ class DataFetcher:
     def fetch_ohlcv(self, pair: str, timeframe: str = "H1", limit: int = 500, use_cache: bool = True) -> pd.DataFrame:
         pair = pair.upper().replace("/", "")
         timeframe = timeframe.upper()
-        key = (pair, timeframe, int(limit))
+        scope = account_scope(self.settings) or {}
+        key = (pair, timeframe, int(limit), scope.get('account_login'), scope.get('account_server'),
+               getattr(self.settings, 'MT5_TERMINAL_PATH', None),
+               bool(getattr(self.settings, 'ENABLE_YFINANCE_FALLBACK', False)))
 
         if use_cache:
             cached = self._cache.get(key)
             if cached:
                 ts, df = cached
-                if (datetime.now() - ts).total_seconds() < self._cache_ttl_seconds:
+                if ((datetime.now() - ts).total_seconds() < self._cache_ttl_seconds
+                        and (df.attrs.get('data_source') != 'mt5' or broker_frame_matches(df, self.settings))):
                     return df.copy()
 
         df = self._fetch_from_mt5(pair, timeframe, limit)
+        if not df.empty and not broker_frame_matches(df, self.settings):
+            df = pd.DataFrame()
+        source = 'mt5'
         if df.empty and bool(getattr(self.settings, "ENABLE_YFINANCE_FALLBACK", False)):
             logger.warning(f"MT5 data unavailable for {pair} {timeframe}; trying yfinance fallback")
             df = self._fetch_from_yfinance(pair, timeframe, limit)
+            source = 'yfinance'
+
+        if account_scope(self.settings) != (scope or None):
+            return pd.DataFrame()
 
         if not df.empty:
             df = self._normalize_ohlcv(df).tail(limit)
+            df.attrs.update(data_source=source, data_timezone='UTC')
             if use_cache:
                 self._cache[key] = (datetime.now(), df.copy())
         return df
@@ -74,6 +92,13 @@ class DataFetcher:
             if not self._ensure_mt5_initialized(mt5):
                 return pd.DataFrame()
 
+            expected = account_scope(self.settings)
+            account = mt5.account_info()
+            if expected is None or account is None or {
+                    'account_login': str(account.login), 'account_server': account.server} != expected:
+                logger.warning('Broker candle identity unavailable or mismatched; no data returned')
+                return pd.DataFrame()
+
             symbol = self._resolve_mt5_symbol(mt5, pair)
             if not symbol:
                 logger.warning(f"MT5 symbol not found for {pair}")
@@ -82,12 +107,19 @@ class DataFetcher:
             for attempt in range(1, 4):
                 try:
                     rates = mt5.copy_rates_from_pos(symbol, tf, 0, int(limit))
+                    after = mt5.account_info()
+                    if account_scope(self.settings) != expected or after is None or {
+                            'account_login': str(after.login), 'account_server': after.server} != expected:
+                        logger.warning('Broker identity changed during candle fetch; no data returned')
+                        return pd.DataFrame()
                     if rates is not None and len(rates) > 0:
                         df = pd.DataFrame(rates)
                         df["time"] = pd.to_datetime(df["time"], unit="s")
                         df.set_index("time", inplace=True)
                         df.rename(columns={"tick_volume": "volume"}, inplace=True)
-                        return self._normalize_ohlcv(df)
+                        df = self._normalize_ohlcv(df)
+                        df.attrs.update(data_source='mt5', data_timezone='UTC', account_scope=expected)
+                        return df
 
                     last_error = mt5.last_error()
                     logger.warning(
