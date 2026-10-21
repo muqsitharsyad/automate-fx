@@ -56,7 +56,12 @@ class ShadowOutcomeEngine:
 
     def __init__(self, path: str | Path, scope: Mapping[str, str], *,
                  max_records: int = 1000, max_pending_per_call: int = 100,
-                 max_candles: int = 2000) -> None:
+                 max_candles: int = 2000, persist: bool = True,
+                 timeout_mark_to_market: bool = False) -> None:
+        if type(persist) is not bool or type(timeout_mark_to_market) is not bool:
+            raise ValueError("Research options must be booleans")
+        self.persist = persist
+        self.timeout_mark_to_market = timeout_mark_to_market
         if not isinstance(scope, Mapping):
             raise ValueError("Valid account scope is required")
         login, server = scope.get("account_login"), scope.get("account_server")
@@ -74,7 +79,7 @@ class ShadowOutcomeEngine:
         self.max_candles = max_candles
         self._lock = RLock()
         self._rows: list[dict[str, Any]] = []
-        if self.path.exists():
+        if self.persist and self.path.exists():
             try:
                 if self.path.stat().st_size > max_records * 16384 + 4096:
                     raise ValueError("State exceeds storage bound")
@@ -92,6 +97,8 @@ class ShadowOutcomeEngine:
                     if row["id"] in ids or not isinstance(row["id"], str):
                         raise ValueError("Duplicate shadow record")
                     ids.add(row["id"])
+                    if row.get("timeout_policy", "unknown") not in {"unknown", "mark_to_market"}:
+                        raise ValueError("Invalid timeout policy")
                     # Validate complete shape, including nested state, before trusting it.
                     for key in ("pair", "timeframe", "scan_id", "signal_id", "block_reason", "model_metadata", "hypothetical_r", "evaluation_reason"):
                         row[key]
@@ -109,6 +116,8 @@ class ShadowOutcomeEngine:
                 raise ValueError(f"Corrupt shadow state: {self.path.name}") from exc
 
     def _save(self) -> None:
+        if not self.persist:
+            return
         checksum = hashlib.sha256(json.dumps(self._rows, sort_keys=True, allow_nan=False).encode()).hexdigest()
         atomic_json(self.path, {"version": 1, "scope": self.scope,
                                "checksum": checksum, "records": self._rows})
@@ -152,6 +161,8 @@ class ShadowOutcomeEngine:
                 timeframe=timeframe, signal_id=signal_id, block_reason=block_reason,
                 model_metadata=metadata, status="unevaluable", evaluation_reason="no_signal",
                 hypothetical_r=None, gross_r=None, fill_price=None, settled_at=None)
+            if self.timeout_mark_to_market:
+                row["timeout_policy"] = "mark_to_market"
             try:
                 if not data:
                     raise ValueError("no_signal")
@@ -257,6 +268,8 @@ class ShadowOutcomeEngine:
                     stop = l <= sl if buy else h >= sl
                     target = h >= tp if buy else l <= tp
                     row["next_bar_at"] = (opened + duration).isoformat()
+                    if row.get("timeout_policy") == "mark_to_market":
+                        row["last_closed_price"] = c
                     if stop or target:
                         exit_price = (min(sl, o) if buy else max(sl, o)) if stop else tp
                         risk = abs(row["fill_price"] - sl)
@@ -274,6 +287,16 @@ class ShadowOutcomeEngine:
                     # A processing cap never expires unprocessed records: cap selects
                     # records only, each selected record sees the complete supplied chunk.
                     row.update(status="expired", evaluation_reason="horizon_elapsed_no_priced_exit", settled_at=expiry.isoformat())
+                    if (row.get("timeout_policy") == "mark_to_market"
+                            and _time(row["next_bar_at"]) == expiry
+                            and row["fill_price"] is not None
+                            and row.get("last_closed_price") is not None):
+                        risk = abs(row["fill_price"] - row["stop_loss"])
+                        gross = (row["last_closed_price"] - row["fill_price"]) * (1 if row["side"] == "long" else -1) / risk
+                        net = gross - row["cost_price"] / risk
+                        if math.isfinite(gross) and math.isfinite(net):
+                            row.update(gross_r=gross, hypothetical_r=net,
+                                exit_price=row["last_closed_price"], evaluation_reason="horizon_mark_to_market")
                 if row != original:
                     changed.append(copy.deepcopy(row))
             if changed:
