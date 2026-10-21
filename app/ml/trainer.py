@@ -2,6 +2,7 @@
 Model Training Module - Train ensemble ML models
 """
 import math
+import hashlib
 import pandas as pd
 import numpy as np
 from typing import Dict, Any, Tuple, Optional, List
@@ -315,7 +316,7 @@ class EnsembleTrainer:
         logger.info(f"Selecting top {max_features} features from {len(X.columns)}...")
         
         # Scale for MI calculation
-        X_scaled = self.scaler.fit_transform(X)
+        X_scaled = StandardScaler().fit_transform(X)
         
         try:
             # 1. Mutual Information scores
@@ -478,201 +479,150 @@ class EnsembleTrainer:
         # Convert labels to int for sklearn BEFORE feature selection
         y_mapped = y.map({1: 2, 0: 1, -1: 0}).values  # -1->0, 0->1, 1->2
         
-        # ========== FEATURE SELECTION ==========
-        # Select most important features to reduce noise and improve generalization
-        # Increased from 40 to 50 to accommodate new temporal + DXY proxy features
-        max_features = min(50, len(X.columns))  # Keep at most 50 features
-        selected_features = self._select_features(X, y_mapped, max_features=max_features)
-        X = X[selected_features]
-        
-        self.feature_columns = X.columns.tolist()
-        logger.info(f"Training with {len(self.feature_columns)} selected features")
-        
-        # Scale features
-        X_scaled = self.scaler.fit_transform(X)
-        
-        # ========== STRATIFIED TIME SERIES CV ==========
-        # Gap sized per timeframe to prevent data leakage between folds
-        # H1: 24 bars = 1 day gap, H4: 6 bars = 1 day gap, D1: 3 bars = 3 day gap
-        cv_gap = {'H1': 24, 'H4': 6, 'D1': 3, 'M15': 48, 'M30': 24}.get(timeframe, 12)
-        # Adapt gap to data size: if gap is too large for the dataset, reduce it
-        max_gap = max(1, len(X) // 15)  # Gap should be at most ~6.7% of data
-        cv_gap = max(int(n_bars), min(cv_gap, max_gap))
-        tscv = TimeSeriesSplit(n_splits=5, gap=cv_gap)  # 5 folds with proper gap
-        
-        # All expected classes for multi-class classification
-        all_classes = np.array([0, 1, 2])  # SELL=0, HOLD=1, BUY=2
-        
-        # Create and train base models
-        base_models = self._create_base_models()
-
-        all_metrics = {}
-
-        # ========== CLASS-BALANCE SAMPLE WEIGHTS ==========
-        # XGBoost & CatBoost don't support class_weight='balanced' the same way RF/LGBM do.
-        # Compute inverse-frequency weights so XGB/CatBoost also learn minority classes
-        # (typically SHORT signals are under-represented vs LONG/HOLD).
+        from sklearn.base import clone
         from app.config import get_settings as _get_settings
         _settings = _get_settings()
+        self.models, self.metrics, self.backtest_results = {}, {}, {}
+        if len(np.unique(y_mapped)) < 2:
+            return {'error': 'Insufficient class diversity for training'}
+        # Reserve calibration BEFORE selection, scaling, weights, CV or fitting.
+        # Purging n_bars prepared rows is conservative when features have gaps.
+        calibration_split, fit_end = None, len(X)
+        calibration_enabled = getattr(_settings, 'ENABLE_PROBABILITY_CALIBRATION', True)
+        if calibration_enabled:
+            fraction = min(max(float(getattr(_settings, 'CALIBRATION_HOLDOUT_FRACTION', 0.15)), 0.05), 0.30)
+            split = int(len(X) * (1.0 - fraction))
+            end = split - int(n_bars)
+            if (end > 0 and len(X) - split >= 30
+                    and len(np.unique(y_mapped[:end])) >= 2
+                    and len(np.unique(y_mapped[split:])) >= 2
+                    and set(np.unique(y_mapped[split:])) <= set(np.unique(y_mapped[:end]))):
+                calibration_split, fit_end = split, end
+        X_fit, y_fit = X.iloc[:fit_end], y_mapped[:fit_end]
         balance_weights = getattr(_settings, 'BALANCE_CLASS_SAMPLE_WEIGHT', True)
-        sample_weights_full = None
-        if balance_weights:
-            class_counts = np.bincount(y_mapped, minlength=3).astype(float)
-            class_counts[class_counts == 0] = 1.0  # avoid div-by-zero
-            inv_freq = class_counts.sum() / (len(class_counts) * class_counts)
-            sample_weights_full = inv_freq[y_mapped]
-            logger.info(f"Class balance weights (SELL/HOLD/BUY): "
-                        f"{inv_freq[0]:.2f}/{inv_freq[1]:.2f}/{inv_freq[2]:.2f} "
-                        f"(counts: {int(class_counts[0])}/{int(class_counts[1])}/{int(class_counts[2])})")
 
-        def _supports_sample_weight(model_name: str) -> bool:
-            # All four base models accept sample_weight in fit().
-            return model_name in ('xgb', 'rf', 'lgbm', 'catboost')
+        def weights(labels):
+            classes, counts = np.unique(labels, return_counts=True)
+            by_class = dict(zip(classes, len(labels) / (len(classes) * counts)))
+            return np.asarray([by_class[c] for c in labels])
 
-        for name, model in base_models.items():
-            logger.info(f"Training {name} model...")
+        def fit_model(model, name, features, labels):
+            kwargs = {}
+            if name in ('xgb', 'rf', 'lgbm', 'catboost') and balance_weights:
+                kwargs['sample_weight'] = weights(labels)
+            return model.fit(features, labels, **kwargs)
 
-            cv_scores = []
-            cv_precisions = []
-            cv_f1s = []
+        def usable(name, labels):
+            classes = np.unique(labels)
+            if len(classes) < 2 or (name == 'lgbm' and len(classes) < 3):
+                return False
+            # Standalone XGB requires contiguous class IDs starting at zero.
+            return name != 'xgb' or np.array_equal(classes, np.arange(len(classes)))
 
-            for train_idx, val_idx in tscv.split(X_scaled):
-                X_train, X_val = X_scaled[train_idx], X_scaled[val_idx]
-                y_train, y_val = y_mapped[train_idx], y_mapped[val_idx]
-
-                # Skip fold if training set doesn't have all classes
-                # (can happen with large gap on small datasets)
-                unique_classes = np.unique(y_train)
-                if len(unique_classes) < 2:
-                    continue
-                # LGBM multiclass requires all 3 classes present
-                if name == 'lgbm' and len(unique_classes) < 3:
-                    continue
-
-                try:
-                    fit_kwargs = {}
-                    if sample_weights_full is not None and _supports_sample_weight(name):
-                        fit_kwargs['sample_weight'] = sample_weights_full[train_idx]
-                    model.fit(X_train, y_train, **fit_kwargs)
-                    val_pred = model.predict(X_val)
-
-                    cv_scores.append(accuracy_score(y_val, val_pred))
-                    cv_precisions.append(precision_score(y_val, val_pred, average='weighted', zero_division=0))
-                    cv_f1s.append(f1_score(y_val, val_pred, average='weighted', zero_division=0))
-                except Exception as e:
-                    logger.debug(f"CV fold skipped for {name}: {e}")
-                    continue
-
-            # Train on full data
-            # Pre-check: skip LGBM if data has fewer classes than expected
-            # (LGBM multiclass crashes if num_class doesn't match actual classes)
-            n_classes = len(np.unique(y_mapped))
-            if name == 'lgbm' and n_classes < 3:
-                logger.warning(f"Skipping {name}: only {n_classes} classes in data (need 3 for multiclass). "
-                              f"Ensemble will use remaining models.")
+        cv_gap = {'H1': 24, 'H4': 6, 'D1': 3, 'M15': 48, 'M30': 24}.get(timeframe, 12)
+        cv_gap = max(int(n_bars), min(cv_gap, max(1, len(X_fit) // 15)))
+        tscv = TimeSeriesSplit(n_splits=5, gap=cv_gap)
+        base_models = self._create_base_models()
+        scores = {name: {'accuracy': [], 'precision': [], 'f1': []} for name in base_models}
+        max_features = min(50, len(X.columns))
+        try:
+            folds = list(tscv.split(X_fit))
+        except ValueError as exc:
+            logger.warning(f"CV unavailable: {exc}")
+            folds = []
+        for train_idx, val_idx in folds:
+            fold_X, fold_y = X_fit.iloc[train_idx], y_fit[train_idx]
+            if len(np.unique(fold_y)) < 2:
                 continue
+            columns = self._select_features(fold_X, fold_y, max_features=max_features)
+            fold_scaler = StandardScaler()
+            train_scaled = fold_scaler.fit_transform(fold_X[columns])
+            val_scaled = fold_scaler.transform(X_fit.iloc[val_idx][columns])
+            for name, template in base_models.items():
+                if not usable(name, fold_y):
+                    continue
+                try:
+                    fold_model = fit_model(clone(template), name, train_scaled, fold_y)
+                    predictions = fold_model.predict(val_scaled)
+                    scores[name]['accuracy'].append(accuracy_score(y_fit[val_idx], predictions))
+                    scores[name]['precision'].append(precision_score(y_fit[val_idx], predictions, average='weighted', zero_division=0))
+                    scores[name]['f1'].append(f1_score(y_fit[val_idx], predictions, average='weighted', zero_division=0))
+                except Exception as exc:
+                    logger.warning(f"CV fold skipped for {name}: {exc}")
 
+        # Final preprocessing and all saved estimators use the same prefix.
+        self.feature_columns = self._select_features(X_fit, y_fit, max_features=max_features)
+        self.scaler = StandardScaler()
+        X_scaled = self.scaler.fit_transform(X_fit[self.feature_columns])
+        all_metrics = {}
+        for name, template in base_models.items():
+            if not usable(name, y_fit):
+                logger.warning(f"Skipping {name}: unsupported fitting classes {np.unique(y_fit)}")
+                continue
             try:
-                fit_kwargs = {}
-                if sample_weights_full is not None and _supports_sample_weight(name):
-                    fit_kwargs['sample_weight'] = sample_weights_full
-                model.fit(X_scaled, y_mapped, **fit_kwargs)
-            except Exception as e:
-                logger.warning(f"Full training failed for {name}: {e}. Skipping model.")
+                model = fit_model(clone(template), name, X_scaled, y_fit)
+            except Exception as exc:
+                logger.warning(f"Final fitting failed for {name}: {exc}")
                 continue
             self.models[name] = model
-            
-            # Calculate metrics (handle empty CV scores gracefully)
-            preds = model.predict(X_scaled)
+            predictions = model.predict(X_scaled)
+            cv = scores[name]
             all_metrics[name] = {
-                'cv_accuracy': np.mean(cv_scores) if cv_scores else 0.0,
-                'cv_std': np.std(cv_scores) if cv_scores else 0.0,
-                'cv_precision': np.mean(cv_precisions) if cv_precisions else 0.0,
-                'cv_f1': np.mean(cv_f1s) if cv_f1s else 0.0,
-                'train_accuracy': accuracy_score(y_mapped, preds),
-                'precision': precision_score(y_mapped, preds, average='weighted', zero_division=0),
-                'recall': recall_score(y_mapped, preds, average='weighted', zero_division=0),
-                'f1': f1_score(y_mapped, preds, average='weighted', zero_division=0)
+                'cv_accuracy': float(np.mean(cv['accuracy'])) if cv['accuracy'] else 0.0,
+                'cv_std': float(np.std(cv['accuracy'])) if cv['accuracy'] else 0.0,
+                'cv_precision': float(np.mean(cv['precision'])) if cv['precision'] else 0.0,
+                'cv_f1': float(np.mean(cv['f1'])) if cv['f1'] else 0.0,
+                'cv_folds_completed': len(cv['accuracy']),
+                'cv_folds_requested': 5,
+                'cv_scope': 'purged_expanding_window_fold_local_preprocessing',
+                'training_metrics_scope': 'in_sample_fitting_prefix',
+                'train_accuracy': accuracy_score(y_fit, predictions),
+                'precision': precision_score(y_fit, predictions, average='weighted', zero_division=0),
+                'recall': recall_score(y_fit, predictions, average='weighted', zero_division=0),
+                'f1': f1_score(y_fit, predictions, average='weighted', zero_division=0),
             }
-            
-            cv_acc = all_metrics[name]['cv_accuracy']
-            cv_std = all_metrics[name]['cv_std']
-            cv_f1_val = all_metrics[name]['cv_f1']
-            logger.info(f"{name} CV Accuracy: {cv_acc:.4f} (+/- {cv_std:.4f}), CV F1: {cv_f1_val:.4f}, folds: {len(cv_scores)}")
-
-            # Warn if too few folds completed (signals unstable model — usually
-            # means the training set lacked class diversity in early splits).
-            if 0 < len(cv_scores) < 3:
-                logger.warning(
-                    f"⚠️ {name}: only {len(cv_scores)}/5 CV folds completed — "
-                    f"metrics may be unreliable. Consider increasing lookback bars."
-                )
-        
-        # Create voting ensemble
-        # Note: Use n_jobs=1 for VotingClassifier to avoid joblib worker issues on Windows
-        # The individual models already use parallel processing internally
-        estimators = [(name, model) for name, model in self.models.items()]
-        ensemble_raw = VotingClassifier(
-            estimators=estimators,
-            voting='soft',
-            n_jobs=1  # Avoid parallel to prevent joblib worker warnings
-        )
-        # Fit ensemble (with sample weights when supported)
-        try:
-            if sample_weights_full is not None:
-                ensemble_raw.fit(X_scaled, y_mapped, sample_weight=sample_weights_full)
-            else:
-                ensemble_raw.fit(X_scaled, y_mapped)
-        except Exception:
-            ensemble_raw.fit(X_scaled, y_mapped)
-
-        # ========== PROBABILITY CALIBRATION ==========
-        # Calibrates predicted probabilities so e.g. 80% confidence ≈ 80% real win-rate.
-        # Uses a chronological holdout (last N% of data) to avoid time-series leakage.
-        # Falls back to the raw ensemble if calibration fails or is disabled.
+        if not self.models:
+            return {'error': 'No models could fit the training classes'}
+        ensemble_raw = VotingClassifier(estimators=list(self.models.items()), voting='soft', n_jobs=1)
+        # VotingClassifier clones/refits members, using only prefix weights.
+        ensemble_raw.fit(X_scaled, y_fit, **({'sample_weight': weights(y_fit)} if balance_weights else {}))
         self.models['ensemble'] = ensemble_raw
-        if getattr(_settings, 'ENABLE_PROBABILITY_CALIBRATION', True):
+        calibration_status = 'insufficient_samples_or_classes' if calibration_enabled else 'disabled'
+        if calibration_split is not None:
             try:
                 from sklearn.calibration import CalibratedClassifierCV
-                holdout_frac = float(getattr(_settings, 'CALIBRATION_HOLDOUT_FRACTION', 0.15))
-                holdout_frac = min(max(holdout_frac, 0.05), 0.30)
-                split = int(len(X_scaled) * (1.0 - holdout_frac))
-                X_fit, X_cal = X_scaled[:split], X_scaled[split:]
-                y_fit, y_cal = y_mapped[:split], y_mapped[split:]
+                X_cal = self.scaler.transform(X.iloc[calibration_split:][self.feature_columns])
+                y_cal = y_mapped[calibration_split:]
+                method = 'isotonic' if len(X_cal) >= 100 else 'sigmoid'
+                try:
+                    from sklearn.frozen import FrozenEstimator
+                    calibrated = CalibratedClassifierCV(FrozenEstimator(ensemble_raw), method=method)
+                except ImportError:
+                    calibrated = CalibratedClassifierCV(ensemble_raw, method=method, cv='prefit')
+                calibrated.fit(X_cal, y_cal)
+                self.models['ensemble'] = calibrated
+                calibration_status = 'applied'
+            except Exception as exc:
+                calibration_status = 'failed_raw_prefix_retained'
+                logger.warning(f"Calibration failed, keeping disjoint raw prefix model: {exc}")
+        self.training_provenance.update({
+            'fit_samples': len(X_fit),
+            'fit_last_feature_bar': str(X_fit.index[-1]),
+            'calibration_status': calibration_status,
+            'calibration_samples': len(X) - calibration_split if calibration_split is not None else 0,
+            'calibration_first_feature_bar': str(X.index[calibration_split]) if calibration_split is not None else None,
+            'calibration_purge_bars': int(n_bars) if calibration_split is not None else 0,
+            'cv_preprocessing': 'fold_local',
+        })
 
-                # Need ≥2 classes & enough samples in calibration slice
-                if len(X_cal) >= 30 and len(np.unique(y_cal)) >= 2 and len(np.unique(y_fit)) >= 2:
-                    # Re-fit a fresh ensemble on the fitting slice only
-                    fit_estimators = [(n, type(m)(**m.get_params()) if hasattr(m, 'get_params') else m)
-                                      for n, m in self.models.items() if n != 'ensemble']
-                    ensemble_for_cal = VotingClassifier(estimators=fit_estimators, voting='soft', n_jobs=1)
-                    sw_fit = sample_weights_full[:split] if sample_weights_full is not None else None
-                    try:
-                        if sw_fit is not None:
-                            ensemble_for_cal.fit(X_fit, y_fit, sample_weight=sw_fit)
-                        else:
-                            ensemble_for_cal.fit(X_fit, y_fit)
-                    except Exception:
-                        ensemble_for_cal.fit(X_fit, y_fit)
-
-                    method = 'isotonic' if len(X_cal) >= 100 else 'sigmoid'
-                    calibrated = CalibratedClassifierCV(ensemble_for_cal, method=method, cv='prefit')
-                    calibrated.fit(X_cal, y_cal)
-                    self.models['ensemble'] = calibrated
-                    logger.info(f"✅ Probability calibration applied (method={method}, "
-                                f"holdout={len(X_cal)} samples)")
-                else:
-                    logger.info("⚠️ Skipping calibration: insufficient holdout samples or class diversity")
-            except Exception as e:
-                logger.warning(f"Calibration failed, using uncalibrated ensemble: {e}")
-        
         # Ensemble metrics
         ensemble_preds = self.models['ensemble'].predict(X_scaled)
         all_metrics['ensemble'] = {
-            'train_accuracy': accuracy_score(y_mapped, ensemble_preds),
-            'precision': precision_score(y_mapped, ensemble_preds, average='weighted', zero_division=0),
-            'recall': recall_score(y_mapped, ensemble_preds, average='weighted', zero_division=0),
-            'f1': f1_score(y_mapped, ensemble_preds, average='weighted', zero_division=0)
+            'training_metrics_scope': 'in_sample_fitting_prefix',
+            'train_accuracy': accuracy_score(y_fit, ensemble_preds),
+            'precision': precision_score(y_fit, ensemble_preds, average='weighted', zero_division=0),
+            'recall': recall_score(y_fit, ensemble_preds, average='weighted', zero_division=0),
+            'f1': f1_score(y_fit, ensemble_preds, average='weighted', zero_division=0)
         }
         
         # Store metrics for later access
@@ -970,11 +920,7 @@ class EnsembleTrainer:
             'avg_pnl_r': 0.0,
         }
 
-        # Hard fail: low CV accuracy (model itself is bad)
-        if avg_cv < min_cv_accuracy:
-            result['blockers'].append(f"CV accuracy {avg_cv:.1%} < {min_cv_accuracy:.1%}")
-            result['reason'] = result['blockers'][0]
-            return result
+        # CV and provenance gates run after extracting the actual evidence.
 
         # Hard fail: no backtest at all (cannot evaluate)
         if not self.backtest_results:
@@ -996,9 +942,33 @@ class EnsembleTrainer:
             'realistic_wr': realistic_wr,
             'avg_pnl_r': avg_pnl_r,
             'wilson_wr': wilson_wr,
+            'realistic_wins': realistic_wins,
+            'directional_wr': trading_sim.get('win_rate'),
+            'recent_window_wr': recent_wr,
+            'recent_window_trades': wf.get('recent_window_trades', 0),
+            'metrics_schema_version': trading_sim.get('metrics_schema_version', 1),
         })
 
-        soft_blockers: List[str] = []  # Issues that probation can override
+        result.update({
+            'evaluation_scope': self.backtest_results.get('evaluation_scope', 'unknown'),
+            'evaluation_verified': self.backtest_results.get('evaluation_verified') is True,
+        })
+        # Populate evidence before any gate: a CV failure must not erase trades.
+        if not all(math.isfinite(value) for value in (avg_cv, realistic_wr, avg_pnl_r, wilson_wr)):
+            result['blockers'].append('nonfinite evaluation metrics')
+        if avg_cv < min_cv_accuracy:
+            result['blockers'].append(f"CV accuracy {avg_cv:.1%} < {min_cv_accuracy:.1%}")
+        if not (result['evaluation_verified'] and result['evaluation_scope'] == 'untouched_holdout'):
+            result['blockers'].append("independent evaluation unverified (legacy/in-sample evidence)")
+        if executed <= 0:
+            result['blockers'].append("0 backtest trades")
+        if result['blockers']:
+            result['reason'] = '; '.join(result['blockers'])
+            return result
+
+        soft_blockers: List[str] = []  # Issues that configured probation can override
+        if executed < min_bt_trades:
+            soft_blockers.append(f"small sample ({executed}<{min_bt_trades})")
 
         # Issue 1: zero trades = no live evidence
         if executed == 0:
@@ -1010,13 +980,13 @@ class EnsembleTrainer:
 
         # Issue 3: small sample, Wilson lower bound below threshold
         if executed > 0 and use_wilson and executed < min_bt_trades:
-            if wilson_wr > 0 and wilson_wr < min_realistic_wr:
+            if wilson_wr < min_realistic_wr:
                 soft_blockers.append(
                     f"small sample ({executed}<{min_bt_trades}) Wilson WR {wilson_wr:.1%}<{min_realistic_wr:.1%}"
                 )
         elif executed >= min_bt_trades:
             # Sufficient sample: hard check on point estimate
-            if realistic_wr > 0 and realistic_wr < min_realistic_wr:
+            if realistic_wr < min_realistic_wr:
                 # This is a HARD blocker (we have enough data and it's bad)
                 result['blockers'].append(f"WR {realistic_wr:.1%}<{min_realistic_wr:.1%} (n={executed})")
                 result['reason'] = result['blockers'][0]
@@ -1026,7 +996,7 @@ class EnsembleTrainer:
         if recent_wr is not None and wf.get('recent_window_trades', 0) >= 5:
             if recent_wr < realistic_wr * 0.70:
                 # This is a HARD blocker (regime change detected)
-                msg = f"WF instability: recent {recent_wr:.1%} vs overall {realistic_wr:.1%} (>30% drop)"
+                msg = f"Replay instability: recent {recent_wr:.1%} vs overall {realistic_wr:.1%} (>30% drop)"
                 result['blockers'].append(msg)
                 result['reason'] = msg
                 return result
@@ -1099,106 +1069,67 @@ class EnsembleTrainer:
         
         return days * bars_per_day
     
-    def _get_mtf_bias_at_time(self, df_h4: pd.DataFrame, df_d1: pd.DataFrame, timestamp: datetime, current_tf: str) -> Dict[str, int]:
-        """Get MTF bias that would have existed at a specific historical time
-        
-        Args:
-            df_h4: H4 DataFrame with indicators
-            df_d1: D1 DataFrame with indicators
-            timestamp: The backtest timestamp to check
-            current_tf: Current timeframe (to include in bias)
-            
-        Returns:
-            Dict with bias for each timeframe: {tf: direction}
+    def _get_mtf_bias_at_time(self, df_h4: pd.DataFrame, df_d1: pd.DataFrame,
+                              timestamp: datetime, current_tf: str,
+                              df_h1: Optional[pd.DataFrame] = None) -> Dict[str, int]:
+        """Independent H1/H4/D1 votes from fully closed historical candles.
+
+        Index is candle OPEN time; naive MT5/export timestamps mean UTC,
+        aware timestamps are converted to UTC. Broker session boundaries are
+        preserved (never resample/re-anchor D1). Close = open + TF duration,
+        not next observed open: weekends/gaps cannot reveal unfinished bars.
+        Missing history/indicators are unavailable (omitted), not invented votes.
+        The legacy positional H4/D1 API remains valid, with H1 unavailable.
         """
+        decision = pd.Timestamp(timestamp)
+        decision = decision.tz_localize('UTC') if decision.tzinfo is None else decision.tz_convert('UTC')
         bias = {}
-        
-        for tf, htf_df in [('H4', df_h4), ('D1', df_d1)]:
-            if htf_df is None or htf_df.empty:
-                bias[tf] = 0
+        for tf, frame, hours in [('H1', df_h1, 1), ('H4', df_h4, 4), ('D1', df_d1, 24)]:
+            if tf == current_tf or frame is None or frame.empty:
                 continue
-            
             try:
-                # Find the most recent bar at or before the timestamp
-                mask = htf_df.index <= timestamp
-                if not mask.any():
-                    bias[tf] = 0
+                opens = pd.to_datetime(frame.index, utc=True)
+                closed = opens + pd.Timedelta(hours=hours) <= decision
+                if not closed.any():
                     continue
-                
-                row = htf_df.loc[mask].iloc[-1]
-                
-                close = float(row['close'])
-                ema21 = float(row['ema21']) if 'ema21' in row and not pd.isna(row['ema21']) else None
-                ema50 = float(row['ema50']) if 'ema50' in row and not pd.isna(row['ema50']) else None
-                adx = float(row['adx']) if 'adx' in row and not pd.isna(row['adx']) else 20
-                
-                if ema21 is None or ema50 is None:
-                    bias[tf] = 0
+                row = frame.loc[closed].sort_index().iloc[-1]
+                values = [float(row[key]) for key in ('close', 'ema21', 'ema50', 'adx')]
+                if not all(math.isfinite(value) for value in values):
                     continue
-                
-                # Check EMA alignment
-                ema_bias = 0
-                if close > ema21 > ema50:
-                    ema_bias = 1  # Bullish
-                elif close < ema21 < ema50:
-                    ema_bias = -1  # Bearish
-                
-                # Only confirm if trending (ADX > 20)
-                if adx > 20:
-                    bias[tf] = ema_bias
-                else:
-                    bias[tf] = 0
-                    
-            except Exception as e:
-                bias[tf] = 0
-        
+                close, ema21, ema50, adx = values
+                direction = 1 if close > ema21 > ema50 else -1 if close < ema21 < ema50 else 0
+                bias[tf] = direction if adx > 20 else 0
+            except (KeyError, TypeError, ValueError):
+                continue
         return bias
-    
-    def _check_mtf_confluence_at_time(self, df_h4: pd.DataFrame, df_d1: pd.DataFrame, 
-                                       timestamp: datetime, direction: int, min_agreement: int = 2) -> Tuple[bool, str]:
-        """Check MTF confluence at a specific historical timestamp
-        
-        Returns:
-            Tuple of (is_confirmed, reason)
-        """
-        bias = self._get_mtf_bias_at_time(df_h4, df_d1, timestamp, 'H1')
-        
-        # Ignore neutral/none - they have no opinion
-        agreements = 0
-        total_with_opinion = 0
-        for tf_bias in bias.values():
-            if tf_bias != 0:  # Has opinion
-                total_with_opinion += 1
-                if tf_bias == direction:
-                    agreements += 1
-        
-        # If no TF has opinion, pass (no conflicting info)
-        if total_with_opinion == 0:
-            return True, "MTF OK (no conflicting TFs)"
-        
-        # Need majority of TFs with opinion to agree
-        needed = max(1, (total_with_opinion + 1) // 2)
-        
-        if agreements >= needed:
-            return True, f"MTF OK ({agreements}/{total_with_opinion})"
-        else:
-            return False, f"MTF FAIL ({agreements}/{total_with_opinion} need {needed})"
+
+    def _check_mtf_confluence_at_time(self, df_h4: pd.DataFrame, df_d1: pd.DataFrame,
+                                       timestamp: datetime, direction: int, min_agreement: int = 2,
+                                       current_tf: str = 'H1',
+                                       df_h1: Optional[pd.DataFrame] = None) -> Tuple[bool, str]:
+        """Apply live independent vote minimum and strict majority; ties fail."""
+        bias = self._get_mtf_bias_at_time(df_h4, df_d1, timestamp, current_tf, df_h1=df_h1)
+        agreements = sum(value == direction for value in bias.values()) if direction in (-1, 1) else 0
+        opinions = sum(value != 0 for value in bias.values())
+        needed = max(1, int(min_agreement), opinions // 2 + 1)
+        confirmed = agreements >= needed
+        return confirmed, f"MTF {'OK' if confirmed else 'FAIL'} ({agreements}/{opinions} need {needed}; available={','.join(bias)})"
 
     def backtest(self, df: pd.DataFrame, test_size: float = 0.2, timeframe: str = 'H1', 
                  min_confidence: float = None, pair: str = None, disable_filters: bool = False) -> Dict[str, Any]:
         """
-        Perform a diagnostic in-sample replay, NOT independent validation.
+        Replay a frozen model; independent only with a verified outer holdout.
 
-        Training currently selects features and fits preprocessing using the
-        full dataset. Calibration may also use the replay tail. Windowed
-        stability below does not refit models and is not out-of-sample WF.
+        Direct train/backtest callers have no guaranteed untouched boundary.
+        Subwindow stability never refits models and is NOT walk-forward
+        validation, even when the replay uses the untouched outer holdout.
         
         This backtest now:
         1. Uses correct threshold per timeframe (matching training)
         2. Simulates actual SL/TP hit rates based on price movement
         3. Accounts for slippage, spread cost and realistic exit conditions
         4. Uses timeframe-appropriate backtest period (not too long)
-        5. Runs walk-forward stability check (split test into N windows)
+        5. Reports descriptive frozen-model subwindow stability (no refits)
         
         Args:
             df: DataFrame with OHLCV data
@@ -1232,6 +1163,7 @@ class EnsembleTrainer:
         
         # Get timeframe-specific parameters (MUST match training!)
         n_bars, threshold = self._get_timeframe_params(timeframe)
+        n_bars = int(self.training_provenance.get('label_horizon_bars', n_bars))
         
         # Get backtest bars based on timeframe settings
         backtest_bars = self._get_backtest_bars(timeframe)
@@ -1529,10 +1461,8 @@ class EnsembleTrainer:
             if only_trade_trending and require_trend_alignment and enable_mtf_confluence:
                 logger.debug("All quality filters are ENABLED (ADX, Trend, MTF)")
             
-        # MTF min agreement: D1 only needs H4 agreement (1), lower TFs need both H4+D1 (2)
-        # D1 signals shouldn't check D1 bias against itself - that's redundant
-        base_mtf_agreement = getattr(settings, 'MTF_MIN_AGREEMENT', 2)
-        mtf_min_agreement = 1 if timeframe == 'D1' else base_mtf_agreement
+        # Same configured minimum for every TF; self votes are excluded.
+        mtf_min_agreement = int(getattr(settings, 'MTF_MIN_AGREEMENT', 2))
         
         # Track filtered trades
         filtered_by_adx = 0
@@ -1542,38 +1472,25 @@ class EnsembleTrainer:
         filtered_by_bb = 0
         
         # ========== FETCH MTF DATA FOR CONFLUENCE CHECK ==========
-        df_h4 = None
-        df_d1 = None
+        mtf_frames = {'H1': None, 'H4': None, 'D1': None}
         if enable_mtf_confluence and pair:
-            try:
-                from ..data.fetcher import data_fetcher
-                from ..indicators.technical import compute_all_indicators
-                
-                # Fetch H4 and D1 data
-                df_h4_raw = data_fetcher.fetch_ohlcv(pair, 'H4', limit=500)
-                df_d1_raw = data_fetcher.fetch_ohlcv(pair, 'D1', limit=200)
-                
-                # Compute indicators for MTF bias calculation
-                if not df_h4_raw.empty and len(df_h4_raw) >= 50:
-                    indicators_h4 = compute_all_indicators(df_h4_raw)
-                    df_h4 = df_h4_raw.copy()
-                    for key, value in indicators_h4.items():
-                        if isinstance(value, pd.Series) and len(value) == len(df_h4_raw):
-                            df_h4[key] = value
-                    logger.debug(f"Backtest MTF: Loaded {len(df_h4)} H4 bars")
-                    
-                if not df_d1_raw.empty and len(df_d1_raw) >= 50:
-                    indicators_d1 = compute_all_indicators(df_d1_raw)
-                    df_d1 = df_d1_raw.copy()
-                    for key, value in indicators_d1.items():
-                        if isinstance(value, pd.Series) and len(value) == len(df_d1_raw):
-                            df_d1[key] = value
-                    logger.debug(f"Backtest MTF: Loaded {len(df_d1)} D1 bars")
-                    
-            except Exception as e:
-                logger.warning(f"Backtest: Failed to fetch MTF data: {e}")
-                df_h4 = None
-                df_d1 = None
+            from ..data.fetcher import data_fetcher
+            from ..config import get_lookback_bars
+            for tf in mtf_frames:
+                if tf == timeframe:
+                    continue
+                try:
+                    raw = data_fetcher.fetch_ohlcv(pair, tf, limit=get_lookback_bars(tf))
+                    if raw is None or raw.empty or len(raw) < 100:
+                        continue
+                    enriched = raw.copy()
+                    for key, value in compute_all_indicators(raw).items():
+                        if isinstance(value, pd.Series) and len(value) == len(raw):
+                            enriched[key] = value
+                    mtf_frames[tf] = enriched
+                except Exception as exc:
+                    logger.warning(f"Backtest: {tf} history unavailable: {exc}")
+        df_h1, df_h4, df_d1 = (mtf_frames[tf] for tf in ('H1', 'H4', 'D1'))
         
         if total_signals > 0:
             for idx, pred, conf in zip(tradeable_indices, tradeable_preds, tradeable_proba):
@@ -1650,13 +1567,16 @@ class EnsembleTrainer:
                     
                     # ========== FILTER: MTF CONFLUENCE CHECK ==========
                     # Skip if higher timeframes don't agree with signal direction
-                    if enable_mtf_confluence and df_h4 is not None and df_d1 is not None:
+                    if enable_mtf_confluence:
                         # Map prediction to direction: 2 (BUY) -> 1, 0 (SELL) -> -1
                         direction = 1 if pred == 2 else -1
-                        timestamp = idx if isinstance(idx, datetime) else df.index[pos]
+                        # Decision follows source candle CLOSE, not its open label.
+                        duration_minutes = {'M5': 5, 'M15': 15, 'M30': 30, 'H1': 60, 'H4': 240, 'D1': 1440}[timeframe]
+                        timestamp = pd.Timestamp(idx) + pd.Timedelta(minutes=duration_minutes)
                         
                         mtf_ok, mtf_reason = self._check_mtf_confluence_at_time(
-                            df_h4, df_d1, timestamp, direction, mtf_min_agreement
+                            df_h4, df_d1, timestamp, direction, mtf_min_agreement,
+                            current_tf=timeframe, df_h1=df_h1
                         )
                         if not mtf_ok:
                             filtered_by_mtf += 1
@@ -1738,9 +1658,9 @@ class EnsembleTrainer:
                     # Pip value for trailing stop calculation
                     if pair:
                         pair_upper = pair.upper()
-                        if 'JPY' in pair_upper:
+                        if 'JPY' in pair_upper or pair_upper == 'XAGUSD':
                             pip_val = 0.01
-                        elif pair_upper in ['XAUUSD', 'XAGUSD']:
+                        elif pair_upper == 'XAUUSD':
                             pip_val = 0.1
                         else:
                             pip_val = 0.0001
@@ -1829,56 +1749,32 @@ class EnsembleTrainer:
                                 if proposed_sl < current_sl:
                                     current_sl = proposed_sl
                     
-                    # Determine outcome
+                    # Terminal reason and economic win are different dimensions.
+                    # TP/SL/expired are mutually exclusive terminal event counts.
                     if hit_result == 'TP3':
-                        # All 3 TP levels hit - full win
-                        realistic_wins += 1
                         tp_hits += 1
-                    elif hit_result == 'SL' and not tp1_hit:
-                        # Pure SL loss - no TP hit
-                        realistic_losses += 1
+                    elif hit_result in ('SL', 'SL_BE'):
                         sl_hits += 1
-                    elif hit_result == 'SL_BE' or (hit_result == 'SL' and tp1_hit):
-                        # SL hit after breakeven - partial win (TP1 banked)
-                        # Count as partial win since money was made on TP1
-                        if tp2_hit:
-                            realistic_wins += 0.8  # TP1+TP2 banked, remaining closed at BE
-                        else:
-                            realistic_wins += 0.5  # TP1 banked, remaining closed at BE
-                        tp_hits += 1
-                    elif hit_result is None:
-                        # Max hold time expired - check state
+                        if hit_result == 'SL_BE':
+                            remaining_size = 1.0 - tp_sizes[0] - (tp_sizes[1] if tp2_hit else 0)
+                            exit_r = (current_sl - entry) / risk if is_buy else (entry - current_sl) / risk
+                            trade_pnl_r += exit_r * remaining_size
+                    else:
+                        realistic_expired += 1
                         final_pos = min(pos + max_hold_bars, len(df) - 1)
                         final_price = df['close'].iloc[final_pos]
-                        
-                        if tp1_hit:
-                            # At least TP1 was hit - count remaining at current price
-                            remaining_size = 1.0 - (tp_sizes[0] if tp1_hit else 0) - (tp_sizes[1] if tp2_hit else 0)
-                            if is_buy:
-                                remaining_pnl = ((final_price - entry) / risk) * remaining_size if risk > 0 else 0
-                            else:
-                                remaining_pnl = ((entry - final_price) / risk) * remaining_size if risk > 0 else 0
-                            trade_pnl_r += max(remaining_pnl, 0)  # Can't lose more than BE
-                            realistic_wins += 0.7
-                            tp_hits += 1
-                        else:
-                            # No TP hit, expired
-                            if is_buy:
-                                in_profit = final_price > entry
-                            else:
-                                in_profit = final_price < entry
-                            
-                            if in_profit:
-                                realistic_wins += 0.3
-                            else:
-                                realistic_losses += 0.7
-                        realistic_expired += 1
+                        remaining_size = 1.0 - (tp_sizes[0] if tp1_hit else 0) - (tp_sizes[1] if tp2_hit else 0)
+                        exit_r = (final_price - entry) / risk if is_buy else (entry - final_price) / risk
+                        trade_pnl_r += exit_r * remaining_size
                     
                     # ===== Apply realistic broker cost (spread + slippage) =====
                     cost_price = cost_pips_total * pip_val
                     cost_r = (cost_price / risk) if risk > 0 else 0.0
                     trade_pnl_r -= cost_r
 
+                    # Integer Bernoulli counts AFTER costs, including expiry.
+                    realistic_wins += int(trade_pnl_r > 0)
+                    realistic_losses += int(trade_pnl_r < 0)
                     total_pnl_r += trade_pnl_r
                     executed_trade_count += 1
                     trade_log.append({
@@ -1892,7 +1788,7 @@ class EnsembleTrainer:
                     continue
             
             # Calculate realistic metrics
-            total_simulated = realistic_wins + realistic_losses
+            total_simulated = executed_trade_count  # includes zero-net breakevens
             realistic_win_rate = float(realistic_wins / total_simulated) if total_simulated > 0 else 0
             
             # Also calculate old metrics for comparison
@@ -1933,7 +1829,7 @@ class EnsembleTrainer:
             # for small samples; e.g. 2 wins out of 2 -> ~34% lower bound, not 100%).
             wilson_wr = _wilson_lower_bound(realistic_wins, total_simulated) if total_simulated > 0 else 0.0
 
-            # ===== Walk-forward stability check =====
+            # ===== Frozen-model subwindow stability (NOT walk-forward) =====
             # Split completed trades into N chronological windows and compute
             # WR per window. Reject "lucky single-regime" wins by checking
             # that the most-recent window doesn't collapse vs overall.
@@ -1987,7 +1883,7 @@ class EnsembleTrainer:
                 'executed_trades': executed_trades,
                 'min_confidence_used': min_confidence,
                 'max_confidence_used': max_confidence,
-                'live_signal_rules_matched': True,
+                'live_signal_rules_matched': False,
                 'sl_tp_source': 'SignalGenerator._calculate_sl_tp' if live_sl_tp_calculator else 'fallback',
                 'timeframe': timeframe,
                 'max_hold_bars': max_hold_bars,
@@ -2043,7 +1939,7 @@ class EnsembleTrainer:
                 'executed_trades': 0,
                 'min_confidence_used': min_confidence,
                 'max_confidence_used': max_confidence,
-                'live_signal_rules_matched': True,
+                'live_signal_rules_matched': False,
                 'sl_tp_source': 'SignalGenerator._calculate_sl_tp' if live_sl_tp_calculator else 'fallback',
                 'timeframe': timeframe,
                 'max_hold_bars': 0,
@@ -2088,6 +1984,40 @@ class EnsembleTrainer:
                 'sell_accuracy': 0,
             }
         
+        trading_simulation.update({
+            'metrics_schema_version': 2,
+            'win_rate_definition': 'directional_label_half_credit_before_quality_filters',
+            'directional_win_rate': trading_simulation['win_rate'],
+            'directional_signal_count': total_signals,
+            'realistic_win_rate_definition': 'net_positive_completed_trades / executed_trades',
+            'economic_win_rate': trading_simulation['realistic_win_rate'],
+            'breakeven_trades': sum(t['pnl_r'] == 0 for t in trade_log),
+            'outcome_definitions': {
+                'tp_hits': 'terminal TP3 exit only',
+                'sl_hits': 'terminal stop exit, including profitable partial/trailing stops',
+                'expired_trades': 'terminal time exit, marked to final observed close',
+                'realistic_wins': 'integer completed trades with net PnL > 0 after costs',
+                'realistic_losses': 'integer completed trades with net PnL < 0 after costs',
+            },
+            'unmatched_live_gates': ['market_health', 'session_news_spread',
+                'portfolio_exposure_and_execution_limits', 'live_confidence_adjustments',
+                'tick_path_and_fill_execution'] + (['quality_filters_disabled'] if disable_filters else []),
+            'mtf_vote_pool': ['H1', 'H4', 'D1'],
+            'mtf_history_available': [tf for tf, data in mtf_frames.items() if data is not None],
+            'mtf_min_agreement': mtf_min_agreement,
+            'mtf_clock_convention': 'naive_UTC_or_aware_converted_UTC; broker_open_plus_TF_duration <= source_bar_close',
+        })
+
+        # Compatibility key only: these windows are descriptive, correlated
+        # trade chunks from one frozen model, not independent refit evaluations.
+        trading_simulation['walk_forward'].update({
+            'method': 'frozen_model_subwindow_replay',
+            'is_walk_forward': False,
+            'refit_count': 0,
+            'independent_windows': False,
+            'evaluation_scope': 'untouched_holdout' if evaluation_verified else 'in_sample',
+        })
+
         # Confidence analysis
         correct_mask = preds == y_test_mapped
         confidence_analysis = {}
@@ -2106,6 +2036,19 @@ class EnsembleTrainer:
             'evaluation_scope': 'untouched_holdout' if evaluation_verified else 'in_sample',
             'evaluation_verified': bool(evaluation_verified),
             'evaluation_first_bar': X_test.index[0].isoformat() if len(X_test) and hasattr(X_test.index[0], 'isoformat') else None,
+            'evaluation_last_bar': X_test.index[-1].isoformat() if len(X_test) and hasattr(X_test.index[-1], 'isoformat') else None,
+            'evaluation_protocol': {
+                'metrics_schema_version': 2, 'label_horizon_bars': int(n_bars),
+                'quality_filters_disabled': bool(disable_filters),
+                'only_trade_trending': bool(only_trade_trending),
+                'require_trend_alignment': bool(require_trend_alignment),
+                'enable_mtf_confluence': bool(enable_mtf_confluence),
+                'mtf_min_agreement': mtf_min_agreement,
+                'next_bar_open': bool(getattr(settings, 'BACKTEST_USE_NEXT_BAR_OPEN', True)),
+                'source_data_sha256': hashlib.sha256(pd.util.hash_pandas_object(
+                    df[[c for c in ('open', 'high', 'low', 'close', 'volume') if c in df]],
+                    index=True).values.tobytes()).hexdigest(),
+            },
             'test_samples': len(X_test),
             'accuracy': float(accuracy),
             'precision': float(precision),
@@ -2138,7 +2081,7 @@ class EnsembleTrainer:
         wf_str = ""
         if wf.get('window_wrs'):
             wrs = wf['window_wrs']
-            wf_str = f", WF=[{','.join(f'{w:.0%}' for w in wrs)}] (consistency={wf.get('wr_consistency')})"
+            wf_str = f", replay_windows=[{','.join(f'{w:.0%}' for w in wrs)}] (consistency={wf.get('wr_consistency')})"
         sample_warn = "" if trading_simulation.get('sufficient_sample') else f" ⚠ small sample (Wilson WR={wilson:.1%})"
         
         logger.info(f"Backtest complete for {timeframe} [{strategy_mode}]: "
@@ -2270,7 +2213,7 @@ class EnsembleTrainer:
             'sl_hits': trading_sim.get('sl_hits', 0) if has_trading_sim else None,
             'expired_trades': trading_sim.get('expired_trades', 0) if has_trading_sim else None,
             # total_trades = actual executed trades (TP + SL + Expired), NOT total_signals
-            'total_trades': (trading_sim.get('tp_hits', 0) + trading_sim.get('sl_hits', 0) + trading_sim.get('expired_trades', 0)) if has_trading_sim else None,
+            'total_trades': trading_sim.get('executed_trades', trading_sim.get('tp_hits', 0) + trading_sim.get('sl_hits', 0) + trading_sim.get('expired_trades', 0)) if has_trading_sim else None,
             'total_signals': trading_sim.get('total_signals', 0) if has_trading_sim else None,  # Original signals before filters
             'recommendations': recommendations
         }
@@ -2366,7 +2309,7 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
                 # Use realistic_win_rate (actual TP/SL hits), not prediction accuracy
                 result['trading_win_rate'] = trading_sim.get('realistic_win_rate', 0)
                 # total_trades = actual executed (TP + SL + Expired), NOT total_signals
-                result['total_trades'] = trading_sim.get('tp_hits', 0) + trading_sim.get('sl_hits', 0) + trading_sim.get('expired_trades', 0)
+                result['total_trades'] = trading_sim.get('executed_trades', 0)
                 result['total_signals'] = trading_sim.get('total_signals', 0)
                 
                 # Preserve a cloud-exportable artifact without touching the active
