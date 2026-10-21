@@ -68,7 +68,24 @@ def _score_artifact_metadata(artifact: dict) -> dict:
             provenance_valid = provenance_valid and eval_start < datetime.fromisoformat(eval_end)
         protocol = bt.get("evaluation_protocol")
         if protocol is not None:
-            provenance_valid = provenance_valid and isinstance(protocol, str) and bool(protocol.strip())
+            if isinstance(protocol, dict):
+                digest = protocol.get('source_data_sha256')
+                agreement = protocol.get('mtf_min_agreement')
+                valid_protocol = (
+                    type(protocol.get('metrics_schema_version')) is int
+                    and protocol['metrics_schema_version'] == 2
+                    and type(protocol.get('label_horizon_bars')) is int
+                    and protocol['label_horizon_bars'] == horizon
+                    and protocol.get('quality_filters_disabled') is False
+                    and all(type(protocol.get(k)) is bool for k in (
+                        'only_trade_trending', 'require_trend_alignment',
+                        'enable_mtf_confluence', 'next_bar_open'))
+                    and type(agreement) is int and 1 <= agreement <= 3
+                    and isinstance(digest, str) and len(digest) == 64
+                    and all(c in '0123456789abcdef' for c in digest))
+            else:
+                valid_protocol = isinstance(protocol, str) and bool(protocol.strip())
+            provenance_valid = provenance_valid and valid_protocol
     except (KeyError, TypeError, ValueError):
         provenance_valid = False
     verified = bool(bt.get("evaluation_scope") == "untouched_holdout"
