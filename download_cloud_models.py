@@ -1,5 +1,6 @@
 import json
 import os
+import math
 import requests
 import zipfile
 import io
@@ -14,38 +15,104 @@ from app.github_config import resolve_github_config
 PROMOTION_LOG = Path("data/model_promotion_log.json")
 
 
+def _finite(value: object, lower: float | None = None,
+            upper: float | None = None) -> float | None:
+    """Parse bounded numbers without converting missing values into observations."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    if lower is not None and number < lower:
+        return None
+    if upper is not None and number > upper:
+        return None
+    return number
+
+
+def _score_artifact_metadata(artifact: dict) -> dict:
+    """Score executed outcomes only; legacy classification WR is not evidence.
+
+    Fractions are the serialized trainer contract (never guess percent units).
+    This pure helper also permits JSON-only audits without loading model objects.
+    """
+    bt = artifact.get("backtest_results") or {}
+    sim = bt.get("trading_simulation") or {}
+    provenance = artifact.get("training_provenance") or {}
+    n = _finite(sim.get("executed_trades"), 0)
+    trades = int(n) if n is not None and n.is_integer() else None
+    wr = _finite(sim.get("realistic_win_rate"), 0, 1)
+    pnl = _finite(sim.get("avg_pnl_r"))
+    pf = _finite(sim.get("profit_factor"), 0)
+    metrics = artifact.get("metrics") or {}
+    cv_values = [_finite(value.get("cv_accuracy"), 0, 1)
+                 for name, value in metrics.items()
+                 if name != "ensemble" and isinstance(value, dict)
+                 and "cv_accuracy" in value]
+    cv = (sum(cv_values) / len(cv_values)
+          if cv_values and all(v is not None for v in cv_values) else None)
+    provenance_valid = False
+    try:
+        train_end = datetime.fromisoformat(provenance["data_last_bar"])
+        eval_start = datetime.fromisoformat(bt["evaluation_first_bar"])
+        horizon = _finite(provenance.get("label_horizon_bars"), 1)
+        samples = _finite(bt.get("test_samples"), 1)
+        provenance_valid = bool(train_end < eval_start and horizon is not None
+                                and horizon.is_integer() and samples is not None
+                                and samples.is_integer() and provenance.get("data_source"))
+        eval_end = bt.get("evaluation_last_bar")
+        if eval_end is not None:
+            provenance_valid = provenance_valid and eval_start < datetime.fromisoformat(eval_end)
+        protocol = bt.get("evaluation_protocol")
+        if protocol is not None:
+            provenance_valid = provenance_valid and isinstance(protocol, str) and bool(protocol.strip())
+    except (KeyError, TypeError, ValueError):
+        provenance_valid = False
+    verified = bool(bt.get("evaluation_scope") == "untouched_holdout"
+                    and bt.get("evaluation_verified") is True and not bt.get("error")
+                    and provenance_valid and trades is not None and trades > 0)
+    valid = bool(verified and wr is not None and pnl is not None
+                 and ("profit_factor" not in sim or pf is not None))
+    score = 0.0
+    if valid:
+        score = 50 + (wr - 0.45) * 100 + min(trades, 80) * 0.20
+        score += max(-20, min(20, pnl * 20))
+        if pf is not None:
+            score += max(-10, min(15, (pf - 1) * 15))
+    return {
+        "score": round(max(0, min(100, score)), 2),
+        "win_rate": wr, "trades": trades, "avg_pnl_r": pnl,
+        "profit_factor": pf, "cv_accuracy": cv,
+        "evaluation_scope": bt.get("evaluation_scope", "unknown"),
+        "evaluation_verified": verified, "evidence_valid": valid,
+        "provenance_valid": provenance_valid,
+        "training_provenance": provenance,
+        "evaluation_first_bar": bt.get("evaluation_first_bar"),
+        "evaluation_last_bar": bt.get("evaluation_last_bar"),
+        "test_samples": bt.get("test_samples"),
+        "evaluation_protocol": bt.get("evaluation_protocol"),
+        "simulation_protocol": {key: sim[key] for key in (
+            "timeframe", "strategy_mode", "sl_tp_source", "max_hold_bars",
+            "spread_pips", "slippage_pips", "min_confidence_used", "max_confidence_used",
+            "live_signal_rules_matched", "tp_r_multiples", "trailing_pips", "tp1_lock_r",
+            "trail_phase1_r", "trail_phase2_r", "trail_phase3_r") if key in sim},
+        "walk_forward": sim.get("walk_forward") or {},
+    }
+
+
 def _load_artifact_score(path: Path) -> dict:
+    """Load trusted local artifacts only; callers must establish file trust."""
     try:
         import joblib
-        artifact = joblib.load(path, mmap_mode=None)
-        bt = artifact.get("backtest_results", {}) or {}
-        sim = bt.get("trading_simulation", {}) or {}
-        trades = int(sim.get("executed_trades", sim.get("total_trades", bt.get("total_trades", 0))) or 0)
-        win_rate = float(sim.get("win_rate", sim.get("realistic_win_rate", 0)) or 0)
-        if win_rate > 1:
-            win_rate /= 100.0
-        avg_pnl_r = float(sim.get("avg_pnl_r", sim.get("expectancy_r", 0)) or 0)
-        profit_factor = float(sim.get("profit_factor", 0) or 0)
-
-        score = 50.0
-        score += (win_rate - 0.45) * 100.0
-        score += min(trades, 80) * 0.20
-        score += max(-20.0, min(20.0, avg_pnl_r * 20.0))
-        if profit_factor:
-            score += max(-10.0, min(15.0, (profit_factor - 1.0) * 15.0))
-
-        return {
-            "score": round(max(0.0, min(100.0, score)), 2),
-            "win_rate": round(win_rate, 4),
-            "trades": trades,
-            "avg_pnl_r": round(avg_pnl_r, 4),
-            "profit_factor": round(profit_factor, 3) if profit_factor else 0.0,
-            "evaluation_verified": (bt.get("evaluation_scope") == "untouched_holdout"
-                                    and bt.get("evaluation_verified") is True and trades > 0),
-        }
-    except Exception as e:
-        logger.warning(f"Could not score model artifact {path.name}: {e}")
-        return {"score": 0.0, "win_rate": 0.0, "trades": 0, "avg_pnl_r": 0.0, "profit_factor": 0.0}
+        return _score_artifact_metadata(joblib.load(path, mmap_mode=None))
+    except Exception as exc:
+        logger.warning(f"Could not score model artifact {path.name}: {exc}")
+        result = _score_artifact_metadata({})
+        result["load_error"] = True
+        return result
 
 
 def _append_promotion_log(record: dict) -> None:
@@ -61,42 +128,92 @@ def _append_promotion_log(record: dict) -> None:
         logger.warning(f"Failed to write model promotion log: {e}")
 
 
+def _promotion_decision(candidate: dict, existing: dict | None, settings: object) -> tuple[bool, dict]:
+    """Evaluate metadata without side effects; incomparable is never a delta win."""
+    comparison = "incomparable" if existing is not None else "no_incumbent"
+    delta = None
+    reason = "configuration_error"
+    promote = False
+    try:
+        enabled = getattr(settings, "ENABLE_MODEL_PROMOTION")
+        if type(enabled) is not bool:
+            raise ValueError("ENABLE_MODEL_PROMOTION must be boolean")
+        if not enabled:
+            reason = "promotion_disabled"
+        elif not candidate.get("evaluation_verified"):
+            reason = "unverified_evaluation"
+        else:
+            min_delta = _finite(getattr(settings, "MODEL_PROMOTION_MIN_SCORE_DELTA"))
+            min_n = _finite(getattr(settings, "MIN_BACKTEST_TRADES"), 1)
+            min_cv = _finite(getattr(settings, "MIN_CV_ACCURACY"), 0, 1)
+            min_wr = _finite(getattr(settings, "MIN_REALISTIC_WIN_RATE"), 0, 1)
+            if (None in (min_delta, min_n, min_cv, min_wr) or not min_n.is_integer()):
+                raise ValueError("Invalid promotion configuration")
+            keys = ("evaluation_first_bar", "evaluation_last_bar", "test_samples", "evaluation_protocol")
+            comparable = bool(existing and existing.get("evidence_valid")
+                              and candidate.get("evidence_valid")
+                              and all(candidate.get(k) is not None and candidate.get(k) == existing.get(k)
+                                      for k in keys)
+                              and candidate.get("evaluation_protocol")
+                              and candidate.get("simulation_protocol") == existing.get("simulation_protocol")
+                              and candidate["training_provenance"].get("label_horizon_bars")
+                              == existing["training_provenance"].get("label_horizon_bars"))
+            if comparable:
+                # An explicit complete window/protocol is required, not just a
+                # shared start bar or a training-dependent sample count.
+                start = datetime.fromisoformat(candidate["evaluation_first_bar"])
+                end = datetime.fromisoformat(candidate["evaluation_last_bar"])
+                comparable = start < end
+            if comparable:
+                comparison = "comparable"
+                delta = round(candidate["score"] - existing["score"], 2)
+            wf = candidate.get("walk_forward") or {}
+            recent_n = _finite(wf.get("recent_window_trades", 0), 0)
+            recent_wr = _finite(wf.get("recent_window_wr"), 0, 1)
+            if not candidate.get("evidence_valid"):
+                reason = "invalid_executed_evidence"
+            elif candidate["trades"] < min_n:
+                reason = "insufficient_executed_sample"
+            elif candidate.get("cv_accuracy") is None or candidate["cv_accuracy"] < min_cv:
+                reason = "insufficient_cv_quality"
+            elif candidate["avg_pnl_r"] <= 0:
+                reason = "nonpositive_expectancy"
+            elif candidate["win_rate"] < min_wr:
+                reason = "insufficient_executed_win_rate"
+            elif (recent_n is None or (recent_n >= 5 and
+                  (recent_wr is None or recent_wr < candidate["win_rate"] * 0.70))):
+                reason = "replay_instability"
+            elif existing and existing.get("load_error"):
+                reason = "incumbent_load_error"
+            elif comparable:
+                promote = delta >= min_delta
+                reason = "score_ok" if promote else "candidate_score_too_low"
+            else:
+                # Absolute qualification is not a claim of superiority. Legacy
+                # or different-window results must never inflate the comparator.
+                promote = True
+                reason = "qualified_replacement" if existing is not None else "new_model"
+    except Exception:
+        # Settings providers may fail while resolving individual fields too.
+        promote = False
+        reason = "configuration_error"
+    return promote, {"promoted": promote, "reason": reason,
+                     "comparison": comparison, "delta": delta,
+                     "candidate": candidate, "existing": existing}
+
+
 def _should_promote_model(candidate: Path, existing: Path) -> tuple[bool, dict]:
+    """Shared cloud/local gate. No config failure may enable installation."""
+    candidate_score = _load_artifact_score(candidate)
+    existing_score = _load_artifact_score(existing) if existing.exists() else None
     try:
         from app.config import get_settings
         settings = get_settings()
-        enabled = bool(getattr(settings, "ENABLE_MODEL_PROMOTION", True))
-        min_delta = float(getattr(settings, "MODEL_PROMOTION_MIN_SCORE_DELTA", -5.0))
     except Exception:
-        enabled = True
-        min_delta = -5.0
-
-    candidate_score = _load_artifact_score(candidate)
-    existing_score = _load_artifact_score(existing) if existing.exists() else None
-    delta = candidate_score["score"] - (existing_score["score"] if existing_score else 0.0)
-
-    if not candidate_score.get("evaluation_verified", False):
-        promote = False
-        reason = "unverified_evaluation"
-    elif not enabled:
-        promote = False
-        reason = "promotion_disabled"
-    elif not existing.exists():
-        promote = True
-        reason = "new_model"
-    else:
-        promote = delta >= min_delta
-        reason = "score_ok" if promote else "candidate_score_too_low"
-
-    return promote, {
-        "timestamp": datetime.now().isoformat(),
-        "model": existing.name,
-        "promoted": promote,
-        "reason": reason,
-        "delta": round(delta, 2),
-        "candidate": candidate_score,
-        "existing": existing_score,
-    }
+        settings = None
+    promote, record = _promotion_decision(candidate_score, existing_score, settings)
+    record.update(timestamp=datetime.now().isoformat(), model=existing.name)
+    return promote, record
 
 
 def _github_config() -> tuple[str, str, str]:
@@ -186,15 +303,16 @@ def download_latest_models():
                         _append_promotion_log(record)
 
                         if promote:
-                            shutil.move(str(src), str(dst))
+                            src.replace(dst)
                             promoted_count += 1
                             logger.success(f"Model diupdate: {file} (score {record['candidate']['score']}, delta {record['delta']})")
                         else:
                             rejected_count += 1
                             existing_score = record["existing"]["score"] if record["existing"] else 0
                             logger.warning(
-                                f"Model ditolak: {file} candidate score {record['candidate']['score']} "
-                                f"< existing {existing_score} (delta {record['delta']})"
+                                f"Model ditolak: {file} reason={record['reason']} "
+                                f"comparison={record['comparison']} candidate={record['candidate']['score']} "
+                                f"existing={existing_score} delta={record['delta']}"
                             )
                         
             # Bersihkan temp
