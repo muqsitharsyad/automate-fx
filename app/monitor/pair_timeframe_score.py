@@ -44,39 +44,18 @@ def _load_history() -> List[Dict[str, Any]]:
 
 
 def _model_score(pair: str, timeframe: str) -> Dict[str, Any]:
+    from download_cloud_models import _score_artifact_metadata
+
     path = MODELS_DIR / f"{pair}_{timeframe}.joblib"
     if not path.exists():
-        return {"exists": False, "score": 0.0, "win_rate": 0.0, "trades": 0, "avg_pnl_r": 0.0}
+        return {"exists": False, **_score_artifact_metadata({})}
 
     try:
-        artifact = joblib.load(path, mmap_mode=None)
-        bt = artifact.get("backtest_results", {}) or {}
-        sim = bt.get("trading_simulation", {}) or {}
-        trades = int(sim.get("executed_trades", sim.get("total_trades", bt.get("total_trades", 0))) or 0)
-        win_rate = float(sim.get("win_rate", sim.get("realistic_win_rate", 0)) or 0)
-        if win_rate > 1:
-            win_rate = win_rate / 100.0
-        avg_pnl_r = float(sim.get("avg_pnl_r", sim.get("expectancy_r", 0)) or 0)
-        profit_factor = float(sim.get("profit_factor", 0) or 0)
-
-        score = 50.0
-        score += (win_rate - 0.45) * 100.0
-        score += min(trades, 80) * 0.20
-        score += max(-20.0, min(20.0, avg_pnl_r * 20.0))
-        if profit_factor:
-            score += max(-10.0, min(15.0, (profit_factor - 1.0) * 15.0))
-
-        return {
-            "exists": True,
-            "score": round(max(0.0, min(100.0, score)), 1),
-            "win_rate": round(win_rate, 4),
-            "trades": trades,
-            "avg_pnl_r": round(avg_pnl_r, 4),
-            "profit_factor": round(profit_factor, 3) if profit_factor else 0.0,
-        }
+        evidence = _score_artifact_metadata(joblib.load(path, mmap_mode=None))
+        return {"exists": True, **evidence}
     except Exception as e:
         logger.warning(f"Failed to score model {pair}_{timeframe}: {e}")
-        return {"exists": False, "score": 0.0, "win_rate": 0.0, "trades": 0, "avg_pnl_r": 0.0}
+        return {"exists": False, "load_error": True, **_score_artifact_metadata({})}
 
 
 def _live_score(pair: str, timeframe: str, trades: List[Dict[str, Any]], lookback_days: int) -> Dict[str, Any]:
@@ -149,12 +128,18 @@ def evaluate_pair_timeframe_scores() -> Dict[str, Any]:
 
             reason = "ok"
             should_block = False
-            if not model["exists"]:
+            if account_scope(settings) is None:
+                should_block = True
+                reason = "invalid_account_scope"
+            elif not model["exists"]:
                 should_block = True
                 reason = "missing_model"
             elif live["trades"] >= min_live_trades and live["total_profit"] < 0 and live["win_rate"] < 0.40:
                 should_block = True
                 reason = "poor_live_performance"
+            elif source == "model" and not model.get("evidence_valid", False):
+                should_block = True
+                reason = "unverified_model_evidence"
             elif score < min_score:
                 should_block = True
                 reason = "low_score"
@@ -174,6 +159,7 @@ def evaluate_pair_timeframe_scores() -> Dict[str, Any]:
                 blocked.append(key)
 
     result = {
+        "evidence_schema": 2,
         "scope": account_scope(settings),
         "updated_at": datetime.now().isoformat(),
         "lookback_days": lookback_days,
@@ -192,7 +178,8 @@ def load_pair_timeframe_scores() -> Dict[str, Any]:
     try:
         data = json.loads(SCORE_FILE.read_text(encoding="utf-8"))
         scope = account_scope(get_settings())
-        if scope is not None and isinstance(data, dict) and data.get("scope") == scope:
+        if (scope is not None and isinstance(data, dict) and data.get("scope") == scope
+                and data.get("evidence_schema") == 2):
             return data
     except Exception:
         pass
@@ -201,6 +188,8 @@ def load_pair_timeframe_scores() -> Dict[str, Any]:
 
 def should_block_pair_timeframe(pair: str, timeframe: str) -> Dict[str, Any]:
     settings = get_settings()
+    if account_scope(settings) is None:
+        return {"blocked": True, "reason": "invalid_account_scope"}
     if not bool(getattr(settings, "ENABLE_PAIR_TIMEFRAME_SCORING", True)):
         return {"blocked": False, "reason": "scoring_disabled"}
     scores = load_pair_timeframe_scores()
