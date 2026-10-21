@@ -369,6 +369,9 @@ def _get_spread_cost(pair: str = None) -> float:
     elif "JPY" in p:
         spread_pips = getattr(settings, 'BACKTEST_SPREAD_PIPS_JPY', 1.8)
         pip_size = 0.01
+    elif "XAG" in p:
+        spread_pips = getattr(settings, 'BACKTEST_SPREAD_PIPS_DEFAULT', 1.5)
+        pip_size = 0.01
     else:
         spread_pips = getattr(settings, 'BACKTEST_SPREAD_PIPS_DEFAULT', 1.5)
         pip_size = 0.0001
