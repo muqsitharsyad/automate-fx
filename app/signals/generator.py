@@ -4,7 +4,7 @@ Signal Generator Module - Generate trading signals with confidence scoring
 import pandas as pd
 import numpy as np
 from typing import Dict, Any, Optional, List, Tuple
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import uuid
 from loguru import logger
 
@@ -22,11 +22,25 @@ from ..schemas import (
     Signal, SignalSide, ConfidenceLevel, MarketHealth, MultiTimeframeSignal,
     IndicatorValues, TechnicalAnalysis, CandlestickPattern
 )
-from ..data.fetcher import data_fetcher
+from ..data.fetcher import data_fetcher, broker_frame_matches
+from ..trade_evidence import account_scope
 from ..indicators.technical import compute_all_indicators, TechnicalIndicators
 from ..ml.trainer import get_trainer
 # Note: live_performance is imported lazily inside generate_signal() to avoid
 # the circular import path: signals.generator → monitor.__init__ → monitor.monitor → signals.generator
+
+def _bar_open_utc(value):
+    stamp = pd.Timestamp(value)
+    return stamp.tz_localize('UTC') if stamp.tzinfo is None else stamp.tz_convert('UTC')
+
+
+def closed_signal_bars(frame, timeframe, as_of):
+    """MT5 OHLC indices are UTC bar opens; features must not see forming bars."""
+    index = pd.DatetimeIndex(frame.index)
+    index = index.tz_localize('UTC') if index.tz is None else index.tz_convert('UTC')
+    current = pd.Timestamp(as_of.astimezone(timezone.utc))
+    return frame.loc[index + pd.Timedelta(TIMEFRAMES[timeframe]) <= current].copy()
+
 
 # Lazy import to avoid circular dependency
 def _get_mt5_trader():
@@ -67,38 +81,16 @@ class SignalGenerator:
             'stage': 'generation', 'reason': 'generation_no_signal'
         }))
     
-    def _get_candle_maturity(self, timeframe: str, now: datetime) -> float:
-        """Calculate how much of the current candle has elapsed (0.0 to 1.0).
-        
-        Used to avoid entering trades on newly opened candles where price
-        action is still noisy and unreliable, especially for volatile instruments.
-        
-        Returns:
-            Float between 0.0 (candle just opened) and 1.0 (candle about to close)
-        """
-        minute = now.minute
-        hour = now.hour
-        
-        if timeframe == 'M5':
-            elapsed = minute % 5
-            return elapsed / 5.0
-        elif timeframe == 'M15':
-            elapsed = minute % 15
-            return elapsed / 15.0
-        elif timeframe == 'M30':
-            elapsed = minute % 30
-            return elapsed / 30.0
-        elif timeframe == 'H1':
-            return minute / 60.0
-        elif timeframe == 'H4':
-            elapsed_hours = hour % 4
-            elapsed_minutes = elapsed_hours * 60 + minute
-            return elapsed_minutes / 240.0
-        elif timeframe == 'D1':
-            elapsed_minutes = hour * 60 + minute
-            return elapsed_minutes / 1440.0
-        else:
-            return 1.0  # Unknown timeframe, don't filter
+    def _get_candle_maturity(self, timeframe: str, now: datetime, bar_open=None) -> float:
+        """Elapsed phase on the actual broker grid, independent of host timezone."""
+        try:
+            if bar_open is None:
+                return 0.0
+            duration = pd.Timedelta(TIMEFRAMES[timeframe]).total_seconds()
+            elapsed = (pd.Timestamp(now.astimezone(timezone.utc)) - _bar_open_utc(bar_open)).total_seconds()
+            return max(0.0, min(1.0, elapsed / duration))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return 0.0
     
     def _get_higher_timeframe_bias(self, pair: str, timeframe: str) -> Dict[str, int]:
         """Get directional bias from higher timeframes
@@ -110,8 +102,11 @@ class SignalGenerator:
         
         Uses EMA alignment + ADX for trend detection
         """
-        cache_key = pair
-        cache_duration = timedelta(minutes=30)  # Cache for 30 minutes
+        scope = account_scope(self.settings) or {}
+        automatic = bool(getattr(self.settings, 'MT5_AUTO_TRADE', False))
+        cache_key = (pair, automatic, scope.get('account_login'), scope.get('account_server'),
+                     getattr(self.settings, 'MT5_TERMINAL_PATH', None))
+        cache_duration = timedelta(minutes=1)
         
         # Check cache
         if cache_key in self._mtf_cache and cache_key in self._mtf_cache_time:
@@ -124,6 +119,10 @@ class SignalGenerator:
             try:
                 # Fetch data
                 df = data_fetcher.fetch_ohlcv(pair, tf, limit=200)
+                if automatic and not broker_frame_matches(df, self.settings):
+                    bias[tf] = 0
+                    continue
+                df = closed_signal_bars(df, tf, datetime.now(timezone.utc))
                 if df.empty or len(df) < 100:
                     bias[tf] = 0
                     continue
@@ -159,6 +158,10 @@ class SignalGenerator:
                 logger.debug(f"Error getting {tf} bias for {pair}: {e}")
                 bias[tf] = 0
         
+        if (account_scope(self.settings) != (scope or None)
+                or bool(getattr(self.settings, 'MT5_AUTO_TRADE', False)) != automatic):
+            return {tf: 0 for tf in ['H1', 'H4', 'D1']}
+
         # Cache result
         self._mtf_cache[cache_key] = bias
         self._mtf_cache_time[cache_key] = datetime.now()
@@ -1278,8 +1281,17 @@ class SignalGenerator:
         from ..config import get_lookback_bars
         lookback = get_lookback_bars(timeframe)
         df = data_fetcher.fetch_ohlcv(pair, timeframe, limit=lookback)
+        source_bar_open = df.index[-1] if not df.empty else None
+        df = closed_signal_bars(df, timeframe, datetime.now(timezone.utc))
+        diagnostic['data_source'] = str(df.attrs.get('data_source', 'unknown'))
+        diagnostic['account_scope'] = df.attrs.get('account_scope')
+        if getattr(self.settings, 'MT5_AUTO_TRADE', False) and not broker_frame_matches(df, self.settings):
+            diagnostic.update(stage='data', reason='non_broker_data')
+            return None
         if not df.empty:
             diagnostic['data_last_bar'] = df.index[-1].isoformat()
+            diagnostic['data_bar_close'] = (_bar_open_utc(df.index[-1]) + pd.Timedelta(TIMEFRAMES[timeframe])).isoformat()
+            diagnostic['data_timezone'] = 'UTC'
         
         if df.empty or len(df) < 100:
             logger.warning(f"Insufficient data for {pair} {timeframe}")
@@ -1304,7 +1316,9 @@ class SignalGenerator:
         # Block signals from unreliable models (low CV accuracy or no backtest)
         reliability_status = trainer.get_reliability_status()
         rel_state = reliability_status.get('status', 'blocked')
-        diagnostic['model_quality'] = rel_state
+        diagnostic['model_quality'] = reliability_status
+        trained_at = getattr(trainer, 'trained_at', None)
+        diagnostic['model_trained_at'] = str(trained_at) if trained_at is not None else None
         if rel_state == 'blocked':
             avg_cv = reliability_status.get('cv_accuracy', 0)
             reason = reliability_status.get('reason', 'unreliable')
@@ -1330,6 +1344,7 @@ class SignalGenerator:
         live_perf = evaluate_live_performance(pair, timeframe, backtest_wr_for_live)
         live_lot_mult = float(live_perf.get('lot_multiplier', 1.0))
         if live_perf.get('should_block'):
+            diagnostic.update(stage='live_performance', reason='live_performance', detail=live_perf.get('reason'))
             logger.warning(
                 f"🚫 {pair} {timeframe} BLOCKED by LIVE TRACKER - {live_perf.get('reason', '')}"
             )
@@ -1348,49 +1363,53 @@ class SignalGenerator:
         # Block trades 30 min before/after high-impact news (NFP, FOMC, ECB, CPI, etc.)
         if getattr(self.settings, 'ENABLE_NEWS_FILTER', True):
             try:
-                from ..monitor.news_filter import news_filter
-                blocked, reason = news_filter.is_blocked(pair)
+                from ..monitor.news_filter import get_news_filter
+                blocked, reason = get_news_filter().is_blocked(pair)
                 if blocked:
+                    diagnostic.update(stage='news', reason='news_event', detail=reason)
                     logger.warning(f"📰 {pair} {timeframe} BLOCKED by NEWS FILTER: {reason}")
                     return None
             except Exception as e:
                 logger.debug(f"News filter check failed: {e}")
+                diagnostic.update(stage='news', reason='news_filter_unavailable')
+                return None
 
         # ========== TIME-OF-DAY FILTER ==========
         # Use historical hourly WR per pair to weight (or block) signal confidence
         time_multiplier = 1.0
         if getattr(self.settings, 'ENABLE_TIME_OF_DAY_FILTER', True):
             try:
-                from ..monitor.time_tracker import time_of_day_tracker
-                from datetime import timezone
+                from ..monitor.time_tracker import get_time_tracker
                 hour_utc = datetime.now(timezone.utc).hour
-                time_multiplier, time_reason = time_of_day_tracker.get_hour_multiplier(pair, hour_utc)
+                time_multiplier, time_reason = get_time_tracker().get_hour_multiplier(pair, hour_utc)
                 if time_multiplier <= 0:
+                    diagnostic.update(stage='time_of_day', reason='time_of_day', detail=time_reason)
                     logger.warning(f"⏰ {pair} {timeframe} BLOCKED by TIME FILTER (hour {hour_utc}): {time_reason}")
                     return None
                 elif time_multiplier < 1.0:
                     logger.info(f"⏰ {pair} {timeframe} TIME THROTTLE (hour {hour_utc}): {time_reason}")
             except Exception as e:
                 logger.debug(f"Time-of-day check failed: {e}")
-                time_multiplier = 1.0
+                diagnostic.update(stage='time_of_day', reason='time_filter_unavailable')
+                return None
 
-        # Check model reliability before generating signal
-        model_reliability = trainer.get_reliability_score()
-        realistic_wr = model_reliability.get('realistic_win_rate') or 0
-        min_wr = tf_params['min_realistic_wr']
-
-        # BLOCK model with low realistic win rate (< min_wr threshold)
-        # Skip this check for probationary models — they have insufficient sample
-        # so realistic_wr is unreliable; probation is the controlled experiment.
-        if not is_probation and realistic_wr > 0 and realistic_wr < min_wr:
-            logger.warning(f"🚫 {pair} {timeframe} BLOCKED - Low realistic WR: {realistic_wr:.1f}% < {min_wr}%")
-            return None  # Block signal generation for unreliable models
+        # The canonical reliability decision above owns the configured WR/sample/
+        # expectancy gates. Rounded display metrics are not a second trading policy.
         
         try:
             prediction, confidence, probabilities = trainer.predict(df)
         except Exception as e:
             logger.error(f"Prediction error: {e}")
+            diagnostic.update(stage='prediction', reason='prediction_error')
             return None
+
+        if isinstance(confidence, bool) or not np.isfinite(confidence) or not 0 <= confidence <= 1:
+            diagnostic.update(stage='prediction', reason='invalid_prediction_confidence')
+            return None
+        raw_confidence = float(confidence)
+        diagnostic['raw_class_confidence'] = raw_confidence
+        diagnostic['prediction'] = int(prediction)
+        diagnostic['calibration'] = getattr(trainer, 'training_provenance', {}).get('calibration')
 
         # Apply time-of-day multiplier to confidence (from earlier check)
         if time_multiplier < 1.0:
@@ -1401,17 +1420,20 @@ class SignalGenerator:
                 f"{original_conf:.1%} × {time_multiplier:.2f} = {confidence:.1%}"
             )
         
+        diagnostic['policy_confidence'] = float(confidence)
+
         # ========== CANDLE MATURITY FILTER ==========
         # Prevent entry on newly opened candles where price is still noisy
         # Especially important for volatile instruments like Gold on H1
         # Require at least 40% of candle to have formed before trading
         now = datetime.now()
-        candle_maturity_pct = self._get_candle_maturity(timeframe, now)
+        candle_maturity_pct = self._get_candle_maturity(timeframe, now, source_bar_open)
         
         is_volatile_pair = pair and ('XAU' in pair.upper() or 'XAG' in pair.upper())
         min_maturity = 0.40 if is_volatile_pair else 0.25  # Stricter for Gold/Silver
         
         if candle_maturity_pct < min_maturity and prediction in [1, -1]:
+            diagnostic.update(stage='candle', reason='candle_immature', maturity=candle_maturity_pct, threshold=min_maturity)
             logger.info(f"⏳ {pair} {timeframe} WAIT - Candle only {candle_maturity_pct:.0%} formed (need {min_maturity:.0%})")
             return None
         
@@ -1426,9 +1448,10 @@ class SignalGenerator:
         # Skip overconfident signals: empirically (live data) signals with
         # confidence > MAX_CONFIDENCE produced negative expectancy due to
         # model overfitting on "obvious" patterns that already exhausted.
-        if prediction in [1, -1] and confidence > max_confidence:
+        if prediction in [1, -1] and raw_confidence > max_confidence:
+            diagnostic.update(stage='confidence', reason='confidence_cap', confidence=raw_confidence, threshold=max_confidence)
             logger.warning(
-                f"🚫 {pair} {timeframe} BLOCKED - confidence {confidence:.1%} "
+                f"🚫 {pair} {timeframe} BLOCKED - raw class confidence {raw_confidence:.1%} "
                 f"> sweet-spot cap {max_confidence:.0%} (likely overfit signal)"
             )
             return None
@@ -1464,9 +1487,11 @@ class SignalGenerator:
             if timeframe in ['D1', 'H4']:
                 # D1/H4 RELAXED: Only block against strong trends (allow weak trend reversals)
                 if prediction == 1 and major_trend == 'bearish':
+                    diagnostic.update(stage='trend', reason='trend_alignment', trend=major_trend)
                     logger.warning(f"🚫 {pair} {timeframe} BLOCKED - LONG signal against strong bearish trend")
                     return None
                 if prediction == -1 and major_trend == 'bullish':
+                    diagnostic.update(stage='trend', reason='trend_alignment', trend=major_trend)
                     logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT signal against strong bullish trend")
                     return None
                 # Log when trading against weak trend (potential reversal)
@@ -1477,9 +1502,11 @@ class SignalGenerator:
             else:
                 # H1 STRICT: Block against both strong and weak counter-trends
                 if prediction == 1 and major_trend in ['bearish', 'weak_bearish']:
+                    diagnostic.update(stage='trend', reason='trend_alignment', trend=major_trend)
                     logger.warning(f"🚫 {pair} {timeframe} BLOCKED - LONG signal against bearish trend")
                     return None
                 if prediction == -1 and major_trend in ['bullish', 'weak_bullish']:
+                    diagnostic.update(stage='trend', reason='trend_alignment', trend=major_trend)
                     logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT signal against bullish trend")
                     return None
         
@@ -1498,6 +1525,7 @@ class SignalGenerator:
                 max_vol_ratio = 1.8 if is_volatile_instrument else 2.0
                 
                 if volatility_ratio > max_vol_ratio:
+                    diagnostic.update(stage='volatility', reason='volatility_spike', ratio=volatility_ratio, threshold=max_vol_ratio)
                     logger.warning(f"🚫 {pair} {timeframe} BLOCKED - Volatility spike! ATR ratio: {volatility_ratio:.2f}x (max {max_vol_ratio}x)")
                     return None
                 elif volatility_ratio > 1.5:
@@ -1508,6 +1536,7 @@ class SignalGenerator:
         if prediction in [1, -1] and confidence >= min_confidence:
             mtf_confirmed, mtf_reason = self._check_mtf_confluence(pair, timeframe, prediction)
             if not mtf_confirmed:
+                diagnostic.update(stage='confluence', reason='mtf_confluence', detail=mtf_reason)
                 logger.warning(f"🚫 {pair} {timeframe} BLOCKED - {mtf_reason}")
                 return None
             else:
@@ -1518,6 +1547,7 @@ class SignalGenerator:
         # H1: 15, H4: 15, D1: 12 (swing trades can work in semi-ranging)
         only_trade_trending = getattr(self.settings, 'ONLY_TRADE_TRENDING', True)
         if only_trade_trending and adx < min_adx:
+            diagnostic.update(stage='trend', reason='ranging_market', adx=adx, threshold=min_adx)
             logger.warning(f"🚫 {pair} {timeframe} BLOCKED - Ranging market (ADX={adx:.1f} < {min_adx})")
             return None
         
@@ -1525,9 +1555,11 @@ class SignalGenerator:
         # Block entries at RSI extremes (buying overbought / selling oversold)
         rsi = float(indicators['rsi14'].iloc[-1]) if 'rsi14' in indicators else 50
         if prediction == 1 and rsi > 78:
+            diagnostic.update(stage='momentum', reason='rsi_extreme', rsi=rsi)
             logger.warning(f"🚫 {pair} {timeframe} BLOCKED - LONG at RSI overbought ({rsi:.1f} > 78)")
             return None
         if prediction == -1 and rsi < 22:
+            diagnostic.update(stage='momentum', reason='rsi_extreme', rsi=rsi)
             logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT at RSI oversold ({rsi:.1f} < 22)")
             return None
         
@@ -1542,9 +1574,11 @@ class SignalGenerator:
             if bb_range > 0:
                 bb_pos = (close_val - bb_lower) / bb_range
                 if prediction == 1 and bb_pos > 0.95:
+                    diagnostic.update(stage='location', reason='bollinger_extreme', position=bb_pos)
                     logger.warning(f"🚫 {pair} {timeframe} BLOCKED - LONG at upper BB ({bb_pos:.2f})")
                     return None
                 if prediction == -1 and bb_pos < 0.05:
+                    diagnostic.update(stage='location', reason='bollinger_extreme', position=bb_pos)
                     logger.warning(f"🚫 {pair} {timeframe} BLOCKED - SHORT at lower BB ({bb_pos:.2f})")
                     return None
         
@@ -1604,6 +1638,17 @@ class SignalGenerator:
             signal_reason = f"Poor market conditions"
             side = SignalSide.WAIT
         
+        if prediction == 0:
+            signal_reason = 'Model predicts neutral; no directional setup'
+            diagnostic.update(stage='prediction', reason='prediction_neutral')
+        elif confidence < min_confidence:
+            diagnostic.update(stage='confidence', reason='confidence_below_floor', threshold=min_confidence)
+        elif side == SignalSide.WAIT:
+            diagnostic.update(stage='market', reason='market_health_wait', market_health=market_health.score)
+        else:
+            diagnostic.update(stage='generation', reason='actionable_signal')
+        diagnostic['signal_reason'] = signal_reason
+
         # Log signal decision reason
         if side != SignalSide.NONE and side != SignalSide.WAIT:
             logger.debug(f"Signal decision: {signal_reason}")
@@ -1720,6 +1765,8 @@ class SignalGenerator:
         
         # Build rationale
         rationale = self._build_rationale(df, side, indicators)
+        if signal_reason:
+            rationale.insert(0, signal_reason)
         rationale.insert(0, f"ML confidence: {confidence:.2%}")
         rationale.insert(0, f"Direction: {side.value.upper()}")
         
@@ -1732,7 +1779,7 @@ class SignalGenerator:
         
         # Calculate signal validity - extend based on timeframe
         # Pro trader style: signal valid for multiple candles, not just current one
-        candle_close = self._calculate_candle_close_time(timeframe)
+        candle_close = (_bar_open_utc(source_bar_open) + pd.Timedelta(TIMEFRAMES[timeframe])).to_pydatetime().astimezone().replace(tzinfo=None)
         validity_extension = {
             'M15': timedelta(hours=1),      # Valid for 4 more M15 candles
             'M30': timedelta(hours=2),      # Valid for 4 more M30 candles
