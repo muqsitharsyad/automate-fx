@@ -6,7 +6,9 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from collections import Counter
+import pandas as pd
 from loguru import logger
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -27,7 +29,8 @@ from ..config import (
 from ..schemas import Signal, SignalSide, MonitorStatus
 from ..signals.generator import signal_generator
 from ..notifications.telegram import telegram_notifier, send_signal_notification
-from ..data.fetcher import data_fetcher
+from ..data.fetcher import data_fetcher, broker_frame_matches
+from ..trade_evidence import account_scope
 from ..trading import mt5_trader
 from ..config import HISTORY_DIR
 from ..monitor.live_performance import get_blacklisted_pairs, evaluate_pair_blacklist, get_blacklist_info
@@ -1430,7 +1433,11 @@ class MarketMonitor:
 
             for candidate in all_signals:
                 if candidate.side in [SignalSide.NONE, SignalSide.WAIT] or candidate.confidence < self.settings.MIN_CONFIDENCE:
-                    self._record_decision(candidate.pair, candidate.timeframe, "rejected", "no_actionable_signal",
+                    detail = signal_generator.get_generation_diagnostic(candidate.pair, candidate.timeframe)
+                    reason = detail.get('reason', 'no_actionable_signal')
+                    if candidate.side not in [SignalSide.NONE, SignalSide.WAIT]:
+                        reason = 'confidence_below_global_floor'
+                    self._record_decision(candidate.pair, candidate.timeframe, "rejected", reason,
                                           confidence=candidate.confidence, rationale=candidate.rationale[:4])
 
             # Sort by confidence (highest first) for priority trading
@@ -1457,7 +1464,8 @@ class MarketMonitor:
                     best_per_pair[pair_base] = s
                     logger.debug(f"📊 Best signal for {pair_base}: {s.timeframe} {s.side.value} ({s.confidence:.2%})")
                 else:
-                    self._record_decision(s.pair, s.timeframe, "suppressed", "lower_rank_same_pair")
+                    self._record_decision(s.pair, s.timeframe, "suppressed", "lower_rank_same_pair",
+                                          shadow=self._record_rejected_shadow(s, 'lower_rank_same_pair'))
                     existing = best_per_pair[pair_base]
                     # Log skipped conflicting signal
                     if existing.side != s.side:
@@ -1534,11 +1542,100 @@ class MarketMonitor:
     def _record_decision(self, pair, timeframe, status, reason, **evidence):
         scan = getattr(self, "_decision_scan", None)
         if scan is not None:
-            scan.record(pair, timeframe, status, reason, **evidence)
+            previous = {k: v for k, v in scan.rows.get((pair, timeframe), {}).items()
+                        if k not in {'pair', 'timeframe', 'status', 'reason'}}
+            scan.record(pair, timeframe, status, reason, **{**previous, **evidence})
+
+    def _get_shadow_engine(self):
+        from ..trade_evidence import account_scope
+        from .shadow import ShadowOutcomeEngine
+        scope = account_scope(self.settings)
+        if scope is None:
+            return None
+        engine = getattr(self, '_shadow_engine', None)
+        if engine is None or engine.scope != scope:
+            engine = ShadowOutcomeEngine(DATA_DIR / 'shadow.json', scope)
+            self._shadow_engine = engine
+        return engine
+
+    def get_shadow_status(self):
+        """Snapshot only: no market query, settlement, order, or learning mutation."""
+        result = {'mode': 'hypothetical_only', 'learning_use': 'advisory_no_auto_apply',
+                  'collector_running': bool(getattr(self, 'is_running', False)),
+                  'records': [], 'counts': {}}
+        try:
+            engine = self._get_shadow_engine()
+            if engine is None:
+                return {**result, 'status': 'unavailable', 'reason': 'account_scope_missing'}
+            rows = engine.snapshot()['records']
+            result.update(status='evidence_snapshot', counts=dict(Counter(row['status'] for row in rows)),
+                          records=[{k: v for k, v in row.items() if k != 'account_scope'} for row in rows])
+            return result
+        except (ValueError, OSError, TypeError):
+            return {**result, 'status': 'unavailable', 'reason': 'invalid_or_unreadable_evidence'}
+
+    def _record_rejected_shadow(self, signal, reason):
+        if getattr(self, '_decision_scan', None) is None:
+            return None
+        try:
+            from ..auto_tuner import _pair_pip_size
+            engine = self._get_shadow_engine()
+            if engine is None:
+                return None
+            detail = signal_generator.get_generation_diagnostic(signal.pair, signal.timeframe)
+            closed = detail.get('data_bar_close')
+            metadata = {'trained_at': detail.get('model_trained_at'),
+                        'quality': detail.get('model_quality'), 'cost_source': 'configured_assumptions'}
+            side = signal.side.value
+            for row in engine.snapshot()['records']:
+                if (row['pair'], row['timeframe'], row.get('closed_bar_at'), row.get('side'), row['model_metadata']) == (
+                        signal.pair, signal.timeframe, closed, side, metadata):
+                    return {'record_id': row['id'], 'status': row['status']}
+            created = signal.created_at.astimezone(timezone.utc)
+            max_hold = signal_generator._get_timeframe_params(signal.timeframe)['max_hold_candles']
+            expiry = created + pd.Timedelta(TIMEFRAMES[signal.timeframe]) * max_hold
+            pip_size = _pair_pip_size(signal.pair)
+            spread_key = ('BACKTEST_SPREAD_PIPS_GOLD' if 'XAU' in signal.pair else
+                          'BACKTEST_SPREAD_PIPS_JPY' if 'JPY' in signal.pair else 'BACKTEST_SPREAD_PIPS_DEFAULT')
+            spread = float(getattr(self.settings, spread_key, 3.5 if 'XAU' in signal.pair else 1.8 if 'JPY' in signal.pair else 1.5))
+            slippage = float(getattr(self.settings, 'BACKTEST_SLIPPAGE_PIPS', .5))
+            row = engine.record({'id': signal.id, 'pair': signal.pair, 'timeframe': signal.timeframe,
+                                 'side': side, 'entry_price': signal.entry_price, 'stop_loss': signal.stop_loss,
+                                 'take_profit': signal.take_profit_1, 'confidence': signal.confidence,
+                                 'created_at': created.isoformat()}, scan_id=self._decision_scan.scan_id,
+                                pair=signal.pair, timeframe=signal.timeframe, block_reason=reason,
+                                closed_bar_at=closed, expires_at=expiry,
+                                spread_price=spread * pip_size, slippage_price=slippage * pip_size,
+                                model_metadata=metadata)
+            return {'record_id': row['id'], 'status': row['status']}
+        except (ValueError, OSError, TypeError, AttributeError, KeyError, BufferError) as exc:
+            logger.warning(f'Shadow observation unavailable ({type(exc).__name__}); live policy unchanged')
+            return {'status': 'unavailable'}
+
+    async def _settle_shadow_outcomes(self):
+        """Observe future broker candles only; never feeds an order or auto-tuner."""
+        try:
+            engine = self._get_shadow_engine()
+            if engine is None:
+                return
+            pending = {(r['pair'], r['timeframe']) for r in engine.snapshot()['records'] if r['status'] == 'pending'}
+            for pair, timeframe in sorted(pending):
+                try:
+                    candles = await asyncio.to_thread(data_fetcher.fetch_ohlcv, pair, timeframe, 2000)
+                    if account_scope(self.settings) != engine.scope:
+                        return
+                    if not broker_frame_matches(candles, self.settings):
+                        candles = pd.DataFrame()
+                    engine.settle(pair, timeframe, candles, as_of=datetime.now(timezone.utc))
+                except (ValueError, OSError, TypeError) as exc:
+                    logger.warning(f'Shadow settlement unavailable for {pair}/{timeframe}: {type(exc).__name__}')
+        except (ValueError, OSError, TypeError) as exc:
+            logger.warning(f'Shadow evidence unavailable: {type(exc).__name__}; no history reset')
 
     def _reject_signal(self, signal, reason):
         self._last_gate_reason = reason
-        self._record_decision(signal.pair, signal.timeframe, "rejected", reason)
+        shadow = self._record_rejected_shadow(signal, reason)
+        self._record_decision(signal.pair, signal.timeframe, "rejected", reason, shadow=shadow)
         return False
 
     async def _monitoring_loop(self):
@@ -1556,11 +1653,13 @@ class MarketMonitor:
                 pair,
                 timeframe,
             )
+            getter = getattr(signal_generator, "get_generation_diagnostic", None)
+            diagnostic = getter(pair, timeframe) if callable(getter) else {}
             if signal is None:
-                getter = getattr(signal_generator, "get_generation_diagnostic", None)
-                diagnostic = getter(pair, timeframe) if callable(getter) else {}
                 self._record_decision(pair, timeframe, "rejected", diagnostic.get("reason", "generation_no_signal"),
                                       generation=diagnostic)
+            else:
+                self._record_decision(pair, timeframe, 'pending', 'candidate_generated', generation=diagnostic)
             return signal
         except Exception as e:
             self._record_decision(pair, timeframe, "error", "generation_exception")
@@ -1726,7 +1825,8 @@ class MarketMonitor:
             self._record_decision(signal.pair, signal.timeframe,
                                   "executed" if traded else "execution_failed",
                                   "broker_accepted" if traded else str(trade_result.get('reason') or "execution_unavailable"),
-                                  ticket=trade_ticket)
+                                  ticket=trade_ticket,
+                                  shadow=None if traded else self._record_rejected_shadow(signal, str(trade_result.get('reason') or 'execution_unavailable')))
 
             # Now send Telegram AFTER MT5 execution (with actual trade data)
             sent = await send_signal_notification(signal, traded=traded, skip_reason=skip_reason)
@@ -2142,6 +2242,12 @@ class MarketMonitor:
         return result
 
     def _schedule_learning_jobs(self):
+        self.scheduler.add_job(
+            self._settle_shadow_outcomes,
+            IntervalTrigger(minutes=5, start_date=datetime.now() + timedelta(minutes=1)),
+            id='shadow_outcomes', name='Hypothetical Rejected-Signal Outcomes',
+            replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=600,
+        )
         self.scheduler.add_job(
             self._run_postmortem,
             IntervalTrigger(minutes=30, start_date=datetime.now() + timedelta(minutes=2)),
