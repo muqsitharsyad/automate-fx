@@ -41,6 +41,8 @@ REMOTE_SYNC_FILES = [
     "app/ai_supervisor.py",
     "app/auto_tuner.py",
     "app/monitor/decisions.py",
+    "app/monitor/shadow.py",
+    "app/monitor/opportunities.py",
     "app/monitor/live_performance.py",
     "app/monitor/time_tracker.py",
     "app/monitor/signal_postmortem.py",
