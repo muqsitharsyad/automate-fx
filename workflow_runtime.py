@@ -4,6 +4,20 @@ import os
 from pathlib import Path
 import tempfile
 import zipfile
+from datetime import datetime, timedelta, timezone
+
+
+def recent_cloud_release(data_dir, *, now=None):
+    """Rejected candidates still constitute a completed training attempt, not a retry trigger."""
+    try:
+        value = (Path(data_dir) / 'cloud_model_version.txt').read_text().strip().split(':', 1)[1]
+        published = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if published.tzinfo is None:
+            return False
+        age = (now or datetime.now(timezone.utc)) - published
+        return timedelta(0) <= age < timedelta(hours=6)
+    except (OSError, IndexError, ValueError, TypeError):
+        return False
 
 
 class WorkflowBusy(RuntimeError):
