@@ -1379,10 +1379,13 @@ class MarketMonitor:
                 outdated_count = len(outdated)
                 training_count = len(training_models)
                 total_required = len(TRADING_PAIRS) * len(SIGNAL_TIMEFRAMES)
+                from workflow_runtime import recent_cloud_release
+                recovery_deferred = recent_cloud_release(DATA_DIR)
                 if (
                     outdated_count >= total_required
                     and getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True)
                     and not self._cloud_training_in_progress
+                    and not recovery_deferred
                 ):
                     logger.warning(
                         f"All {outdated_count} required models are outdated; "
@@ -1393,7 +1396,9 @@ class MarketMonitor:
                 if training_count > 0:
                     logger.info(f"⏳ {training_count} models training, {outdated_count} outdated - generating signals for valid models only")
                 elif outdated_count > 0:
-                    recovery = "cloud recovery triggered" if outdated_count >= total_required else f"retrain check runs every {retrain_check_hours}h"
+                    recovery = ("recent release; duplicate recovery deferred" if recovery_deferred else
+                                "cloud recovery triggered" if outdated_count >= total_required else
+                                f"retrain check runs every {retrain_check_hours}h")
                     logger.warning(f"⚠️ {outdated_count} models outdated - generating signals for valid models only ({recovery})")
 
             # Collect signals for valid models only (skip outdated and training models)
@@ -1987,6 +1992,9 @@ class MarketMonitor:
         """Trigger cloud training in the background."""
         if self._cloud_training_in_progress:
             return {"started": False, "message": "Cloud training already in progress"}
+        from workflow_runtime import recent_cloud_release
+        if recent_cloud_release(DATA_DIR):
+            return {"started": False, "message": "Recent cloud release; six-hour duplicate-training cooldown"}
         asyncio.create_task(self._cloud_training_task())
         return {"started": True, "message": "Cloud training started"}
 
@@ -1996,6 +2004,11 @@ class MarketMonitor:
             return
         if self._cloud_training_in_progress:
             logger.info("Cloud training already in progress; skipping duplicate run")
+            return
+        from workflow_runtime import recent_cloud_release
+        if recent_cloud_release(DATA_DIR):
+            logger.info("Recent completed cloud release; deferring duplicate training for six hours, "
+                        "including rejected models. Existing quality/freshness gates stay enforced.")
             return
         self._cloud_training_in_progress = True
         logger.info("Starting scheduled cloud training pipeline...")
