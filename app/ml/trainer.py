@@ -1470,6 +1470,13 @@ class EnsembleTrainer:
         filtered_by_mtf = 0
         filtered_by_rsi = 0
         filtered_by_bb = 0
+        # Reached is not evaluated: disabled/missing indicators stay explicit.
+        funnel_stages = {name: {'reached': 0, 'evaluated': 0}
+                         for name in ('adx', 'trend', 'mtf', 'rsi', 'bb')}
+        simulation_errors = 0
+        adx_fallback_evaluations = 0
+        cost_applied_trades = 0
+        cost_total_r = 0.0
         
         # ========== FETCH MTF DATA FOR CONFLUENCE CHECK ==========
         mtf_frames = {'H1': None, 'H4': None, 'D1': None}
@@ -1499,16 +1506,21 @@ class EnsembleTrainer:
                     pos = df.index.get_loc(idx)
                     
                     # ========== FILTER: ADX TRENDING CHECK ==========
+                    funnel_stages['adx']['reached'] += 1
                     # Skip if market not trending (timeframe-specific threshold)
                     # Aligned with generator.py: H1=10, H4=12, D1=8 (relaxed for productivity)
                     if only_trade_trending:
                         adx_val = df['adx'].iloc[pos] if 'adx' in df.columns else 25
                         adx_threshold = {'H1': 10, 'H4': 12, 'D1': 8}.get(timeframe, 12)
+                        if not pd.isna(adx_val):
+                            funnel_stages['adx']['evaluated'] += 1
+                            adx_fallback_evaluations += int('adx' not in df.columns)
                         if not pd.isna(adx_val) and adx_val < adx_threshold:
                             filtered_by_adx += 1
                             continue  # Skip this trade
                     
                     # ========== FILTER: TREND ALIGNMENT CHECK ==========
+                    funnel_stages['trend']['reached'] += 1
                     # Skip if prediction against major trend (MUST MATCH generator.py logic exactly)
                     if require_trend_alignment:
                         # Check EMA alignment (same as generator.py)
@@ -1519,6 +1531,7 @@ class EnsembleTrainer:
                             close = df['close'].iloc[pos]
                             
                             if not pd.isna(ema21) and not pd.isna(ema50):
+                                funnel_stages['trend']['evaluated'] += 1
                                 # Determine major trend (same logic as generator.py)
                                 major_trend = 'neutral'
                                 
@@ -1566,6 +1579,7 @@ class EnsembleTrainer:
                                         continue
                     
                     # ========== FILTER: MTF CONFLUENCE CHECK ==========
+                    funnel_stages['mtf']['reached'] += 1
                     # Skip if higher timeframes don't agree with signal direction
                     if enable_mtf_confluence:
                         # Map prediction to direction: 2 (BUY) -> 1, 0 (SELL) -> -1
@@ -1578,14 +1592,17 @@ class EnsembleTrainer:
                             df_h4, df_d1, timestamp, direction, mtf_min_agreement,
                             current_tf=timeframe, df_h1=df_h1
                         )
+                        funnel_stages['mtf']['evaluated'] += 1
                         if not mtf_ok:
                             filtered_by_mtf += 1
                             continue
                     
                     # ========== FILTER: RSI EXTREME (matching generator.py: 78/22) ==========
+                    funnel_stages['rsi']['reached'] += 1
                     if not disable_filters and 'rsi14' in df.columns:
                         rsi_val = df['rsi14'].iloc[pos]
                         if not pd.isna(rsi_val):
+                            funnel_stages['rsi']['evaluated'] += 1
                             if pred == 2 and rsi_val > 78:  # LONG at overbought
                                 filtered_by_rsi += 1
                                 continue
@@ -1594,6 +1611,7 @@ class EnsembleTrainer:
                                 continue
                     
                     # ========== FILTER: BOLLINGER BAND EXTREME (matching generator.py) ==========
+                    funnel_stages['bb']['reached'] += 1
                     # Disabled for D1: daily candles often sit at BB edges in trending markets
                     if not disable_filters and timeframe != 'D1' and 'bb_upper' in df.columns and 'bb_lower' in df.columns:
                         close_val = df['close'].iloc[pos]
@@ -1602,6 +1620,7 @@ class EnsembleTrainer:
                         if not pd.isna(bb_upper) and not pd.isna(bb_lower):
                             bb_range = bb_upper - bb_lower
                             if bb_range > 0:
+                                funnel_stages['bb']['evaluated'] += 1
                                 bb_pos = (close_val - bb_lower) / bb_range
                                 if pred == 2 and bb_pos > 0.95:  # LONG at upper BB
                                     filtered_by_bb += 1
@@ -1771,6 +1790,8 @@ class EnsembleTrainer:
                     cost_price = cost_pips_total * pip_val
                     cost_r = (cost_price / risk) if risk > 0 else 0.0
                     trade_pnl_r -= cost_r
+                    cost_applied_trades += 1
+                    cost_total_r += cost_r
 
                     # Integer Bernoulli counts AFTER costs, including expiry.
                     realistic_wins += int(trade_pnl_r > 0)
@@ -1785,6 +1806,7 @@ class EnsembleTrainer:
                         
                 except Exception as e:
                     logger.debug(f"Backtest simulation error at {idx}: {e}")
+                    simulation_errors += 1
                     continue
             
             # Calculate realistic metrics
@@ -2032,7 +2054,36 @@ class EnsembleTrainer:
                 }
         
         # Store results
+        first_blockers = {
+            'non_directional': int((~is_buy_or_sell).sum()),
+            'confidence_min': int((is_buy_or_sell & ~is_high_confidence).sum()),
+            'confidence_max': filtered_by_confidence_cap,
+            'adx': filtered_by_adx, 'trend': filtered_by_trend,
+            'mtf': filtered_by_mtf, 'rsi': filtered_by_rsi, 'bb': filtered_by_bb,
+            'simulation_error': simulation_errors,
+        }
+        for name, stage in funnel_stages.items():
+            stage['rejected'] = first_blockers[name]
+            stage['passed'] = stage['evaluated'] - stage['rejected']
+            stage['not_evaluated'] = stage['reached'] - stage['evaluated']
+        evaluation_funnel = {
+            'schema_version': 1,
+            'scope': 'recorded_frozen_model_replay',
+            'prediction_rows': len(preds),
+            'directional_rows': int(is_buy_or_sell.sum()),
+            'confidence_eligible_rows': total_signals,
+            'completed_trades': executed_trade_count,
+            'first_blocker_counts': first_blockers,
+            'first_blocker_definition': 'first rejecting replay gate per prediction; exceptions are simulation_error',
+            'stages': funnel_stages,
+            'adx_fallback_evaluations': adx_fallback_evaluations,
+            'not_evaluated_definition': 'reached but disabled, unavailable, or evaluation did not complete; never counted as passed',
+            'cost': {'is_gate': False, 'applied_trades': cost_applied_trades,
+                     'total_r': _sanitize_float(float(cost_total_r)) if cost_applied_trades else None},
+            'unmatched_live_gates': trading_simulation['unmatched_live_gates'],
+        }
         self.backtest_results = {
+            'evaluation_funnel': evaluation_funnel,
             'evaluation_scope': 'untouched_holdout' if evaluation_verified else 'in_sample',
             'evaluation_verified': bool(evaluation_verified),
             'evaluation_first_bar': X_test.index[0].isoformat() if len(X_test) and hasattr(X_test.index[0], 'isoformat') else None,
