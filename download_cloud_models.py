@@ -111,6 +111,9 @@ def _score_artifact_metadata(artifact: dict) -> dict:
         "evaluation_last_bar": bt.get("evaluation_last_bar"),
         "test_samples": bt.get("test_samples"),
         "evaluation_protocol": bt.get("evaluation_protocol"),
+        # Rejected cloud artifacts are deleted after scoring; retain observed
+        # gate counts in the promotion journal rather than reconstructing them.
+        "evaluation_funnel": bt.get("evaluation_funnel"),
         "simulation_protocol": {key: sim[key] for key in (
             "timeframe", "strategy_mode", "sl_tp_source", "max_hold_bars",
             "spread_pips", "slippage_pips", "min_confidence_used", "max_confidence_used",
