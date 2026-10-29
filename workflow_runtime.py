@@ -8,16 +8,118 @@ from datetime import datetime, timedelta, timezone
 
 
 def recent_cloud_release(data_dir, *, now=None):
-    """Rejected candidates still constitute a completed training attempt, not a retry trigger."""
+    """Bound duplicate training by completion, never treat it as model freshness.
+
+    A completed fit with a failed download needs publication recovery, not another
+    immediate fit. Export-only and upload-only completions do not qualify.
+    """
+    import json
+    timestamps = []
     try:
-        value = (Path(data_dir) / 'cloud_model_version.txt').read_text().strip().split(':', 1)[1]
-        published = datetime.fromisoformat(value.replace('Z', '+00:00'))
-        if published.tzinfo is None:
-            return False
-        age = (now or datetime.now(timezone.utc)) - published
-        return timedelta(0) <= age < timedelta(hours=6)
-    except (OSError, IndexError, ValueError, TypeError):
+        status = json.loads((Path(data_dir) / 'cloud_training_status.json').read_text(encoding='utf-8'))
+        if isinstance(status, dict) and status.get('training_completed') is True:
+            timestamps.append(status.get('updated_at'))
+    except (OSError, ValueError):
+        pass
+    try:
+        timestamps.append((Path(data_dir) / 'cloud_model_version.txt').read_text().strip().split(':', 1)[1])
+    except (OSError, IndexError):
+        pass
+    for value in timestamps:
+        try:
+            published = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if published.tzinfo is None:
+                continue
+            age = (now or datetime.now(timezone.utc)) - published
+            if timedelta(0) <= age < timedelta(hours=6):
+                return True
+        except (ValueError, TypeError, AttributeError):
+            continue
+    return False
+
+
+def cloud_release_receipt(data_dir):
+    """Read exact terminal publication evidence, never infer legacy counts."""
+    import json
+    try:
+        root = Path(data_dir)
+        receipt = json.loads((root / 'cloud_model_receipt.json').read_text(encoding='utf-8'))
+        version = (root / 'cloud_model_version.txt').read_text(encoding='utf-8').strip()
+        completed = datetime.fromisoformat(receipt['processed_at'].replace('Z', '+00:00'))
+        if (receipt.get('state') == 'processed' and version
+                and receipt.get('release') == version
+                and completed.tzinfo is not None and completed <= datetime.now(timezone.utc)
+                and all(type(receipt.get(k)) is int and receipt[k] >= 0
+                        for k in ('promoted', 'rejected'))
+                and receipt['promoted'] + receipt['rejected'] > 0):
+            return receipt
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return None
+
+
+def rejected_cloud_cohort(data_dir):
+    """A processed rejection is a quality outcome, not a failed training job.
+
+    Only suppress opportunistic age-triggered recovery. Scheduled and explicit
+    training retain their normal dispatch path and six-hour concurrency guard.
+    Require the exact installed release marker so unrelated history cannot defer
+    recovery of a newer failed or missing publication.
+    """
+    receipt = cloud_release_receipt(data_dir)
+    if receipt is not None:
+        return receipt['rejected'] > 0
+    import json
+    try:
+        status = json.loads((Path(data_dir) / 'cloud_training_status.json').read_text(encoding='utf-8'))
+        outcome = status.get('model_download') or {}
+        version = (Path(data_dir) / 'cloud_model_version.txt').read_text(encoding='utf-8').strip()
+        completed = datetime.fromisoformat(status['updated_at'].replace('Z', '+00:00'))
+        rejected = outcome.get('rejected')
+        return bool(
+            status.get('state') == 'completed'
+            and status.get('training_completed') is True
+            and completed.tzinfo is not None
+            and completed <= datetime.now(timezone.utc)
+            and outcome.get('state') == 'processed'
+            and version and outcome.get('release') == version
+            and type(rejected) is int and rejected > 0
+        )
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
+
+
+def cloud_completion_message(data_dir, started_at):
+    """Do not reuse a previous attempt's terminal status for a new subprocess."""
+    import json
+    fallback = ("*Cloud Pipeline Exited*\n\n"
+                "Process exited successfully, but current training/publication evidence is not verified. "
+                "Trading readiness is not verified; all active-model gates remain enforced.")
+    try:
+        status = json.loads((Path(data_dir) / 'cloud_training_status.json').read_text(encoding='utf-8'))
+        completed_at = datetime.fromisoformat(status['updated_at'].replace('Z', '+00:00'))
+        if not (started_at <= completed_at <= datetime.now(timezone.utc)):
+            return fallback
+        if status.get('state') != 'completed' or status.get('training_completed') is not True:
+            return fallback
+        outcome = status.get('model_download') or {}
+        if outcome.get('state') not in ('processed', 'unchanged'):
+            return fallback
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return fallback
+    counts = outcome
+    detail = ''
+    if outcome['state'] == 'unchanged':
+        counts = outcome.get('cohort') or {}
+        if counts.get('release') != outcome.get('release'):
+            counts = {}
+        detail = 'Release already processed; no new installation this attempt.\n'
+    return ("*Cloud Training Completed*\n\n"
+            f"Release: {outcome.get('release') or 'unknown'}\n"
+            f"Promoted: {counts.get('promoted', 'unknown')}; rejected: {counts.get('rejected', 'unknown')}\n"
+            f"{detail}"
+            "Training and publication processing completed. Trading readiness is not verified; "
+            "rejected replacements retain the incumbent and all freshness/quality gates remain active.")
 
 
 class WorkflowBusy(RuntimeError):
