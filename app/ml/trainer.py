@@ -6,13 +6,33 @@ import hashlib
 import pandas as pd
 import numpy as np
 from typing import Dict, Any, Tuple, Optional, List
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import joblib
 import threading
 import atexit
 import warnings
 from loguru import logger
+
+
+def replay_confidence_bounds(settings, timeframe: str) -> tuple[float, float]:
+    """Static generator + monitor admission; excludes history-dependent overlays."""
+    base = float(getattr(settings, 'MIN_CONFIDENCE', 0.70))
+    minimum = max(base + 0.05, 0.65) if timeframe == 'M5' else max(base, 0.60) if timeframe == 'D1' else base
+    if getattr(settings, 'REAL_TRADING_SAFETY_MODE', True):
+        # Do not call the global settings resolver here: promotion supplies the
+        # receiving account's policy, which can differ from this process's cache.
+        if getattr(settings, 'SAFETY_MODE_AUTO_SCALE', True):
+            balance = float(getattr(settings, 'ACCOUNT_SIZE', 100))
+            safety_minimum = (0.70 if balance < 500 else 0.68 if balance < 1000
+                              else 0.67 if balance < 5000 else 0.68)
+        else:
+            safety_minimum = float(getattr(settings, 'SAFETY_MIN_CONFIDENCE', 0.70))
+        minimum = max(minimum, safety_minimum)
+    maximum = float(getattr(settings, 'MAX_CONFIDENCE', 1.0))
+    if not (np.isfinite(minimum) and np.isfinite(maximum) and 0 <= minimum <= maximum <= 1):
+        raise ValueError('Invalid replay confidence bounds')
+    return minimum, maximum
 
 
 def _sanitize_float(value, default=None):
@@ -628,7 +648,7 @@ class EnsembleTrainer:
         # Store metrics for later access
         self.metrics = all_metrics
         
-        self.trained_at = datetime.now()
+        self.trained_at = datetime.now(timezone.utc)
         
         # ========== CV ACCURACY VALIDATION ==========
         # Check if model meets minimum quality threshold before saving
@@ -838,20 +858,12 @@ class EnsembleTrainer:
         )[:20])
     
     def needs_retraining(self, max_age_hours: int = 6) -> bool:
-        """Check if model needs retraining based on age"""
-        if self.trained_at is None:
-            return True
-        
-        age = datetime.now() - self.trained_at
-        return age.total_seconds() > (max_age_hours * 3600)
-    
+        """Unknown/future training clocks are never fresh."""
+        return not (0 <= self.get_model_age_hours() <= max_age_hours)
+
     def get_model_age_hours(self) -> float:
-        """Get model age in hours"""
-        if self.trained_at is None:
-            return float('inf')
-        
-        age = datetime.now() - self.trained_at
-        return age.total_seconds() / 3600
+        from .freshness import model_age_hours
+        return model_age_hours(self.trained_at)
     
     def get_metrics(self) -> Dict[str, Any]:
         """Get stored training metrics"""
@@ -1151,15 +1163,10 @@ class EnsembleTrainer:
         # Resolve confidence thresholds from settings so backtest matches the
         # live generator's per-timeframe signal gate.
         _settings_for_conf = _get_settings_local()
+        confidence_override = min_confidence is not None
+        policy_minimum, max_confidence = replay_confidence_bounds(_settings_for_conf, timeframe)
         if min_confidence is None:
-            base_conf = float(getattr(_settings_for_conf, 'MIN_CONFIDENCE', 0.70))
-            if timeframe == 'M5':
-                min_confidence = max(base_conf + 0.05, 0.65)
-            elif timeframe == 'D1':
-                min_confidence = max(base_conf - 0.05, 0.60)
-            else:
-                min_confidence = base_conf
-        max_confidence = float(getattr(_settings_for_conf, 'MAX_CONFIDENCE', 1.0))
+            min_confidence = policy_minimum
         
         # Get timeframe-specific parameters (MUST match training!)
         n_bars, threshold = self._get_timeframe_params(timeframe)
@@ -1283,7 +1290,13 @@ class EnsembleTrainer:
         # 2. Confidence >= min_confidence
         # 3. Confidence <= max_confidence (same sweet-spot cap as live signals)
         
-        max_proba = proba.max(axis=1)
+        prediction_model = self.models.get('ensemble', next(iter(self.models.values())))
+        model_classes = np.asarray(getattr(prediction_model, 'classes_', np.arange(proba.shape[1])))
+        # predict() and predict_proba() need not select the same class (e.g.
+        # calibrated or sparse-class estimators). Live predict uses its class column.
+        class_columns = {label: column for column, label in enumerate(model_classes)}
+        max_proba = np.asarray([proba[row, class_columns[label]]
+                                for row, label in enumerate(preds)])
         
         # Mask for tradeable signals (BUY or SELL with high confidence)
         is_buy_or_sell = (preds == 0) | (preds == 2)  # SELL=0, BUY=2
@@ -1304,38 +1317,13 @@ class EnsembleTrainer:
         # Trading metrics
         total_signals = int(tradeable_mask.sum())
         
-        # ========== REALISTIC SL/TP SIMULATION ==========
-        # This simulates what actually happens: does price hit TP before SL within max hold time?
-        max_hold_bars = {
-            'M15': 16,   # 4 hours
-            'M30': 8,    # 4 hours
-            'H1': 24,    # 24 hours
-            'H4': 18,    # 72 hours (3 days)
-            'D1': 5,     # 5 days
-        }.get(timeframe, 10)
-        
-        # Get strategy-aware ATR and RR settings (matching generator.py)
-        settings = get_settings()
-        tp_strategy = getattr(settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
-        account_size = settings.ACCOUNT_SIZE
-        
-        # Determine strategy mode
-        if tp_strategy == 'AUTO':
-            aggressive_threshold = getattr(settings, 'AGGRESSIVE_THRESHOLD', 500)
-            pro_trader_threshold = getattr(settings, 'PRO_TRADER_THRESHOLD', 1000)
-            if account_size < aggressive_threshold:
-                strategy_mode = 'AGGRESSIVE'
-            elif account_size >= pro_trader_threshold:
-                strategy_mode = 'PRO_TRADER'
-            else:
-                strategy_mode = 'HYBRID'
-        elif tp_strategy == 'AGGRESSIVE':
-            strategy_mode = 'AGGRESSIVE'
-        elif tp_strategy == 'HYBRID':
-            strategy_mode = 'HYBRID'
-        else:
-            strategy_mode = 'PRO_TRADER'
-        
+        # Qualification is a versioned OHLC protocol, not a live-equivalence claim.
+        from .evaluation import replay_execution_contract
+        settings = _settings_for_conf
+        execution_contract = replay_execution_contract(settings, timeframe, pair)
+        max_hold_bars = execution_contract['max_hold_bars']
+        strategy_mode = execution_contract['strategy_mode']
+
         # Determine pair type for ATR multiplier adjustment (matching generator.py)
         is_gold = pair and pair.upper() == 'XAUUSD'
         is_silver = pair and pair.upper() == 'XAGUSD'
@@ -1398,22 +1386,21 @@ class EnsembleTrainer:
         # Trailing stop pips per timeframe (matching mt5_trader.py)
         trailing_pips_map = {'M15': 10, 'M30': 12, 'H1': 15, 'H4': 30, 'D1': 50}
         base_trailing_pips = trailing_pips_map.get(timeframe, 15)
-        if timeframe == "D1":
-            tp1_lock_r = float(getattr(settings, 'MT5_TP1_LOCK_R_D1', 0.5))
-        elif timeframe == "H4":
-            tp1_lock_r = float(getattr(settings, 'MT5_TP1_LOCK_R_H4', 0.4))
-        else:
-            tp1_lock_r = float(getattr(settings, 'MT5_TP1_LOCK_R_H1', 0.3))
-        trail_phase1_r = float(getattr(settings, 'MT5_TRAIL_PHASE1_R', 0.2))
-        trail_phase2_r = float(getattr(settings, 'MT5_TRAIL_PHASE2_R', 0.5))
-        trail_phase3_r = float(getattr(settings, 'MT5_TRAIL_PHASE3_R', 0.3))
+        tp1_lock_r = execution_contract['tp1_lock_r']
+        trail_phase1_r = execution_contract['trail_phase1_r']
+        trail_phase2_r = execution_contract['trail_phase2_r']
+        trail_phase3_r = execution_contract['trail_phase3_r']
         
         live_sl_tp_calculator = None
         SignalSide = None
         try:
+            from copy import copy
             from ..signals.generator import SignalSide as _SignalSide, signal_generator
             SignalSide = _SignalSide
-            live_sl_tp_calculator = signal_generator._calculate_sl_tp
+            # Isolate calculator configuration without mutating the live singleton.
+            replay_generator = copy(signal_generator)
+            replay_generator.settings = settings
+            live_sl_tp_calculator = replay_generator._calculate_sl_tp
         except Exception as exc:
             logger.warning(f"Backtest: failed to load live SL/TP calculator, using fallback logic: {exc}")
 
@@ -1433,13 +1420,8 @@ class EnsembleTrainer:
         # Cost model (spread + slippage). Used to subtract a realistic broker
         # cost in R-multiples from each trade's PnL so backtest reflects net
         # results after costs (not just raw price action).
-        if pair and 'JPY' in pair.upper():
-            spread_pips = float(getattr(settings, 'BACKTEST_SPREAD_PIPS_JPY', 1.8))
-        elif pair and pair.upper() == 'XAUUSD':
-            spread_pips = float(getattr(settings, 'BACKTEST_SPREAD_PIPS_GOLD', 3.5))
-        else:
-            spread_pips = float(getattr(settings, 'BACKTEST_SPREAD_PIPS_DEFAULT', 1.5))
-        slippage_pips = float(getattr(settings, 'BACKTEST_SLIPPAGE_PIPS', 0.5))
+        spread_pips = execution_contract['spread_pips']
+        slippage_pips = execution_contract['slippage_pips']
         # Round-trip cost in price units = spread (paid once at exit) + 2x slippage (entry+exit)
         # Pip value computed below per-trade; cost_in_R derived per trade from risk size
         cost_pips_total = spread_pips + 2.0 * slippage_pips
@@ -1470,10 +1452,12 @@ class EnsembleTrainer:
         filtered_by_mtf = 0
         filtered_by_rsi = 0
         filtered_by_bb = 0
+        filtered_by_volatility = filtered_by_market_admission = 0
+        atr_mean50 = df['atr14'].rolling(50).mean() if 'atr14' in df else None
         # Reached is not evaluated: disabled/missing indicators stay explicit.
         funnel_stages = {name: {'reached': 0, 'evaluated': 0}
-                         for name in ('adx', 'trend', 'mtf', 'rsi', 'bb')}
-        simulation_errors = 0
+                         for name in ('adx', 'trend', 'volatility', 'mtf', 'rsi', 'bb', 'market_admission')}
+        simulation_errors = incomplete_horizon = 0
         adx_fallback_evaluations = 0
         cost_applied_trades = 0
         cost_total_r = 0.0
@@ -1511,7 +1495,8 @@ class EnsembleTrainer:
                     # Aligned with generator.py: H1=10, H4=12, D1=8 (relaxed for productivity)
                     if only_trade_trending:
                         adx_val = df['adx'].iloc[pos] if 'adx' in df.columns else 25
-                        adx_threshold = {'H1': 10, 'H4': 12, 'D1': 8}.get(timeframe, 12)
+                        adx_threshold = {'M5': 12, 'M15': 11, 'M30': 11,
+                                         'H1': 10, 'H4': 12, 'D1': 8}.get(timeframe, 10)
                         if not pd.isna(adx_val):
                             funnel_stages['adx']['evaluated'] += 1
                             adx_fallback_evaluations += int('adx' not in df.columns)
@@ -1578,6 +1563,18 @@ class EnsembleTrainer:
                                         filtered_by_trend += 1
                                         continue
                     
+                    # Same causal ATR ratio and instrument caps as generate_signal.
+                    funnel_stages['volatility']['reached'] += 1
+                    if not disable_filters and atr_mean50 is not None:
+                        atr_average = atr_mean50.iloc[pos]
+                        current_atr = df['atr14'].iloc[pos]
+                        if pd.notna(current_atr) and pd.notna(atr_average) and atr_average > 0:
+                            funnel_stages['volatility']['evaluated'] += 1
+                            volatile = pair and any(token in pair.upper() for token in ('XAU', 'XAG', 'JPY'))
+                            if current_atr / atr_average > (1.8 if volatile else 2.0):
+                                filtered_by_volatility += 1
+                                continue
+
                     # ========== FILTER: MTF CONFLUENCE CHECK ==========
                     funnel_stages['mtf']['reached'] += 1
                     # Skip if higher timeframes don't agree with signal direction
@@ -1629,6 +1626,24 @@ class EnsembleTrainer:
                                     filtered_by_bb += 1
                                     continue
                     
+                    funnel_stages['market_admission']['reached'] += 1
+                    if not disable_filters and live_sl_tp_calculator:
+                        causal_indicators = {key: value.iloc[:pos + 1] for key, value in indicators_dict.items()
+                                             if isinstance(value, pd.Series) and len(value) == len(df)}
+                        health = replay_generator._compute_market_health(df_original.iloc[:pos + 1], causal_indicators)
+                        params = replay_generator._get_timeframe_params(timeframe)
+                        admission_adx = df['adx'].iloc[pos] if 'adx' in df else 25
+                        funnel_stages['market_admission']['evaluated'] += 1
+                        if replay_generator._market_admission_wait(admission_adx, health.score, timeframe, params):
+                            filtered_by_market_admission += 1
+                            continue
+
+                    # Require the whole horizon before observing any outcomes:
+                    # admitting early exits alone would bias the boundary sample.
+                    if pos + max_hold_bars >= len(df):
+                        incomplete_horizon += 1
+                        continue
+
                     # Entry price - use NEXT BAR OPEN to mimic real execution
                     # (signal generated at close of bar `pos`, order fills at open of bar pos+1)
                     if use_next_bar and (pos + 1) < len(df):
@@ -1756,7 +1771,7 @@ class EnsembleTrainer:
                                 break
                         
                         # Apply R-based trailing after breakeven (matching mt5_trader.py)
-                        if breakeven_set:
+                        if breakeven_set and bool(getattr(settings, 'MT5_TRAILING_STOP', True)):
                             trail_r = trail_phase3_r if tp2_hit else trail_phase2_r if tp1_hit else trail_phase1_r
                             trailing_distance = trail_r * risk
                             if is_buy:
@@ -2013,6 +2028,7 @@ class EnsembleTrainer:
             'directional_signal_count': total_signals,
             'realistic_win_rate_definition': 'net_positive_completed_trades / executed_trades',
             'economic_win_rate': trading_simulation['realistic_win_rate'],
+            'filtered_by_volatility': filtered_by_volatility,
             'breakeven_trades': sum(t['pnl_r'] == 0 for t in trade_log),
             'outcome_definitions': {
                 'tp_hits': 'terminal TP3 exit only',
@@ -2021,9 +2037,13 @@ class EnsembleTrainer:
                 'realistic_wins': 'integer completed trades with net PnL > 0 after costs',
                 'realistic_losses': 'integer completed trades with net PnL < 0 after costs',
             },
-            'unmatched_live_gates': ['market_health', 'session_news_spread',
+            'unmatched_live_gates': ['session_news_spread',
                 'portfolio_exposure_and_execution_limits', 'live_confidence_adjustments',
-                'tick_path_and_fill_execution'] + (['quality_filters_disabled'] if disable_filters else []),
+                'tick_path_and_fill_execution', 'volume_dependent_partial_exits',
+                'early_breakeven_and_broker_stop_constraints', 'wall_clock_and_weekend_exits',
+                'dynamic_safety_and_post_target_confidence']
+                + (['quality_filters_disabled'] if disable_filters else [])
+                + (['explicit_confidence_override'] if confidence_override else []),
             'mtf_vote_pool': ['H1', 'H4', 'D1'],
             'mtf_history_available': [tf for tf, data in mtf_frames.items() if data is not None],
             'mtf_min_agreement': mtf_min_agreement,
@@ -2059,8 +2079,11 @@ class EnsembleTrainer:
             'confidence_min': int((is_buy_or_sell & ~is_high_confidence).sum()),
             'confidence_max': filtered_by_confidence_cap,
             'adx': filtered_by_adx, 'trend': filtered_by_trend,
+            'volatility': filtered_by_volatility,
             'mtf': filtered_by_mtf, 'rsi': filtered_by_rsi, 'bb': filtered_by_bb,
+            'market_admission': filtered_by_market_admission,
             'simulation_error': simulation_errors,
+            'incomplete_horizon': incomplete_horizon,
         }
         for name, stage in funnel_stages.items():
             stage['rejected'] = first_blockers[name]
@@ -2089,7 +2112,25 @@ class EnsembleTrainer:
             'evaluation_first_bar': X_test.index[0].isoformat() if len(X_test) and hasattr(X_test.index[0], 'isoformat') else None,
             'evaluation_last_bar': X_test.index[-1].isoformat() if len(X_test) and hasattr(X_test.index[-1], 'isoformat') else None,
             'evaluation_protocol': {
+                'execution_contract': execution_contract,
+                'qualification_eligible': not (disable_filters or confidence_override) and bool(live_sl_tp_calculator),
                 'metrics_schema_version': 2, 'label_horizon_bars': int(n_bars),
+                'signal_policy': {
+                    'version': 1,
+                    'confidence_definition': 'predicted_class_probability',
+                    'confidence_min': float(min_confidence),
+                    'confidence_max': max_confidence,
+                    'confidence_override': confidence_override,
+                    'static_monitor_floor': policy_minimum,
+                    'volatility_ratio_filter': not disable_filters,
+                    'volatility_ratio_max': 1.8 if pair and any(
+                        token in pair.upper() for token in ('XAU', 'XAG', 'JPY')) else 2.0,
+                    'trailing_enabled': bool(getattr(settings, 'MT5_TRAILING_STOP', True)),
+                    'tp1_lock_r': tp1_lock_r,
+                    'trail_r': [trail_phase1_r, trail_phase2_r, trail_phase3_r],
+                    'exit_model': 'fractional_OHLC_not_broker_volume_or_tick_replay',
+                    'max_hold_bars': max_hold_bars,
+                },
                 'quality_filters_disabled': bool(disable_filters),
                 'only_trade_trending': bool(only_trade_trending),
                 'require_trend_alignment': bool(require_trend_alignment),
@@ -2485,8 +2526,10 @@ def get_all_models_info() -> list:
                 # Get trainer info
                 trainer = get_trainer(pair, timeframe)
                 if trainer.trained_at:
-                    info['trained_at'] = trainer.trained_at.isoformat()
-                    info['age_hours'] = round(trainer.get_model_age_hours(), 1)
+                    info['trained_at'] = (trainer.trained_at.isoformat()
+                                          if isinstance(trainer.trained_at, datetime) else None)
+                    age = trainer.get_model_age_hours()
+                    info['age_hours'] = round(age, 1) if np.isfinite(age) else None
                     info['models_count'] = len([k for k in trainer.models.keys() if k != 'ensemble'])
             
             models_info.append(info)
