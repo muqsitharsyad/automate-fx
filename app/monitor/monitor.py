@@ -1336,13 +1336,11 @@ class MarketMonitor:
             from app.config import sync_account_size_from_mt5
             sync_account_size_from_mt5()
 
-            if getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True) and self._cloud_training_in_progress:
-                logger.info(
-                    "Cloud training is still running; skipping signal generation cycle "
-                    "until refreshed models are ready"
-                )
-                self._decision_scan.pause("cloud_training")
-                return
+            # Cloud candidates are isolated until promotion. A new attempt does
+            # not invalidate an active incumbent; per-model freshness, evaluation
+            # and entry gates below remain authoritative during cloud training.
+            if self._cloud_training_in_progress:
+                logger.info("Cloud candidates training; evaluating active incumbents under unchanged gates")
 
             # Update drawdown / compounding tracker with latest balance
             try:
@@ -1379,8 +1377,8 @@ class MarketMonitor:
                 outdated_count = len(outdated)
                 training_count = len(training_models)
                 total_required = len(TRADING_PAIRS) * len(SIGNAL_TIMEFRAMES)
-                from workflow_runtime import recent_cloud_release
-                recovery_deferred = recent_cloud_release(DATA_DIR)
+                from workflow_runtime import recent_cloud_release, rejected_cloud_cohort
+                recovery_deferred = recent_cloud_release(DATA_DIR) or rejected_cloud_cohort(DATA_DIR)
                 if (
                     outdated_count >= total_required
                     and getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True)
@@ -1396,7 +1394,7 @@ class MarketMonitor:
                 if training_count > 0:
                     logger.info(f"⏳ {training_count} models training, {outdated_count} outdated - generating signals for valid models only")
                 elif outdated_count > 0:
-                    recovery = ("recent release; duplicate recovery deferred" if recovery_deferred else
+                    recovery = ("processed/recent release; duplicate recovery deferred to schedule" if recovery_deferred else
                                 "cloud recovery triggered" if outdated_count >= total_required else
                                 f"retrain check runs every {retrain_check_hours}h")
                     logger.warning(f"⚠️ {outdated_count} models outdated - generating signals for valid models only ({recovery})")
@@ -1902,8 +1900,8 @@ class MarketMonitor:
         logger.info("Checking for cloud-trained model updates...")
         try:
             from download_cloud_models import download_latest_models
-            downloaded = await asyncio.to_thread(download_latest_models)
-            if downloaded:
+            downloaded = await asyncio.to_thread(download_latest_models, detailed=True)
+            if downloaded.get('promoted', 0) > 0:
                 from ..ml.trainer import _trainers
                 _trainers.clear()
                 logger.info("Cloud models updated; in-memory model cache cleared")
@@ -1918,6 +1916,11 @@ class MarketMonitor:
             await self._download_cloud_models_task()
             outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
             if outdated and not self._cloud_training_in_progress:
+                from workflow_runtime import rejected_cloud_cohort
+                if rejected_cloud_cohort(DATA_DIR):
+                    logger.warning("Processed cloud candidates were rejected; stale incumbents remain blocked. "
+                                   "Waiting for scheduled training, not repeating age-triggered recovery.")
+                    return
                 version_file = DATA_DIR / 'cloud_model_version.txt'
                 if version_file.exists():
                     try:
@@ -1969,7 +1972,9 @@ class MarketMonitor:
         version_file = DATA_DIR / "cloud_model_version.txt"
         model_version = version_file.read_text(encoding="utf-8").strip() if version_file.exists() else None
 
+        from .model_lifecycle import lifecycle_snapshot
         return {
+            "lifecycle": lifecycle_snapshot(DATA_DIR, status, self.settings.RETRAIN_INTERVAL_HOURS),
             "enabled": bool(getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True)),
             "in_progress": self._cloud_training_in_progress,
             "interval_hours": int(getattr(self.settings, 'CLOUD_TRAINING_INTERVAL_HOURS', 24)),
@@ -2033,6 +2038,8 @@ class MarketMonitor:
                 "--timeout-minutes",
                 str(timeout_minutes),
             ]
+            from datetime import timezone
+            attempt_started_at = datetime.now(timezone.utc)
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(Path(__file__).resolve().parents[2]),
@@ -2052,16 +2059,18 @@ class MarketMonitor:
                         logger.info(f"[cloud-training] {text}")
 
             return_code = await process.wait()
-            if return_code == 0:
+            if return_code != 75:
+                # Publication can fail after installing a qualified subset.
+                # Reload disk on next use; this does not bypass eligibility.
                 from ..ml.trainer import _trainers
                 _trainers.clear()
-                logger.success("Scheduled cloud training completed; model cache cleared")
+            if return_code == 0:
+                from workflow_runtime import cloud_completion_message
+                completion_message = cloud_completion_message(DATA_DIR, attempt_started_at)
+                logger.info(completion_message)
                 if telegram_notifier._connected:
                     try:
-                        await telegram_notifier.send_message(
-                            "*Cloud Training Completed*\n\n"
-                            "Models were checked/downloaded and the in-memory model cache was cleared."
-                        )
+                        await telegram_notifier.send_message(completion_message)
                     except Exception:
                         pass
             elif return_code == 75:
