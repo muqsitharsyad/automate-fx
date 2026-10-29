@@ -35,6 +35,9 @@ REMOTE_SYNC_FILES = [
     "app/config.py",
     "app/data/fetcher.py",
     "app/ml/trainer.py",
+    "app/ml/evaluation.py",
+    "app/ml/freshness.py",
+    "app/monitor/model_lifecycle.py",
     "app/ml/features.py",
     "app/trade_evidence.py",
     "app/trading/mt5_trader.py",
@@ -342,11 +345,20 @@ def main():
 
     try:
         with WorkflowLock(ROOT_DIR / "data" / "cloud_training.lock"):
+            from workflow_runtime import recent_cloud_release
+            if not args.no_upload and not args.no_dispatch and recent_cloud_release(ROOT_DIR / 'data'):
+                logger.info("Recent completed training; duplicate dispatch deferred without exporting or pausing trading")
+                raise SystemExit(75)
             try:
                 return run_workflow(args)
             except SystemExit as exc:
                 if exc.code:
-                    write_status("failed", str(exc) or "Cloud training exited with an error")
+                    try:
+                        terminal_status = json.loads(STATUS_FILE.read_text(encoding='utf-8'))
+                    except (OSError, ValueError):
+                        terminal_status = {}
+                    if terminal_status.get('state') != 'failed':
+                        write_status("failed", str(exc) or "Cloud training exited with an error")
                 raise
             except Exception as exc:
                 write_status("failed", f"Unhandled cloud training error: {exc}")
@@ -403,10 +415,16 @@ def run_workflow(args):
             if args.download_models:
                 write_status("downloading", "Downloading cloud-trained models", exported_files=exported)
                 from download_cloud_models import download_latest_models
-                if not download_latest_models():
-                    write_status("completed", "Cloud training succeeded; no newer local model was promoted", exported_files=exported)
-                    return
-            write_status("completed", "Cloud training completed and models downloaded", exported_files=exported)
+                outcome = download_latest_models(detailed=True)
+                if outcome['state'] == 'failed':
+                    write_status("failed", "Training completed but model download/publication failed; readiness not verified",
+                                 exported_files=exported, training_completed=True, model_download=outcome)
+                    raise SystemExit(1)
+                write_status("completed", "Training completed; promotion processed, trading readiness not verified",
+                             exported_files=exported, training_completed=True, model_download=outcome)
+                return
+            write_status("completed", "Cloud training completed; models were not downloaded",
+                         exported_files=exported, training_completed=True)
     else:
         write_status("completed", "Data uploaded without dispatching workflow", exported_files=exported)
 
