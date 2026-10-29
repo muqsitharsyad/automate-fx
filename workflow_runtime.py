@@ -179,3 +179,25 @@ def atomic_zip_directory(source_dir: Path, zip_path: Path) -> Path:
     finally:
         temporary.unlink(missing_ok=True)
     return zip_path
+
+
+def atomic_write_manifest(path: Path, manifest: dict) -> Path:
+    """Atomic write of release manifest JSON in UTF-8 without BOM.
+    
+    Ensures standard verifiers that call read_text() without utf-8-sig can parse cleanly.
+    """
+    import json
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as output:
+            json.dump(manifest, output, indent=2)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
+
