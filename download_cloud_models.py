@@ -148,6 +148,40 @@ def _append_promotion_log(record: dict) -> None:
         logger.warning(f"Failed to write model promotion log: {e}")
 
 
+def _confidence_policy_matches(candidate: dict, settings: object) -> bool:
+    """Static replay gates must match the receiver; never claim full live parity."""
+    from app.ml.trainer import replay_confidence_bounds
+    protocol = candidate.get('evaluation_protocol')
+    if (not isinstance(protocol, dict)
+            or protocol.get('qualification_eligible') is not True
+            or not isinstance(protocol.get('execution_contract'), dict)):
+        return False
+    expected_filters = {
+        'quality_filters_disabled': False,
+        'only_trade_trending': bool(getattr(settings, 'ONLY_TRADE_TRENDING', True)),
+        'require_trend_alignment': bool(getattr(settings, 'REQUIRE_TREND_ALIGNMENT', True)),
+        'enable_mtf_confluence': bool(getattr(settings, 'ENABLE_MTF_CONFLUENCE', True)),
+        'mtf_min_agreement': int(getattr(settings, 'MTF_MIN_AGREEMENT', 2)),
+        'next_bar_open': bool(getattr(settings, 'BACKTEST_USE_NEXT_BAR_OPEN', True)),
+    }
+    if any(protocol.get(key) != value for key, value in expected_filters.items()):
+        return False
+    simulation = candidate.get('simulation_protocol') or {}
+    timeframe = simulation.get('timeframe')
+    if timeframe not in {'M5', 'M15', 'M30', 'H1', 'H4', 'D1'}:
+        return False
+    from app.ml.evaluation import replay_execution_contract
+    execution = protocol['execution_contract']
+    pair = execution.get('pair')
+    if not isinstance(pair, str) or not pair:
+        return False
+    if execution != replay_execution_contract(settings, timeframe, pair):
+        return False
+    minimum, maximum = replay_confidence_bounds(settings, timeframe)
+    return (simulation.get('min_confidence_used') == minimum
+            and simulation.get('max_confidence_used') == maximum)
+
+
 def _promotion_decision(candidate: dict, existing: dict | None, settings: object) -> tuple[bool, dict]:
     """Evaluate metadata without side effects; incomparable is never a delta win."""
     comparison = "incomparable" if existing is not None else "no_incumbent"
@@ -203,6 +237,8 @@ def _promotion_decision(candidate: dict, existing: dict | None, settings: object
             elif (recent_n is None or (recent_n >= 5 and
                   (recent_wr is None or recent_wr < candidate["win_rate"] * 0.70))):
                 reason = "replay_instability"
+            elif not _confidence_policy_matches(candidate, settings):
+                reason = "evaluation_policy_mismatch"
             elif existing and existing.get("load_error"):
                 reason = "incumbent_load_error"
             elif comparable:
@@ -244,7 +280,15 @@ def _github_config() -> tuple[str, str, str]:
         settings = None
     return resolve_github_config(settings)
 
-def download_latest_models():
+def download_latest_models(*, detailed=False):
+    """Keep the legacy promoted boolean while exposing download failures explicitly."""
+    outcome = {"state": "failed", "promoted": 0, "rejected": 0,
+               "release": None, "readiness": "not_assessed"}
+    promoted = _download_latest_models(outcome)
+    return outcome if detailed else promoted
+
+
+def _download_latest_models(outcome):
     """Mengambil file model hasil training terbaru dari GitHub Release"""
     logger.info("Mengecek model terbaru dari Cloud (GitHub)...")
     github_username, github_repo, github_token = _github_config()
@@ -286,8 +330,12 @@ def download_latest_models():
 
         version_file = Path("data/cloud_model_version.txt")
         latest_version = f"{selected_asset.get('id')}:{selected_asset.get('updated_at')}"
+        outcome['release'] = latest_version
         if version_file.exists() and version_file.read_text().strip() == latest_version:
-            logger.info("Cloud model is already up to date; skipping download")
+            outcome['state'] = 'unchanged'
+            from workflow_runtime import cloud_release_receipt
+            outcome['cohort'] = cloud_release_receipt(version_file.parent)
+            logger.info("Cloud release was already processed; skipping download (not a readiness verdict)")
             return False
             
         logger.info(f"Mendownload model dari Cloud...")
@@ -320,26 +368,41 @@ def download_latest_models():
                         src = Path(root) / file
                         dst = models_dir / file
                         promote, record = _should_promote_model(src, dst)
-                        _append_promotion_log(record)
+                        record['release'] = latest_version
 
                         if promote:
                             src.replace(dst)
                             promoted_count += 1
+                            outcome['promoted'] = promoted_count
                             logger.success(f"Model diupdate: {file} (score {record['candidate']['score']}, delta {record['delta']})")
                         else:
                             rejected_count += 1
+                            outcome['rejected'] = rejected_count
                             existing_score = record["existing"]["score"] if record["existing"] else 0
                             logger.warning(
                                 f"Model ditolak: {file} reason={record['reason']} "
                                 f"comparison={record['comparison']} candidate={record['candidate']['score']} "
                                 f"existing={existing_score} delta={record['delta']}"
                             )
+                        _append_promotion_log(record)
                         
             # Bersihkan temp
             shutil.rmtree(temp_dir)
+            if promoted_count + rejected_count == 0:
+                logger.error('Cloud archive contained no model candidates; publication failed')
+                return False
             version_file.parent.mkdir(parents=True, exist_ok=True)
+            from datetime import timezone
+            receipt = {'state': 'processed', 'release': latest_version,
+                       'promoted': promoted_count, 'rejected': rejected_count,
+                       'processed_at': datetime.now(timezone.utc).isoformat()}
+            receipt_path = version_file.with_name('cloud_model_receipt.json')
+            temporary = receipt_path.with_suffix('.tmp')
+            temporary.write_text(json.dumps(receipt), encoding='utf-8')
+            temporary.replace(receipt_path)
             version_file.write_text(latest_version)
             logger.info("✅ Download model dari Cloud berhasil!")
+            outcome.update(state='processed', promoted=promoted_count, rejected=rejected_count)
             logger.info(f"Download model dari Cloud selesai: promoted={promoted_count}, rejected={rejected_count}")
             return promoted_count > 0
         else:
