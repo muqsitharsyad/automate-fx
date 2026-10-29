@@ -277,7 +277,16 @@ class SignalGenerator:
         }
         return params.get(timeframe, params['H1'])
     
-    def _compute_market_health(self, df: pd.DataFrame) -> MarketHealth:
+    @staticmethod
+    def _market_admission_wait(adx, health_score, timeframe, params):
+        """Final directional WAIT policy, including the live ADX buffer branch."""
+        if adx < params['min_adx'] and timeframe != 'D1':
+            return 'adx' if adx < params['min_adx'] - 5 else None
+        if health_score < params['min_market_health'] - 10:
+            return 'market_health'
+        return None
+
+    def _compute_market_health(self, df: pd.DataFrame, indicators=None) -> MarketHealth:
         """Compute market health score"""
         if df.empty or len(df) < 50:
             return MarketHealth(
@@ -288,7 +297,8 @@ class SignalGenerator:
                 recommendation="Insufficient data"
             )
         
-        indicators = compute_all_indicators(df)
+        if indicators is None:
+            indicators = compute_all_indicators(df)
         
         score = 50  # Base score
         
@@ -1273,6 +1283,22 @@ class SignalGenerator:
         logger.debug(f"Generating signal for {pair} {timeframe}")
         diagnostic = {'stage': 'generation', 'reason': 'generation_no_signal'}
         self.generation_diagnostics[(pair, timeframe)] = diagnostic
+
+        # API/manual/MTF generation must not bypass the scheduled scan gate.
+        if getattr(self.settings, 'BLOCK_SIGNALS_IF_OUTDATED', True):
+            active = get_trainer(pair, timeframe)
+            trained_at = getattr(active, 'trained_at', None)
+            try:
+                from ..ml.freshness import model_age_hours
+                age = model_age_hours(trained_at)
+                max_age = float(self.settings.RETRAIN_INTERVAL_HOURS)
+                fresh = bool(active.models) and 0 <= age <= max_age
+            except (AttributeError, TypeError, ValueError):
+                fresh = False
+            if not fresh:
+                diagnostic.update(stage='model_freshness', reason='model_outdated',
+                                  model_trained_at=str(trained_at) if trained_at is not None else None)
+                return None
         
         # Get timeframe-specific parameters
         tf_params = self._get_timeframe_params(timeframe)
@@ -1586,12 +1612,13 @@ class SignalGenerator:
         side = SignalSide.NONE
         signal_reason = ""
         
+        market_wait = self._market_admission_wait(adx, market_health.score, timeframe, tf_params)
         if prediction == 1 and confidence >= min_confidence:
             # Additional validation for LONG
             # ADX check - use WAIT instead of blocking for low ADX
             if adx < min_adx and timeframe != 'D1':
                 # Still allow signal but with WAIT if ADX is not too low
-                if adx >= min_adx - 5:  # Give 5 point buffer
+                if market_wait != 'adx':  # Give 5 point buffer
                     signal_reason = f"Low ADX ({adx:.1f}), proceed with caution"
                     side = SignalSide.LONG  # Still signal, but noted
                 else:
@@ -1599,7 +1626,7 @@ class SignalGenerator:
                     side = SignalSide.WAIT  # Changed from NONE to WAIT
             elif market_health.score < min_market_health:
                 # Market health as soft filter - still signal but WAIT
-                if market_health.score >= min_market_health - 10:
+                if market_wait != 'market_health':
                     signal_reason = f"ML LONG conf={confidence:.1%}, ADX={adx:.1f} (health: {market_health.score})"
                     side = SignalSide.LONG
                 else:
@@ -1612,14 +1639,14 @@ class SignalGenerator:
         elif prediction == -1 and confidence >= min_confidence:
             # Additional validation for SHORT
             if adx < min_adx and timeframe != 'D1':
-                if adx >= min_adx - 5:
+                if market_wait != 'adx':
                     signal_reason = f"Low ADX ({adx:.1f}), proceed with caution"
                     side = SignalSide.SHORT
                 else:
                     signal_reason = f"ADX too low ({adx:.1f} < {min_adx})"
                     side = SignalSide.WAIT
             elif market_health.score < min_market_health:
-                if market_health.score >= min_market_health - 10:
+                if market_wait != 'market_health':
                     signal_reason = f"ML SHORT conf={confidence:.1%}, ADX={adx:.1f} (health: {market_health.score})"
                     side = SignalSide.SHORT
                 else:
