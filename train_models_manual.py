@@ -8,6 +8,10 @@ root_dir = Path(__file__).parent.absolute()
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
+# Ensure import-time singleton settings timing before training/fetch dependencies
+from app.ml.training_policy import bootstrap_cloud_training_policy
+bootstrap_cloud_training_policy()
+
 from app.ml.trainer import retrain_all_models
 
 
@@ -20,6 +24,10 @@ def install_cloud_data_fetcher():
     csv_files = list(data_dir.glob("*.csv"))
     if not csv_files:
         return False
+
+    # Bind and verify cloud training evaluation policy against CSV dataset
+    from app.ml.training_policy import bootstrap_cloud_training_policy
+    bootstrap_cloud_training_policy(data_dir)
 
     from app.data.fetcher import DataFetcher
 

@@ -278,7 +278,7 @@ def create_features(df: pd.DataFrame, normalize: bool = True) -> pd.DataFrame:
     return features
 
 
-def _get_label_sl_tp_params(pair: str = None, timeframe: str = None) -> Dict:
+def _get_label_sl_tp_params(pair: str = None, timeframe: str = None, settings: object = None) -> Dict:
     """Get SL/TP ATR multipliers matching live trading parameters.
     
     This ensures labels are created with the SAME SL/TP logic as live signal generation,
@@ -287,8 +287,9 @@ def _get_label_sl_tp_params(pair: str = None, timeframe: str = None) -> Dict:
     Returns:
         Dict with 'atr_mult' (SL multiplier) and 'tp1_r' (TP1 as R-multiple)
     """
-    from app.config import get_settings
-    settings = get_settings()
+    if settings is None:
+        from app.config import get_settings
+        settings = get_settings()
     
     # Determine strategy mode (matching generator.py logic)
     tp_strategy = getattr(settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
@@ -351,7 +352,7 @@ def _get_label_sl_tp_params(pair: str = None, timeframe: str = None) -> Dict:
     return {'atr_mult': atr_mult, 'tp1_r': tp1_r}
 
 
-def _get_spread_cost(pair: str = None) -> float:
+def _get_spread_cost(pair: str = None, settings: object = None) -> float:
     """Get spread cost in price units for the pair.
     
     Returns spread as a price distance (not pips) so it can be directly
@@ -359,8 +360,9 @@ def _get_spread_cost(pair: str = None) -> float:
     This prevents the model from learning "profitable" trades that would
     actually lose money after spread.
     """
-    from app.config import get_settings
-    settings = get_settings()
+    if settings is None:
+        from app.config import get_settings
+        settings = get_settings()
     
     p = (pair or "").upper()
     if "XAU" in p:

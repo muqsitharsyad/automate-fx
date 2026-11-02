@@ -5,6 +5,24 @@ import pytest
 from tests.test_model_pipeline_regressions import tiny_backtest
 
 
+def test_rejected_promotion_log_retains_actual_evaluation_funnel(tiny_backtest, tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import download_cloud_models as promotion
+    trainer, frame = tiny_backtest
+    trainer.models['rf'].predict = lambda x: np.ones(len(x), dtype=int)
+    result = trainer.backtest(frame, min_confidence=.7, disable_filters=True)
+    candidate = promotion._score_artifact_metadata({'backtest_results': result})
+    promote, record = promotion._promotion_decision(
+        candidate, None, SimpleNamespace(ENABLE_MODEL_PROMOTION=True))
+    assert promote is False
+    monkeypatch.setattr(promotion, 'PROMOTION_LOG', tmp_path / 'promotions.json')
+    promotion._append_promotion_log(record)
+    retained = json.loads(promotion.PROMOTION_LOG.read_text())[0]['candidate']
+    assert retained.get('evaluation_funnel') == result['evaluation_funnel']
+    assert promotion._score_artifact_metadata({}).get('evaluation_funnel') is None
+
+
 def test_confidence_funnel_reconciles_prediction_and_trade_denominators(tiny_backtest):
     from app import config
     trainer, frame = tiny_backtest
@@ -20,8 +38,8 @@ def test_confidence_funnel_reconciles_prediction_and_trade_denominators(tiny_bac
     assert funnel['directional_rows'] == 3
     assert funnel['confidence_eligible_rows'] == 1
     assert funnel['first_blocker_counts'] == {'non_directional': 30, 'confidence_min': 1,
-        'confidence_max': 1, 'adx': 0, 'trend': 0, 'mtf': 0, 'rsi': 0, 'bb': 0,
-        'simulation_error': 0}
+        'confidence_max': 1, 'adx': 0, 'trend': 0, 'volatility': 0, 'mtf': 0, 'rsi': 0, 'bb': 0,
+        'simulation_error': 0, 'market_admission': 0, 'incomplete_horizon': 0}
     assert funnel['completed_trades'] == result['trading_simulation']['executed_trades'] == 1
     assert sum(funnel['first_blocker_counts'].values()) + funnel['completed_trades'] == 33
     assert funnel['stages']['mtf']['evaluated'] == 0

@@ -11,6 +11,7 @@ from app.ml import trainer as training
 
 def test_cloud_source_sync_includes_changed_labels_and_runtime_dependencies():
     from upload_mt5_training_data import REMOTE_SYNC_FILES
+    assert {'app/ml/freshness.py', 'app/ml/evaluation.py', 'app/monitor/model_lifecycle.py'} <= set(REMOTE_SYNC_FILES)
     assert {"app/ml/features.py", "app/monitor/decisions.py", "app/trade_evidence.py",
             "app/ai_supervisor.py", "app/auto_tuner.py", "app/monitor/signal_postmortem.py",
             "app/trading/mt5_trader.py", "app/monitor/live_performance.py"} <= set(REMOTE_SYNC_FILES)
@@ -106,15 +107,17 @@ def test_label_cannot_resurrect_stopped_direction(monkeypatch, direction):
 
 
 def test_csv_default_honors_timeframe_lookback(monkeypatch, tmp_path):
-    import train_models_manual as manual
     from app import config
     from app.data.fetcher import DataFetcher
+    from app.ml.training_policy import export_training_policy
     df = pd.DataFrame({"time": pd.date_range("2020-01-01", periods=720, freq="h"),
                        "open": 1, "high": 2, "low": 0.5, "close": 1, "volume": 1})
     df.to_csv(tmp_path / "EURUSD_H1.csv", index=False)
+    export_training_policy(tmp_path)
     monkeypatch.setenv("CLOUD_TRAINING_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(config, "get_lookback_bars", lambda tf: 650)
     monkeypatch.setattr(DataFetcher, "fetch_ohlcv", DataFetcher.fetch_ohlcv)
+    import train_models_manual as manual
     assert manual.install_cloud_data_fetcher()
     fetcher = DataFetcher()
     result = fetcher.fetch_ohlcv("EURUSD", "H1")
@@ -137,9 +140,11 @@ def test_retrain_requests_configured_lookback(monkeypatch):
 
 
 def test_generation_diagnostic_preserves_block_reason_without_prediction(monkeypatch):
+    from datetime import datetime, timezone
     from app.signals import generator as signals
     generator = signals.SignalGenerator()
-    generator.settings = SimpleNamespace(MT5_AUTO_TRADE=True, MT5_ACCOUNT=123, MT5_SERVER="Broker-Demo")
+    generator.settings = SimpleNamespace(MT5_AUTO_TRADE=True, MT5_ACCOUNT=123, MT5_SERVER="Broker-Demo",
+                                         RETRAIN_INTERVAL_HOURS=30)
     generator._get_timeframe_params = lambda tf: {}
     generator._compute_market_health = lambda df: None
     frame = pd.DataFrame({"close": [1] * 110}, index=pd.date_range("2026-01-01", periods=110, freq="h"))
@@ -149,7 +154,7 @@ def test_generation_diagnostic_preserves_block_reason_without_prediction(monkeyp
     def forbidden(*args):
         pytest.fail("blocked model must never predict")
     monkeypatch.setattr(signals, "get_trainer", lambda *a: SimpleNamespace(
-        models={"rf": True}, predict=forbidden,
+        models={"rf": True}, trained_at=datetime.now(timezone.utc), predict=forbidden,
         get_reliability_status=lambda: {"status": "blocked", "reason": "wf_recent_wr_below_min", "cv_accuracy": 0.6}))
     assert generator.generate_signal("EURUSD", "H1") is None
     diagnostic = generator.get_generation_diagnostic("EURUSD", "H1")
@@ -184,7 +189,7 @@ def tiny_backtest(monkeypatch):
     from app.indicators import technical
     from app.signals.generator import signal_generator
     from app import config
-    settings = SimpleNamespace(ACCOUNT_SIZE=1000, TP_STRATEGY="CONSERVATIVE", MAX_CONFIDENCE=1.0,
+    settings = SimpleNamespace(ACCOUNT_SIZE=1000, TP_STRATEGY="CONSERVATIVE", MIN_CONFIDENCE=.70, MAX_CONFIDENCE=1.0,
                                BACKTEST_USE_NEXT_BAR_OPEN=True)
     monkeypatch.setattr(config, "get_settings", lambda: settings)
     monkeypatch.setattr(training, "get_settings", lambda: settings)
@@ -240,6 +245,8 @@ def test_training_persists_source_and_last_bar_provenance(monkeypatch, tmp_path)
     assert not (tmp_path / "EURUSD_D1.joblib").exists(), "fit alone cannot install an unevaluated model"
     assert trainer.save("EURUSD", "D1")["success"]
     artifact = joblib.load(tmp_path / "EURUSD_D1.joblib")
+    assert artifact['trained_at'].utcoffset() is not None
+    assert trainer.get_model_age_hours() < 1
     provenance = artifact["training_provenance"]
     assert provenance["data_source"] == "mt5_csv_export"
     assert provenance["data_last_bar"] == index[-1].isoformat()
@@ -311,9 +318,15 @@ def local_training_candidate(monkeypatch, tmp_path):
     evaluation = {"evaluation_scope": "untouched_holdout", "evaluation_verified": True,
                   "evaluation_first_bar": frame.index[800].isoformat(),
                   "evaluation_last_bar": frame.index[-1].isoformat(), "test_samples": 200,
-                  "evaluation_protocol": "realistic-next-open-v1",
+                  "evaluation_protocol": {
+                      "metrics_schema_version": 2, "label_horizon_bars": 7,
+                      "quality_filters_disabled": False, "only_trade_trending": True,
+                      "require_trend_alignment": True, "enable_mtf_confluence": True,
+                      "mtf_min_agreement": 2, "next_bar_open": True,
+                      "source_data_sha256": "a" * 64},
                   "trading_simulation": {"executed_trades": 50, "realistic_win_rate": 0.7,
-                                         "avg_pnl_r": 0.5}}
+                                         "timeframe": "H1", "min_confidence_used": .70,
+                                         "max_confidence_used": 1.0, "avg_pnl_r": 0.5}}
     monkeypatch.setattr(trainer, "backtest", lambda *a, **kw: evaluation)
     incumbent = object()
     cache = training.OrderedDict([("EURUSD_H1", incumbent)])
@@ -327,6 +340,10 @@ def local_training_candidate(monkeypatch, tmp_path):
         "ENABLE_MODEL_PROMOTION", "MODEL_PROMOTION_MIN_SCORE_DELTA", "MIN_BACKTEST_TRADES",
         "MIN_CV_ACCURACY", "MIN_REALISTIC_WIN_RATE")})
     monkeypatch.setattr(config, "get_settings", lambda: policy)
+    from app.ml.evaluation import replay_execution_contract
+    evaluation['evaluation_protocol'].update(
+        qualification_eligible=True,
+        execution_contract=replay_execution_contract(policy, 'H1', 'EURUSD'))
     return SimpleNamespace(frame=frame, trainer=trainer, evaluation=evaluation, path=path,
                            incumbent=incumbent, original=original, cache=cache)
 

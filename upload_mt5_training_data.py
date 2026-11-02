@@ -22,6 +22,7 @@ if str(ROOT_DIR) not in sys.path:
 from app.config import SIGNAL_TIMEFRAMES, TRADING_PAIRS, get_lookback_bars, get_settings
 from app.data.fetcher import data_fetcher
 from app.github_config import resolve_github_config
+from app.ml.training_policy import export_training_policy
 from workflow_runtime import WorkflowBusy, WorkflowLock, atomic_zip_directory
 
 
@@ -52,6 +53,7 @@ REMOTE_SYNC_FILES = [
     "app/monitor/monitor.py",
     "app/monitor/pair_timeframe_score.py",
     "app/signals/generator.py",
+    "app/ml/training_policy.py",
     "download_cloud_models.py",
     "upload_mt5_training_data.py",
     "workflow_runtime.py",
@@ -387,6 +389,8 @@ def run_workflow(args):
     if exported == 0:
         write_status("failed", "No MT5 data exported")
         raise SystemExit("No MT5 data exported; check MT5 connection and Market Watch symbols.")
+
+    export_training_policy(output_dir, settings)
 
     zip_path = zip_directory(output_dir, Path(args.zip_path))
     write_status("exported", "MT5 data export completed", exported_files=exported, zip_path=str(zip_path))

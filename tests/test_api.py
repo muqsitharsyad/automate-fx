@@ -106,6 +106,12 @@ async def test_recent_logs_redacts_and_filters(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_ops_insights_summarizes_target_blocks_and_gaps(monkeypatch):
     import app.main as main
+    from app.config import get_settings
+    from app.trading.mt5_trader import mt5_trader
+
+    monkeypatch.setattr(mt5_trader, "connected", False)
+    monkeypatch.setattr(get_settings(), "ACCOUNT_SIZE", 100.0)
+    monkeypatch.setattr(get_settings(), "POST_TARGET_MIN_CONFIDENCE", 0.8)
 
     monkeypatch.setattr(
         main,

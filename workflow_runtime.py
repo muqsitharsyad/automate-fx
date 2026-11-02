@@ -171,8 +171,9 @@ def atomic_zip_directory(source_dir: Path, zip_path: Path) -> Path:
     try:
         with os.fdopen(fd, 'w+b') as output:
             with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
-                for file_path in sorted(source_dir.glob('*.csv')):
-                    archive.write(file_path, arcname=file_path.name)
+                for file_path in sorted(source_dir.iterdir()):
+                    if file_path.is_file() and (file_path.suffix == '.csv' or file_path.name == 'training_policy.json'):
+                        archive.write(file_path, arcname=file_path.name)
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, zip_path)
