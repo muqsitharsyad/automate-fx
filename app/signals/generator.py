@@ -6,6 +6,7 @@ import numpy as np
 from typing import Dict, Any, Optional, List, Tuple
 from datetime import datetime, timedelta, timezone
 import uuid
+import math
 from loguru import logger
 
 from ..config import (
@@ -66,6 +67,58 @@ PATTERN_INFO = {
     'cdl_doji': {'name': 'Doji', 'type': 'neutral', 'strength': 'weak', 'desc': 'Indecision, potential reversal'},
     'cdl_marubozu': {'name': 'Marubozu', 'type': 'both', 'strength': 'strong', 'desc': 'Strong momentum candle'},
 }
+
+
+def _step_digits(step: float) -> int:
+    """Return number of decimal places for a lot step."""
+    s = f"{step:.8f}".rstrip("0")
+    if "." in s:
+        return len(s.split(".")[1])
+    return 0
+
+
+def _quantize_lot(
+    ideal_lot: float,
+    min_lot: float,
+    step_lot: float,
+    max_lot: float,
+    loss_per_1_lot: float,
+    risk_budget: float,
+    configured_min: float = 0.0,
+) -> float:
+    """
+    Quantize lot size down to broker grid ensuring all caps and risk budget are respected.
+    Broker grid: min_lot + k * step_lot, bounded by [min_lot, max_lot].
+    Final actual monetary loss (lot * loss_per_1_lot) must be <= risk_budget.
+    """
+    if not (math.isfinite(ideal_lot) and math.isfinite(min_lot) and math.isfinite(step_lot)
+            and math.isfinite(max_lot) and math.isfinite(loss_per_1_lot) and math.isfinite(risk_budget)):
+        return 0.0
+    if min_lot <= 0 or step_lot <= 0 or max_lot < min_lot or loss_per_1_lot <= 0 or risk_budget <= 0:
+        return 0.0
+
+    target_lot = min(ideal_lot, max_lot)
+    if target_lot < min_lot or (configured_min > 0 and target_lot < configured_min):
+        return 0.0
+
+    step_digits = _step_digits(step_lot)
+    steps = math.floor((target_lot - min_lot) / step_lot)
+    if steps < 0:
+        return 0.0
+
+    candidate = round(min_lot + steps * step_lot, step_digits)
+
+    # Step down if candidate exceeds target_lot, max_lot, or risk budget
+    while steps >= 0 and (candidate > target_lot or candidate > max_lot or (candidate * loss_per_1_lot) > risk_budget):
+        steps -= 1
+        if steps < 0:
+            return 0.0
+        candidate = round(min_lot + steps * step_lot, step_digits)
+
+    if candidate < min_lot or (configured_min > 0 and candidate < configured_min):
+        return 0.0
+
+    return candidate
 
 
 class SignalGenerator:
@@ -400,7 +453,7 @@ class SignalGenerator:
                 logger.debug(f"AUTO mode: PRO TRADER (balance ${account_size:.0f} >= ${pro_trader_threshold})")
             else:
                 logger.debug(f"AUTO mode: HYBRID (balance ${account_size:.0f}, between thresholds)")
-        
+
         # ====== MAXIMUM SL LIMITS (adaptive based on strategy mode) ======
         # AGGRESSIVE: tighter SL for quick trades
         # HYBRID: moderate SL
@@ -749,62 +802,94 @@ class SignalGenerator:
         confidence: Optional[float] = None,
         is_probationary: bool = False,
         live_perf_multiplier: float = 1.0,
+        is_buy: Optional[bool] = None,
     ) -> float:
-        """Calculate position size based on risk
-
-        Risk per trade is adaptive based on strategy mode:
-        - AGGRESSIVE: Higher risk (1.5-2%) for faster compounding
-        - HYBRID: Medium risk (1.2-1.5%) balanced
-        - PRO_TRADER: Lower risk (1%) to protect capital
-
-        Confidence-based scaling (when ``confidence`` is provided):
-        - In sweet spot (LOT_SWEET_SPOT_MIN..MAX): apply LOT_SWEET_SPOT_MULTIPLIER
-        - Below sweet spot but above MIN_CONFIDENCE: apply LOT_LOW_CONFIDENCE_MULTIPLIER
-        - Above sweet spot: still allowed here (filter happens upstream), use 1.0x
-
-        Supports Standard Cent accounts:
-        - Cent lot = 1,000 units (vs 100,000 on Standard)
-        - pip_usd_per_lot is 1/100 of Standard for forex pairs
-        - Produces larger lot numbers → enables partial close!
-
-        If ENABLE_DYNAMIC_LOT_SIZING is False, returns the configured fixed
-        MT5_LOT_SIZE directly without risk-based calculation.
-
-        Uses MT5 actual balance if connected, otherwise falls back to ACCOUNT_SIZE from .env
-        Final lot size will be validated against margin at execution time.
-        """
-        if stop_loss is None:
-            # A position without a stop cannot be sized safely.
+        """Calculate position size based on risk and broker monetary loss."""
+        if stop_loss is None or entry is None:
             return 0.0
 
-        # Honor explicit fixed-lot mode
-        if not getattr(self.settings, 'ENABLE_DYNAMIC_LOT_SIZING', True):
-            fixed_lot = getattr(self.settings, 'MT5_LOT_SIZE', 0.01)
-            logger.info(f"[{pair}] Dynamic lot disabled - using fixed MT5_LOT_SIZE={fixed_lot}")
-            return float(fixed_lot)
-        
-        is_cent = getattr(self.settings, 'MT5_CENT_ACCOUNT', False)
-        
-        # Use MT5 actual balance if connected, otherwise fall back to configured value
-        account_size = self.settings.ACCOUNT_SIZE
+        try:
+            entry = float(entry)
+            stop_loss = float(stop_loss)
+        except (ValueError, TypeError):
+            return 0.0
+
+        if not (math.isfinite(entry) and math.isfinite(stop_loss)):
+            return 0.0
+        if entry <= 0 or stop_loss <= 0:
+            return 0.0
+
+        distance = abs(entry - stop_loss)
+        if not math.isfinite(distance) or distance <= 0:
+            return 0.0
+
+        if is_buy is None:
+            is_buy = entry > stop_loss
+        order_type = 0 if is_buy else 1
+
         mt5_trader = _get_mt5_trader()
-        if mt5_trader and mt5_trader.connected:
+        if not mt5_trader or not getattr(mt5_trader, 'connected', False):
+            logger.warning(f"[{pair}] Broker connection unavailable for monetary risk calculation — failing closed")
+            return 0.0
+
+        is_cent = bool(getattr(self.settings, 'MT5_CENT_ACCOUNT', False))
+
+        try:
             mt5_balance = mt5_trader.get_account_balance()
-            if mt5_balance and mt5_balance > 0:
-                # Cent account: MT5 reports in cents, convert to USD
-                account_size = mt5_balance / 100.0 if is_cent else mt5_balance
-        
-        logger.info(f"[{pair}] Position sizing with account: ${account_size:.2f}{' (cent)' if is_cent else ''}")
-        
-        base_risk = self.settings.RISK_PER_TRADE
-        
-        # Get strategy mode for adaptive risk
-        tp_strategy = getattr(self.settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
-        
+        except Exception as exc:
+            logger.warning(f"[{pair}] Failed getting account balance from broker: {exc} — failing closed")
+            return 0.0
+
+        if mt5_balance is None or not math.isfinite(mt5_balance) or mt5_balance <= 0:
+            logger.warning(
+                f"[{pair}] Connected broker returned invalid/non-finite balance ({mt5_balance}) — cannot authorize trading"
+            )
+            return 0.0
+
+        account_size = float(mt5_balance) / 100.0 if is_cent else float(mt5_balance)
+
+        try:
+            symbol_info = mt5_trader._get_symbol_info(pair) if hasattr(mt5_trader, '_get_symbol_info') else None
+        except Exception as exc:
+            logger.warning(f"[{pair}] Failed getting symbol info from broker: {exc} — failing closed")
+            return 0.0
+
+        if symbol_info is None:
+            logger.warning(f"[{pair}] Symbol info unavailable from broker — failing closed")
+            return 0.0
+
+        min_lot = getattr(symbol_info, 'volume_min', None)
+        step_lot = getattr(symbol_info, 'volume_step', None)
+        max_lot_broker = getattr(symbol_info, 'volume_max', None)
+
+        try:
+            min_lot = float(min_lot)
+            step_lot = float(step_lot)
+            max_lot_broker = float(max_lot_broker)
+        except (ValueError, TypeError):
+            logger.warning(f"[{pair}] Non-numeric broker volume grid ({min_lot=}, {step_lot=}, {max_lot_broker=}) — failing closed")
+            return 0.0
+
+        if (not math.isfinite(min_lot) or not math.isfinite(step_lot) or not math.isfinite(max_lot_broker) or
+            min_lot <= 0 or step_lot <= 0 or max_lot_broker < min_lot):
+            logger.warning(f"[{pair}] Broker symbol grid invalid/inconsistent ({min_lot=}, {step_lot=}, {max_lot_broker=}) — failing closed")
+            return 0.0
+
+        base_risk = getattr(self.settings, 'RISK_PER_TRADE', 0.01)
+        try:
+            base_risk = float(base_risk)
+        except (ValueError, TypeError):
+            return 0.0
+        if not math.isfinite(base_risk) or base_risk <= 0:
+            return 0.0
+
+        # Strategy mode
+        tp_strategy = getattr(self.settings, 'TP_STRATEGY', 'CONSERVATIVE')
+        tp_strategy = str(tp_strategy).upper() if tp_strategy else 'PRO_TRADER'
+
         if tp_strategy == 'AUTO':
-            aggressive_threshold = getattr(self.settings, 'AGGRESSIVE_THRESHOLD', 500)
-            pro_trader_threshold = getattr(self.settings, 'PRO_TRADER_THRESHOLD', 1000)
-            
+            aggressive_threshold = float(getattr(self.settings, 'AGGRESSIVE_THRESHOLD', 500) or 500)
+            pro_trader_threshold = float(getattr(self.settings, 'PRO_TRADER_THRESHOLD', 1000) or 1000)
             if account_size < aggressive_threshold:
                 strategy_mode = 'AGGRESSIVE'
             elif account_size >= pro_trader_threshold:
@@ -817,17 +902,13 @@ class SignalGenerator:
             strategy_mode = 'HYBRID'
         else:
             strategy_mode = 'PRO_TRADER'
-        
-        # Adaptive risk per trade based on strategy mode
+
         if strategy_mode == 'AGGRESSIVE':
-            # Higher risk for small accounts to compound faster
-            risk_per_trade = max(base_risk, 0.03)  # At least 3%
+            risk_per_trade = max(base_risk, 0.03)
         elif strategy_mode == 'HYBRID':
-            # Medium risk for balanced growth
-            risk_per_trade = max(base_risk, 0.015)  # At least 1.5%
-        else:  # PRO_TRADER
-            # Conservative risk to protect capital
-            risk_per_trade = min(base_risk, 0.01)  # Max 1%
+            risk_per_trade = max(base_risk, 0.015)
+        else:
+            risk_per_trade = min(base_risk, 0.01)
 
         if getattr(self.settings, 'REAL_TRADING_SAFETY_MODE', True):
             safety_cap = float(get_balance_scaled_safety_limits(account_size)['max_risk_per_trade'])
@@ -835,11 +916,14 @@ class SignalGenerator:
                 logger.info(f"[{pair}] Real safety mode: risk capped {risk_per_trade:.2%} -> {safety_cap:.2%}")
             risk_per_trade = min(risk_per_trade, safety_cap)
 
-        # ====== CONFIDENCE-BASED RISK SCALING ======
-        # Scale the *risk amount* (not lot directly) so position-size formula
-        # remains internally consistent with caps & cent-account math.
         confidence_mult = 1.0
         if confidence is not None:
+            try:
+                confidence = float(confidence)
+            except (ValueError, TypeError):
+                return 0.0
+            if not math.isfinite(confidence) or confidence < 0:
+                return 0.0
             sweet_min = getattr(self.settings, 'LOT_SWEET_SPOT_MIN', 0.75)
             sweet_max = getattr(self.settings, 'LOT_SWEET_SPOT_MAX', 0.80)
             sweet_mult = getattr(self.settings, 'LOT_SWEET_SPOT_MULTIPLIER', 1.5)
@@ -848,135 +932,140 @@ class SignalGenerator:
                 confidence_mult = float(sweet_mult)
             elif confidence < sweet_min:
                 confidence_mult = float(low_mult)
-            # else: above sweet_max - keep 1.0x (the upstream MAX_CONFIDENCE filter
-            # already blocks signals > MAX_CONFIDENCE, so anything reaching here is fine)
-            if confidence_mult != 1.0:
-                logger.info(f"[{pair}] Confidence {confidence:.1%} → lot multiplier {confidence_mult}x")
 
-        # ====== PROBATIONARY MODE: REDUCE LOT ======
-        # Models with insufficient backtest evidence (0 trades, small sample) are
-        # allowed to trade live with REDUCED size so we can collect real-world
-        # data without risking full position. Multiplier stacks with confidence.
         prob_mult = 1.0
         if is_probationary:
             prob_mult = float(getattr(self.settings, 'PROBATIONARY_LOT_MULTIPLIER', 0.5))
-            logger.warning(
-                f"[{pair}] ⚗️ PROBATION mode → lot multiplier {prob_mult}x "
-                f"(model lacks sufficient backtest evidence)"
-            )
 
-        # ====== LIVE PERFORMANCE: AUTO THROTTLE ======
-        # Stacks multiplicatively. e.g. probation 0.5 × live throttle 0.7 = 0.35
-        live_mult = float(live_perf_multiplier) if live_perf_multiplier is not None else 1.0
-        if live_mult <= 0:
-            logger.warning(f"[{pair}] Live performance multiplier is 0 — skipping trade")
-            return 0.0
-        if live_mult != 1.0:
-            logger.warning(
-                f"[{pair}] 📉 LIVE PERF throttle → lot multiplier {live_mult:.0%}"
-            )
+        live_mult = 1.0
+        if live_perf_multiplier is not None:
+            try:
+                live_perf_multiplier = float(live_perf_multiplier)
+            except (ValueError, TypeError):
+                return 0.0
+            if not math.isfinite(live_perf_multiplier) or live_perf_multiplier <= 0:
+                logger.warning(f"[{pair}] Live performance multiplier is 0 or non-positive — skipping trade")
+                return 0.0
+            live_mult = live_perf_multiplier
 
         post_target_mult = 1.0
         target_action = str(getattr(self.settings, 'DAILY_TARGET_ACTION', 'PROTECT')).upper()
-        if target_action == 'PROTECT' and mt5_trader and mt5_trader.connected:
+        if target_action == 'PROTECT':
             try:
                 today_pnl = mt5_trader.get_today_pnl()
                 target = get_dynamic_daily_profit_target(account_size)
                 if target > 0 and today_pnl >= target:
                     post_target_mult = float(getattr(self.settings, 'POST_TARGET_RISK_MULTIPLIER', 0.5))
-                    logger.info(
-                        f"[{pair}] Daily minimum target reached (${today_pnl:.2f}/${target:.2f}) "
-                        f"- profit protection risk multiplier {post_target_mult:.0%}"
-                    )
             except Exception as exc:
                 logger.debug(f"[{pair}] Could not evaluate post-target risk multiplier: {exc}")
 
+        for m in (confidence_mult, prob_mult, live_mult, post_target_mult):
+            if not math.isfinite(m) or m <= 0:
+                return 0.0
+
         risk_amount = account_size * risk_per_trade * confidence_mult * prob_mult * live_mult * post_target_mult
-        
-        distance = abs(entry - stop_loss)
-        if distance <= 0:
+        if not math.isfinite(risk_amount) or risk_amount <= 0:
             return 0.0
-        
-        # Pip value and pip USD value per lot varies by pair AND account type
-        # Standard: 1 lot = 100,000 units
-        # Cent:     1 lot = 1,000 units (forex pip values are 1/100 of standard)
-        # Gold/Silver contract size is typically SAME on both account types
-        cent_forex_divisor = 100.0 if is_cent else 1.0
-        
-        if pair == 'XAUUSD':
-            pip_value = 0.01  # 1 point = $0.01 movement
-            pip_usd_per_lot = 1  # Gold contract same on cent (100 oz per lot)
-        elif pair == 'XAGUSD':
-            pip_value = 0.001  # 1 point = $0.001 movement
-            pip_usd_per_lot = 0.5  # Silver contract same on cent
-        elif 'JPY' in pair:
-            pip_value = 0.01  # 1 pip = 0.01 for JPY pairs
-            pip_usd_per_lot = (1000 / cent_forex_divisor) / entry  # Cent: 10/entry
-        else:
-            pip_value = 0.0001  # 1 pip = 0.0001 for most forex
-            pip_usd_per_lot = 10 / cent_forex_divisor  # Cent: $0.10 per pip per lot
-        
-        pips = distance / pip_value
-        
-        logger.debug(f"[{pair}] Position calc: account=${account_size:.2f}, risk={risk_per_trade*100:.1f}%, "
-                    f"risk_amt=${risk_amount:.2f}, distance={distance:.5f}, pips={pips:.1f}, pip_usd={pip_usd_per_lot}"
-                    f"{' (CENT)' if is_cent else ''}")
-        
-        # Position size = Risk Amount / (Pips * $ per pip per lot)
-        position_size = risk_amount / (pips * pip_usd_per_lot) if pips > 0 else 0
-        
-        # Safety caps - different for Standard vs Cent
-        min_lot = 0.01
-        
-        if is_cent:
-            # Cent account: lot numbers are ~100x larger, adjust caps accordingly
-            # 1.0 cent lot ≈ 0.01 standard lot
-            if account_size < 500:
-                max_lot = 10.0   # ~0.10 standard lot equivalent
-            elif account_size < 1000:
-                max_lot = 50.0   # ~0.50 standard lot equivalent
-            elif account_size < 5000:
-                max_lot = 100.0  # ~1.0 standard lot equivalent
-            else:
-                max_lot = 200.0  # Cent account max is typically 200
-        else:
-            # Standard account: original caps
-            if account_size < 500:
-                max_lot = 0.1  # Max 0.1 lot for accounts < $500
-            elif account_size < 1000:
-                max_lot = 0.5  # Max 0.5 lot for accounts < $1000
-            elif account_size < 5000:
-                max_lot = 1.0  # Max 1 lot for accounts < $5000
-            else:
-                max_lot = 5.0  # Max 5 lots for larger accounts
-        
-        # A broker minimum lot is not a risk limit. Do not force a trade when
-        # the calculated risk-safe size is smaller than the minimum volume.
-        if position_size < min_lot:
+
+        # Loss per 1.0 lot via broker abstraction
+        estimate_fn = getattr(mt5_trader, 'estimate_stop_loss_risk', None) or getattr(mt5_trader, '_estimate_stop_loss_risk', None)
+        if estimate_fn is None:
+            logger.warning(f"[{pair}] Trader missing stop loss risk helper — failing closed")
+            return 0.0
+
+        try:
+            loss_per_1_lot = estimate_fn(pair, order_type, 1.0, entry, stop_loss)
+        except Exception as exc:
+            logger.warning(f"[{pair}] Exception evaluating stop loss risk: {exc} — failing closed")
+            return 0.0
+
+        if loss_per_1_lot is None or not math.isfinite(loss_per_1_lot) or loss_per_1_lot <= 0:
             logger.warning(
-                f"[{pair}] Risk-based lot {position_size:.4f} is below minimum "
-                f"{min_lot:.2f}; skipping instead of forcing minimum lot"
+                f"[{pair}] Broker monetary risk unavailable or non-finite ({loss_per_1_lot}) — failing closed"
             )
             return 0.0
 
-        # Apply caps
-        if position_size > max_lot:
-            logger.info(f"⚠️ Position size {position_size:.2f} capped to {max_lot} (account: ${account_size:.2f})")
-            position_size = max_lot
-        
-        # MT5_LOT_SIZE must not increase risk beyond the calculated amount.
-        configured_lot = getattr(self.settings, 'MT5_LOT_SIZE', 0.01)
-        if position_size < configured_lot:
+        step_digits = _step_digits(step_lot)
+
+        # Honor explicit fixed-lot mode with full monetary and grid safety
+        if not getattr(self.settings, 'ENABLE_DYNAMIC_LOT_SIZING', True):
+            fixed_lot = getattr(self.settings, 'MT5_LOT_SIZE', 0.01)
+            try:
+                fixed_lot = float(fixed_lot)
+            except (ValueError, TypeError):
+                logger.warning(f"[{pair}] Fixed MT5_LOT_SIZE non-numeric — failing closed")
+                return 0.0
+            if not math.isfinite(fixed_lot) or fixed_lot <= 0:
+                logger.warning(f"[{pair}] Fixed MT5_LOT_SIZE non-positive ({fixed_lot}) — failing closed")
+                return 0.0
+
+            if fixed_lot < min_lot or fixed_lot > max_lot_broker:
+                logger.warning(f"[{pair}] Fixed lot {fixed_lot} outside broker limits [{min_lot}, {max_lot_broker}] — failing closed")
+                return 0.0
+
+            steps = round((fixed_lot - min_lot) / step_lot)
+            grid_lot = round(min_lot + steps * step_lot, step_digits)
+            if abs(fixed_lot - grid_lot) > 1e-6:
+                logger.warning(f"[{pair}] Fixed lot {fixed_lot} not on broker step {step_lot} — failing closed")
+                return 0.0
+
+            fixed_loss = fixed_lot * loss_per_1_lot
+            if fixed_loss > risk_amount:
+                logger.warning(f"[{pair}] Fixed lot {fixed_lot} risks ${fixed_loss:.2f} > budget ${risk_amount:.2f} — rejecting")
+                return 0.0
+
+            logger.info(f"[{pair}] Fixed lot {fixed_lot:.2f} verified against risk budget ${risk_amount:.2f}")
+            return round(fixed_lot, step_digits)
+
+        ideal_lot = risk_amount / loss_per_1_lot
+        if not math.isfinite(ideal_lot) or ideal_lot <= 0:
+            return 0.0
+
+        # Safety caps based on account size and cent vs standard
+        if is_cent:
+            if account_size < 500:
+                max_lot_safety = 10.0
+            elif account_size < 1000:
+                max_lot_safety = 50.0
+            elif account_size < 5000:
+                max_lot_safety = 100.0
+            else:
+                max_lot_safety = 200.0
+        else:
+            if account_size < 500:
+                max_lot_safety = 0.1
+            elif account_size < 1000:
+                max_lot_safety = 0.5
+            elif account_size < 5000:
+                max_lot_safety = 1.0
+            else:
+                max_lot_safety = 5.0
+
+        effective_max = min(max_lot_broker, max_lot_safety)
+        configured_lot = float(getattr(self.settings, 'MT5_LOT_SIZE', 0.01) or 0.01)
+
+        position_size = _quantize_lot(
+            ideal_lot=ideal_lot,
+            min_lot=min_lot,
+            step_lot=step_lot,
+            max_lot=effective_max,
+            loss_per_1_lot=loss_per_1_lot,
+            risk_budget=risk_amount,
+            configured_min=configured_lot,
+        )
+
+        if position_size <= 0:
             logger.warning(
-                f"[{pair}] Risk-based lot {position_size:.4f} is below configured "
-                f"MT5_LOT_SIZE={configured_lot}; skipping instead of increasing risk"
+                f"[{pair}] Sizing rejected (ideal {ideal_lot:.4f}, min {min_lot}, "
+                f"configured {configured_lot}, budget ${risk_amount:.2f}, loss/lot ${loss_per_1_lot:.2f})"
             )
             return 0.0
-        
-        logger.info(f"[{pair}] Position size: {position_size:.2f} {'cent ' if is_cent else ''}lots "
-                    f"(risk ${risk_amount:.2f}, {pips:.0f} pips)")
-        
-        return round(position_size, 2)
+
+        logger.info(
+            f"[{pair}] Position size: {position_size:.2f} {'cent ' if is_cent else ''}lots "
+            f"(risk budget ${risk_amount:.2f}, estimated loss ${position_size * loss_per_1_lot:.2f})"
+        )
+        return round(position_size, step_digits)
     
     def _calculate_candle_close_time(self, timeframe: str) -> datetime:
         """Calculate when the current candle will close based on timeframe"""
@@ -1738,6 +1827,7 @@ class SignalGenerator:
         tp_pips = abs(sl_tp['take_profit'] - entry_price) / pip_value if sl_tp['take_profit'] else 0
         
         # Calculate position size
+        is_buy_signal = (side == SignalSide.LONG)
         position_size = self._calculate_position_size(
             entry_price,
             sl_tp['stop_loss'],
@@ -1745,20 +1835,37 @@ class SignalGenerator:
             confidence=confidence,
             is_probationary=is_probation,
             live_perf_multiplier=live_lot_mult,
+            is_buy=is_buy_signal,
         )
         
-        # Calculate potential profit/loss
-        # USD value per 1 pip per 1 lot (must match pip_value definition above)
-        if pair == 'XAUUSD':
-            pip_value_usd = 100  # 1 pip = $1 move × 100 oz contract = $100 per lot
-        elif pair == 'XAGUSD':
-            pip_value_usd = 50  # 1 pip = $0.01 move × 5000 oz contract = $50 per lot
-        elif 'JPY' in pair:
-            pip_value_usd = 10  # ~$10 per pip per lot
-        else:
-            pip_value_usd = 10  # $10 per pip per lot
-        potential_loss = sl_pips * pip_value_usd * position_size if position_size else 0
-        potential_profit = tp_pips * pip_value_usd * position_size if position_size else 0
+        # Calculate potential profit/loss using broker monetary abstraction
+        potential_loss = 0.0 if position_size == 0.0 else None
+        potential_profit = 0.0 if position_size == 0.0 else None
+        if position_size > 0 and mt5_trader and getattr(mt5_trader, 'connected', False):
+            order_type = 0 if is_buy_signal else 1
+            estimate_loss_fn = getattr(mt5_trader, 'estimate_stop_loss_risk', None) or getattr(mt5_trader, '_estimate_stop_loss_risk', None)
+            if sl_tp.get('stop_loss') and estimate_loss_fn:
+                try:
+                    sl_risk = estimate_loss_fn(
+                        pair, order_type, position_size, entry_price, sl_tp['stop_loss']
+                    )
+                    if sl_risk is not None and math.isfinite(sl_risk) and sl_risk > 0:
+                        potential_loss = sl_risk
+                except Exception as exc:
+                    logger.warning(f"[{pair}] Error calculating potential loss: {exc}")
+                    potential_loss = None
+
+            estimate_prof_fn = getattr(mt5_trader, 'estimate_profit', None)
+            if sl_tp.get('take_profit') and estimate_prof_fn:
+                try:
+                    tp_profit = estimate_prof_fn(
+                        pair, order_type, position_size, entry_price, sl_tp['take_profit']
+                    )
+                    if tp_profit is not None and math.isfinite(tp_profit) and tp_profit > 0:
+                        potential_profit = tp_profit
+                except Exception as exc:
+                    logger.warning(f"[{pair}] Error calculating potential profit: {exc}")
+                    potential_profit = None
         
         # Build rationale
         rationale = self._build_rationale(df, side, indicators)
@@ -1818,8 +1925,8 @@ class SignalGenerator:
             pip_value=pip_value,
             sl_pips=round(sl_pips, 1),
             tp_pips=round(tp_pips, 1),
-            potential_loss=round(potential_loss, 2),
-            potential_profit=round(potential_profit, 2),
+            potential_loss=round(potential_loss, 2) if potential_loss is not None else None,
+            potential_profit=round(potential_profit, 2) if potential_profit is not None else None,
             indicators=indicator_values,
             technical_analysis=technical_analysis,
             candlestick_patterns=candlestick_patterns,
