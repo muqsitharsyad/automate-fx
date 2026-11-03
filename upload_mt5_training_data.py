@@ -53,6 +53,7 @@ REMOTE_SYNC_FILES = [
     "app/monitor/monitor.py",
     "app/monitor/pair_timeframe_score.py",
     "app/signals/generator.py",
+    "app/mode_policy.py",
     "app/ml/training_policy.py",
     "download_cloud_models.py",
     "upload_mt5_training_data.py",

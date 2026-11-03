@@ -26,6 +26,7 @@ from ..data.fetcher import data_fetcher, broker_frame_matches
 from ..trade_evidence import account_scope
 from ..indicators.technical import compute_all_indicators, TechnicalIndicators
 from ..ml.trainer import get_trainer
+from ..mode_policy import resolve_strategy_mode, get_tp_r_multiples
 # Note: live_performance is imported lazily inside generate_signal() to avoid
 # the circular import path: signals.generator → monitor.__init__ → monitor.monitor → signals.generator
 
@@ -388,32 +389,17 @@ class SignalGenerator:
         is_silver = pair and 'XAG' in pair.upper()
         
         # Get TP strategy - AUTO mode adapts based on balance
-        tp_strategy = getattr(self.settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
-        
-        # Determine mode: AGGRESSIVE, HYBRID, or PRO_TRADER
-        strategy_mode = 'PRO_TRADER'  # Default
-        
-        if tp_strategy == 'AUTO':
-            # Auto-adaptive based on account balance
-            account_size = self.settings.ACCOUNT_SIZE
+        strategy_mode = resolve_strategy_mode(self.settings)
+        if getattr(self.settings, 'TP_STRATEGY', 'CONSERVATIVE').upper() == 'AUTO':
+            account_size = getattr(self.settings, 'ACCOUNT_SIZE', 0)
             aggressive_threshold = getattr(self.settings, 'AGGRESSIVE_THRESHOLD', 500)
             pro_trader_threshold = getattr(self.settings, 'PRO_TRADER_THRESHOLD', 1000)
-            
             if account_size < aggressive_threshold:
-                strategy_mode = 'AGGRESSIVE'
                 logger.debug(f"AUTO mode: AGGRESSIVE (balance ${account_size:.0f} < ${aggressive_threshold})")
             elif account_size >= pro_trader_threshold:
-                strategy_mode = 'PRO_TRADER'
                 logger.debug(f"AUTO mode: PRO TRADER (balance ${account_size:.0f} >= ${pro_trader_threshold})")
             else:
-                strategy_mode = 'HYBRID'
                 logger.debug(f"AUTO mode: HYBRID (balance ${account_size:.0f}, between thresholds)")
-        elif tp_strategy == 'AGGRESSIVE':
-            strategy_mode = 'AGGRESSIVE'
-        elif tp_strategy == 'HYBRID':
-            strategy_mode = 'HYBRID'
-        else:
-            strategy_mode = 'PRO_TRADER'
         
         # ====== MAXIMUM SL LIMITS (adaptive based on strategy mode) ======
         # AGGRESSIVE: tighter SL for quick trades
@@ -692,15 +678,7 @@ class SignalGenerator:
             # Key fix for small accounts: TP1 at 1.0R (not 0.8R) ensures
             # minimum win = 1R even if stopped at BE after TP1.
             # This reverses the negative R:R ratio problem.
-            if strategy_mode == 'AGGRESSIVE':
-                # Small account: lock profit early, TP1=1.0R for guaranteed +1R minimum
-                tp_r = [1.0, 1.5, 2.2]
-            elif strategy_mode == 'HYBRID':
-                # Medium account: balanced approach
-                tp_r = [0.9, 1.4, 2.0]
-            else:  # PRO_TRADER
-                # Large account: can afford to let runners work
-                tp_r = [0.8, 1.3, 2.0]
+            tp_r = get_tp_r_multiples(strategy_mode)
 
             tp_levels = [
                 {'r': tp_r[0], 'price': close + (risk * tp_r[0]), 'size': 0.40},
@@ -734,15 +712,7 @@ class SignalGenerator:
             # Key fix for small accounts: TP1 at 1.0R (not 0.8R) ensures
             # minimum win = 1R even if stopped at BE after TP1.
             # This reverses the negative R:R ratio problem.
-            if strategy_mode == 'AGGRESSIVE':
-                # Small account: lock profit early, TP1=1.0R for guaranteed +1R minimum
-                tp_r = [1.0, 1.5, 2.2]
-            elif strategy_mode == 'HYBRID':
-                # Medium account: balanced approach
-                tp_r = [0.9, 1.4, 2.0]
-            else:  # PRO_TRADER
-                # Large account: can afford to let runners work
-                tp_r = [0.8, 1.3, 2.0]
+            tp_r = get_tp_r_multiples(strategy_mode)
 
             tp_levels = [
                 {'r': tp_r[0], 'price': close - (risk * tp_r[0]), 'size': 0.40},

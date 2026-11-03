@@ -290,65 +290,41 @@ def _get_label_sl_tp_params(pair: str = None, timeframe: str = None, settings: o
     if settings is None:
         from app.config import get_settings
         settings = get_settings()
-    
-    # Determine strategy mode (matching generator.py logic)
-    tp_strategy = getattr(settings, 'TP_STRATEGY', 'CONSERVATIVE').upper()
-    account_size = settings.ACCOUNT_SIZE
-    
-    if tp_strategy == 'AUTO':
-        aggressive_threshold = getattr(settings, 'AGGRESSIVE_THRESHOLD', 500)
-        pro_trader_threshold = getattr(settings, 'PRO_TRADER_THRESHOLD', 1000)
-        if account_size < aggressive_threshold:
-            strategy_mode = 'AGGRESSIVE'
-        elif account_size >= pro_trader_threshold:
-            strategy_mode = 'PRO_TRADER'
-        else:
-            strategy_mode = 'HYBRID'
-    elif tp_strategy == 'AGGRESSIVE':
-        strategy_mode = 'AGGRESSIVE'
-    elif tp_strategy == 'HYBRID':
-        strategy_mode = 'HYBRID'
-    else:
-        strategy_mode = 'PRO_TRADER'
-    
+
+    from ..mode_policy import resolve_strategy_mode, get_target_tp1_r
+
+    strategy_mode = resolve_strategy_mode(settings)
+    tp1_r = get_target_tp1_r(strategy_mode)
+
     # Detect pair type
     is_gold = pair and 'XAU' in pair.upper()
     is_jpy = pair and 'JPY' in pair.upper()
     tf = (timeframe or 'H1').upper()
-    
+
     # ATR multipliers matching generator.py _calculate_sl_tp exactly
     if is_gold:
         if strategy_mode == 'AGGRESSIVE':
             atr_mult = {'M15': 0.6, 'M30': 0.8, 'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(tf, 1.0)
-            tp1_r = 0.5
         elif strategy_mode == 'HYBRID':
             atr_mult = {'M15': 0.7, 'M30': 0.9, 'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(tf, 1.1)
-            tp1_r = 0.6
         else:
             atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.3, 'H4': 1.5, 'D1': 2.0}.get(tf, 1.3)
-            tp1_r = 0.7
     elif is_jpy:
         if strategy_mode == 'AGGRESSIVE':
             atr_mult = {'M15': 0.6, 'M30': 0.8, 'H1': 1.0, 'H4': 1.2, 'D1': 1.5}.get(tf, 1.0)
-            tp1_r = 0.5
         elif strategy_mode == 'HYBRID':
             atr_mult = {'M15': 0.7, 'M30': 0.9, 'H1': 1.1, 'H4': 1.4, 'D1': 1.8}.get(tf, 1.1)
-            tp1_r = 0.6
         else:
             atr_mult = {'M15': 0.8, 'M30': 1.0, 'H1': 1.2, 'H4': 1.5, 'D1': 2.0}.get(tf, 1.2)
-            tp1_r = 0.7
     else:
         # Regular forex pairs
         if strategy_mode == 'AGGRESSIVE':
             atr_mult = {'M15': 1.0, 'M30': 1.2, 'H1': 1.4, 'H4': 1.8, 'D1': 2.2}.get(tf, 1.4)
-            tp1_r = 0.5
         elif strategy_mode == 'HYBRID':
             atr_mult = {'M15': 1.1, 'M30': 1.3, 'H1': 1.6, 'H4': 2.0, 'D1': 2.6}.get(tf, 1.6)
-            tp1_r = 0.6
         else:
             atr_mult = {'M15': 1.2, 'M30': 1.5, 'H1': 1.8, 'H4': 2.2, 'D1': 3.0}.get(tf, 1.8)
-            tp1_r = 0.7
-    
+
     return {'atr_mult': atr_mult, 'tp1_r': tp1_r}
 
 

@@ -17,6 +17,7 @@ def test_cloud_source_sync_includes_changed_labels_and_runtime_dependencies():
             "app/trading/mt5_trader.py", "app/monitor/live_performance.py"} <= set(REMOTE_SYNC_FILES)
     assert "app/monitor/time_tracker.py" in REMOTE_SYNC_FILES
     assert {"app/monitor/shadow.py", "app/monitor/opportunities.py"} <= set(REMOTE_SYNC_FILES)
+    assert "app/mode_policy.py" in REMOTE_SYNC_FILES
 
 
 def test_training_reserves_purged_untouched_holdout_before_fitting(monkeypatch):
