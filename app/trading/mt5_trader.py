@@ -13,6 +13,7 @@ Features:
 
 import asyncio
 import json
+import math
 import time
 import traceback
 from datetime import datetime
@@ -211,7 +212,7 @@ class MT5Trader:
     
     def _get_symbol_info(self, pair: str) -> Optional[object]:
         """Get symbol info, handling broker-specific symbol names"""
-        suffixes = ['', 'm', '.s', 'pro', '.m', '_m']
+        suffixes = ['', 'm', '.s', 'pro', '.m', '_m', 'c', '.c', '_c']
         
         for suffix in suffixes:
             symbol_name = f"{pair}{suffix}"
@@ -262,23 +263,50 @@ class MT5Trader:
         return price
     
     def _normalize_volume(self, symbol: str, volume: float) -> float:
-        """Normalize volume to broker's requirements"""
+        """Normalize volume to broker's requirements, failing closed on invalid grid."""
+        if volume is None or volume <= 0 or not math.isfinite(volume):
+            return 0.0
         symbol_info = self._get_symbol_info(symbol)
         if symbol_info is None:
-            return volume
-        
-        min_lot = symbol_info.volume_min
-        max_lot = symbol_info.volume_max
-        lot_step = symbol_info.volume_step
-        
-        # Round to lot step
-        volume = round(volume / lot_step) * lot_step
-        
-        # Clamp to min/max
-        volume = max(min_lot, min(max_lot, volume))
-        
-        return round(volume, 2)
-    
+            logger.warning(f"[{symbol}] Symbol info unavailable for volume normalization — failing closed")
+            return 0.0
+
+        min_lot = getattr(symbol_info, "volume_min", None)
+        max_lot = getattr(symbol_info, "volume_max", None)
+        lot_step = getattr(symbol_info, "volume_step", None)
+
+        try:
+            min_lot = float(min_lot)
+            max_lot = float(max_lot)
+            lot_step = float(lot_step)
+        except (ValueError, TypeError):
+            logger.warning(f"[{symbol}] Non-numeric volume grid — failing closed")
+            return 0.0
+
+        if (not math.isfinite(min_lot) or not math.isfinite(max_lot) or not math.isfinite(lot_step) or
+            min_lot <= 0 or lot_step <= 0 or max_lot < min_lot):
+            logger.warning(f"[{symbol}] Invalid broker volume grid ({min_lot=}, {lot_step=}, {max_lot=}) — failing closed")
+            return 0.0
+
+        if volume < min_lot:
+            return 0.0
+
+        target = min(volume, max_lot)
+        step_str = f"{lot_step:.8f}".rstrip("0")
+        step_digits = len(step_str.split(".")[1]) if "." in step_str else 0
+        steps = math.floor((target - min_lot) / lot_step)
+        if steps < 0:
+            return 0.0
+        candidate = round(min_lot + steps * lot_step, step_digits)
+        while steps >= 0 and (candidate > target or candidate > max_lot):
+            steps -= 1
+            if steps < 0:
+                return 0.0
+            candidate = round(min_lot + steps * lot_step, step_digits)
+        if candidate < min_lot:
+            return 0.0
+        return round(candidate, step_digits)
+
     def _adjust_volume_for_margin(self, symbol: str, order_type: int, price: float, volume: float) -> float:
         """Reduce volume if insufficient margin, return 0 if no margin available
         
@@ -289,17 +317,19 @@ class MT5Trader:
         
         symbol_info = self._get_symbol_info(symbol)
         if symbol_info is None:
-            logger.warning(f"[{symbol}] No symbol info, using min lot 0.01")
-            return 0.01
-        
-        min_lot = symbol_info.volume_min
-        lot_step = symbol_info.volume_step
-        
-        # Get account free margin
+            logger.warning(f"[{symbol}] No symbol info — failing closed")
+            return 0.0
+
+        min_lot = getattr(symbol_info, "volume_min", None)
+        lot_step = getattr(symbol_info, "volume_step", None)
+        if min_lot is None or lot_step is None or min_lot <= 0 or lot_step <= 0:
+            logger.warning(f"[{symbol}] Invalid symbol info grid — failing closed")
+            return 0.0
+
         account = mt5.account_info()
         if account is None:
-            logger.warning(f"[{symbol}] No account info, using min lot")
-            return min_lot
+            logger.warning(f"[{symbol}] No account info — failing closed")
+            return 0.0
         
         free_margin = account.margin_free
         balance = account.balance
@@ -334,7 +364,7 @@ class MT5Trader:
                 margin_required = mt5.order_calc_margin(order_type, symbol, volume, price)
                 if margin_required is None:
                     logger.error(f"[{symbol}] Cannot calculate margin even for min lot")
-                    return min_lot  # Return min lot and let broker reject if needed
+                    return 0.0
             
             # Need at least 20% extra margin for safety (increased from 10%)
             if margin_required * 1.2 <= free_margin:
@@ -355,24 +385,92 @@ class MT5Trader:
         logger.error(f"[{symbol}] Max margin-check attempts reached; refusing order")
         return 0.0
 
-    def _get_max_trade_risk_usd(self) -> Optional[float]:
-        """Return the effective per-trade risk budget."""
+    def get_max_trade_risk(self) -> Optional[float]:
+        """Return the effective per-trade risk budget in account currency."""
         if not MT5_AVAILABLE:
             return None
 
-        account = mt5.account_info()
-        if account is None or float(getattr(account, "balance", 0) or 0) <= 0:
+        try:
+            account = mt5.account_info()
+        except Exception:
+            return None
+
+        if account is None:
+            return None
+        raw_balance = getattr(account, "balance", None)
+        if raw_balance is None or not math.isfinite(raw_balance) or raw_balance <= 0:
             return None
 
         is_cent = bool(getattr(self.settings, "MT5_CENT_ACCOUNT", False))
-        balance = float(account.balance) / 100.0 if is_cent else float(account.balance)
+        balance = float(raw_balance) / 100.0 if is_cent else float(raw_balance)
         configured_risk = max(float(getattr(self.settings, "RISK_PER_TRADE", 0) or 0), 0.0)
         safety = get_balance_scaled_safety_limits(balance)
         effective_risk = min(
             configured_risk,
             float(safety.get("max_risk_per_trade", 0) or 0),
         )
-        return balance * effective_risk
+        budget = balance * effective_risk
+        return budget if math.isfinite(budget) and budget > 0 else None
+
+    def _get_max_trade_risk_usd(self) -> Optional[float]:
+        return self.get_max_trade_risk()
+
+    def estimate_stop_loss_risk(
+        self,
+        symbol: str,
+        order_type: int,
+        volume: float,
+        entry_price: float,
+        stop_loss: float,
+    ) -> Optional[float]:
+        """Estimate loss at SL using MT5's contract calculation.
+        
+        Validates order direction, positive prices, and expected signed broker loss.
+        Does NOT use abs() to hide wrong-side SL.
+        """
+        if not MT5_AVAILABLE:
+            return None
+        if not (math.isfinite(volume) and math.isfinite(entry_price) and math.isfinite(stop_loss)):
+            return None
+        if volume <= 0 or entry_price <= 0 or stop_loss <= 0:
+            return None
+        if order_type not in (0, 1):
+            return None
+
+        # Validate stop_loss direction vs order_type
+        # 0 = BUY: stop_loss must be below entry_price
+        # 1 = SELL: stop_loss must be above entry_price
+        if order_type == 0 and stop_loss >= entry_price:
+            logger.warning(f"[{symbol}] BUY stop loss {stop_loss} >= entry {entry_price} (wrong side)")
+            return None
+        if order_type == 1 and stop_loss <= entry_price:
+            logger.warning(f"[{symbol}] SELL stop loss {stop_loss} <= entry {entry_price} (wrong side)")
+            return None
+
+        info = self._get_symbol_info(symbol)
+        actual_symbol = info.name if info is not None else symbol
+
+        try:
+            estimated = mt5.order_calc_profit(
+                order_type, actual_symbol, volume, entry_price, stop_loss
+            )
+        except Exception as exc:
+            logger.warning(f"[{symbol}] order_calc_profit exception: {exc}")
+            return None
+
+        if estimated is None or not math.isfinite(estimated):
+            return None
+
+        # Broker returns negative profit for a stop loss
+        if estimated >= 0:
+            logger.warning(f"[{symbol}] SL calculation returned non-negative profit ({estimated}); expected loss")
+            return None
+
+        loss = -float(estimated)
+        if getattr(self.settings, "MT5_CENT_ACCOUNT", False):
+            loss /= 100.0
+
+        return loss if loss > 0 and math.isfinite(loss) else None
 
     def _estimate_stop_loss_risk(
         self,
@@ -382,20 +480,63 @@ class MT5Trader:
         entry_price: float,
         stop_loss: float,
     ) -> Optional[float]:
-        """Estimate loss at SL using MT5's contract calculation."""
-        if not MT5_AVAILABLE or volume <= 0 or entry_price <= 0 or stop_loss <= 0:
+        return self.estimate_stop_loss_risk(symbol, order_type, volume, entry_price, stop_loss)
+
+    def estimate_profit(
+        self,
+        symbol: str,
+        order_type: int,
+        volume: float,
+        entry_price: float,
+        target_price: float,
+    ) -> Optional[float]:
+        """Estimate profit at TP using MT5's contract calculation.
+        
+        Validates order direction, positive prices, and expected positive broker profit.
+        """
+        if not MT5_AVAILABLE:
+            return None
+        if not (math.isfinite(volume) and math.isfinite(entry_price) and math.isfinite(target_price)):
+            return None
+        if volume <= 0 or entry_price <= 0 or target_price <= 0:
+            return None
+        if order_type not in (0, 1):
             return None
 
-        estimated = mt5.order_calc_profit(
-            order_type, symbol, volume, entry_price, stop_loss
-        )
-        if estimated is None:
+        # Validate target direction
+        # 0 = BUY: target_price must be above entry_price
+        # 1 = SELL: target_price must be below entry_price
+        if order_type == 0 and target_price <= entry_price:
+            logger.warning(f"[{symbol}] BUY target price {target_price} <= entry {entry_price} (wrong side)")
+            return None
+        if order_type == 1 and target_price >= entry_price:
+            logger.warning(f"[{symbol}] SELL target price {target_price} >= entry {entry_price} (wrong side)")
             return None
 
-        risk = abs(float(estimated))
+        info = self._get_symbol_info(symbol)
+        actual_symbol = info.name if info is not None else symbol
+
+        try:
+            estimated = mt5.order_calc_profit(
+                order_type, actual_symbol, volume, entry_price, target_price
+            )
+        except Exception as exc:
+            logger.warning(f"[{symbol}] order_calc_profit exception: {exc}")
+            return None
+
+        if estimated is None or not math.isfinite(estimated):
+            return None
+
+        # Broker must return positive profit for a profit target
+        if estimated <= 0:
+            logger.warning(f"[{symbol}] TP calculation returned non-positive profit ({estimated})")
+            return None
+
+        profit = float(estimated)
         if getattr(self.settings, "MT5_CENT_ACCOUNT", False):
-            risk /= 100.0
-        return risk if risk > 0 else None
+            profit /= 100.0
+
+        return profit if profit > 0 and math.isfinite(profit) else None
     
     def _validate_stops(self, symbol: str, price: float, sl: float, tp: float, is_buy: bool) -> tuple:
         """Validate and adjust SL/TP to meet broker's minimum stop distance
@@ -741,16 +882,19 @@ class MT5Trader:
                 "reason": "risk_check_unavailable",
             }
 
+        account = mt5.account_info()
+        currency = getattr(account, "currency", "USD") if account else "USD"
+
         if estimated_risk > max_risk:
             logger.warning(
                 f"🚫 [{symbol}] Risk budget exceeded: estimated SL loss "
-                f"${estimated_risk:.2f} > allowed ${max_risk:.2f}; skipping"
+                f"{estimated_risk:.2f} {currency} > allowed {max_risk:.2f} {currency}; skipping"
             )
             return {
                 "success": False,
                 "error": (
-                    f"Minimum lot risks ${estimated_risk:.2f}, "
-                    f"budget ${max_risk:.2f}"
+                    f"Minimum lot risks {estimated_risk:.2f} {currency}, "
+                    f"budget {max_risk:.2f} {currency}"
                 ),
                 "reason": "minimum_lot_exceeds_risk_budget",
                 "estimated_risk": round(estimated_risk, 2),
