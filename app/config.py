@@ -4,7 +4,7 @@ Configuration module for Automate Analysis Forex
 from pathlib import Path
 from typing import List
 from datetime import datetime, timedelta
-from pydantic import ConfigDict
+from pydantic import ConfigDict, field_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 from loguru import logger
@@ -320,6 +320,29 @@ class Settings(BaseSettings):
     AI_SUPERVISOR_AUTO_APPLY: bool = False
     AI_SUPERVISOR_INTERVAL_HOURS: int = 6
     AI_SUPERVISOR_INITIAL_DELAY_MINUTES: int = 30
+
+    # ===== Per-Signal AI Review =====
+    # Pre-order sanity check per candidate signal.
+    # Mode: "OFF" (default, preserves existing behavior), "SHADOW" (records advice, never blocks), "REQUIRED" (fails closed unless valid APPROVE)
+    SIGNAL_AI_REVIEW_MODE: str = "OFF"
+    SIGNAL_AI_REVIEW_API_URL: str = ""   # Falls back to AI_SUPERVISOR_API_URL if empty
+    SIGNAL_AI_REVIEW_API_KEY: str = ""   # Falls back to AI_SUPERVISOR_API_KEY if empty
+    SIGNAL_AI_REVIEW_MODEL: str = ""     # Falls back to AI_SUPERVISOR_MODEL if empty
+    SIGNAL_AI_REVIEW_TIMEOUT_SECONDS: float = 10.0  # Total wall-clock timeout (1.0 to 30.0s)
+    SIGNAL_AI_REVIEW_MAX_CONCURRENCY: int = 2       # Max concurrent in-flight requests (1 to 5)
+    SIGNAL_AI_REVIEW_CACHE_TTL_SECONDS: int = 180   # Approval cache TTL (10 to 600s)
+    SIGNAL_AI_REVIEW_MAX_CACHE_ENTRIES: int = 100   # Max in-memory cache size
+
+    @field_validator("SIGNAL_AI_REVIEW_MODE")
+    @classmethod
+    def validate_signal_ai_review_mode(cls, v: str) -> str:
+        if not isinstance(v, str):
+            raise ValueError(f"SIGNAL_AI_REVIEW_MODE must be a string, got {type(v)}")
+        mode = v.upper().strip()
+        allowed = {"OFF", "SHADOW", "REQUIRED"}
+        if mode not in allowed:
+            raise ValueError(f"Invalid SIGNAL_AI_REVIEW_MODE '{v}'. Must be one of {allowed}")
+        return mode
 
     # Required for every HTTP mutation, including broker and training routes.
     ADMIN_API_KEY: str = ""

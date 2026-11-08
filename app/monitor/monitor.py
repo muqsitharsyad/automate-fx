@@ -3,6 +3,7 @@ Market Monitor Module - Continuous real-time market monitoring
 """
 import asyncio
 import json
+import math
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -45,6 +46,21 @@ from .decisions import DecisionScan
 ACTIVE_SIGNALS_FILE = DATA_DIR / "active_signals.json"
 TRADE_HISTORY_FILE = HISTORY_DIR / "trade_history.json"
 SIGNAL_HISTORY_FILE = HISTORY_DIR / "signal_history.json"
+
+
+def _is_expired(dt: Optional[datetime]) -> bool:
+    if dt is None:
+        return False
+    if dt.tzinfo is not None:
+        from datetime import timezone
+        return datetime.now(timezone.utc) >= dt.astimezone(timezone.utc)
+    return datetime.now() >= dt
+
+
+def _is_still_valid(dt: Optional[datetime]) -> bool:
+    if dt is None:
+        return False
+    return not _is_expired(dt)
 
 
 class MarketMonitor:
@@ -301,7 +317,7 @@ class MarketMonitor:
                 continue
 
             # Skip if expired
-            if signal.valid_until and now >= signal.valid_until:
+            if _is_expired(signal.valid_until):
                 continue
 
             # Skip non-actionable signals
@@ -313,7 +329,11 @@ class MarketMonitor:
             signal_age_minutes = 0
             if hasattr(signal, 'created_at') and signal.created_at:
                 created = signal.created_at if isinstance(signal.created_at, datetime) else datetime.fromisoformat(str(signal.created_at))
-                signal_age_minutes = (now - created).total_seconds() / 60
+                if created.tzinfo is not None:
+                    from datetime import timezone
+                    signal_age_minutes = (datetime.now(timezone.utc) - created.astimezone(timezone.utc)).total_seconds() / 60
+                else:
+                    signal_age_minutes = (datetime.now() - created).total_seconds() / 60
                 # Max retry age per timeframe
                 max_retry_age = {'H1': 30, 'H4': 60, 'D1': 120}.get(
                     getattr(signal, 'timeframe', 'H1'), 45)
@@ -338,6 +358,12 @@ class MarketMonitor:
                 continue
 
             if not self._should_send_signal(signal):
+                continue
+
+            permitted, gate_reason, review = await self._gate_signal_with_ai(signal)
+            if not permitted:
+                logger.info(f"⏭️ Skip retry {key}: AI review gate ({gate_reason})")
+                self._record_decision(signal.pair, getattr(signal, "timeframe", "H1"), "rejected", gate_reason)
                 continue
 
             retry_count += 1
@@ -445,6 +471,7 @@ class MarketMonitor:
                 "is_probationary": getattr(signal, 'is_probationary', False),
                 "live_perf_multiplier": getattr(signal, 'live_perf_multiplier', 1.0),
                 "strategy_mode": getattr(signal, 'strategy_mode', None),
+                "ai_review": getattr(signal, 'ai_review', None),
                 "status": "traded" if traded else ("skipped" if skip_reason else "sent")
             }
 
@@ -1178,8 +1205,7 @@ class MarketMonitor:
                 existing_signal is not None
                 and existing_signal.notified
                 and existing_signal.side not in [SignalSide.NONE, SignalSide.WAIT]
-                and existing_signal.valid_until is not None
-                and datetime.now() < existing_signal.valid_until
+                and _is_still_valid(existing_signal.valid_until)
             )
 
             # Determine if we should update last_signals
@@ -1214,6 +1240,11 @@ class MarketMonitor:
                     return
                 existing_pos = mt5_trader.get_existing_position_for_symbol(signal.pair)
                 if not existing_pos:
+                    permitted, gate_reason, review = await self._gate_signal_with_ai(signal)
+                    if not permitted:
+                        logger.info(f"🛑 AI Review rejected manual retry for {signal.pair}: {gate_reason}")
+                        self._record_decision(signal.pair, tf, "rejected", gate_reason)
+                        return
                     logger.info(f"🔄 Retrying untraded signal: {signal.pair} {tf} {existing_signal.side.value}")
                     try:
                         signal.notified = True
@@ -1258,20 +1289,25 @@ class MarketMonitor:
 
                     # Execute MT5 auto trade if enabled
                     if self.settings.MT5_AUTO_TRADE:
-                        try:
-                            trade_result = await mt5_trader.execute_signal(signal)
-                            if trade_result.get('success'):
-                                signal.traded = True
-                                signal.trade_ticket = trade_result.get('ticket')
-                                traded = True
-                                trade_ticket = trade_result.get('ticket')
-                                self.last_signals[key] = signal  # Update with traded status
-                                self._save_active_signals()  # Persist traded status
-                                logger.info(f"🤖 MT5 Auto trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
-                            else:
-                                logger.warning(f"MT5 trade failed: {trade_result.get('error')}")
-                        except Exception as e:
-                            logger.error(f"MT5 auto trade error: {e}")
+                        permitted, gate_reason, review = await self._gate_signal_with_ai(signal)
+                        if not permitted:
+                            logger.info(f"🛑 AI Review rejected manual trade for {signal.pair}: {gate_reason}")
+                            self._record_decision(signal.pair, tf, "rejected", gate_reason)
+                        else:
+                            try:
+                                trade_result = await mt5_trader.execute_signal(signal)
+                                if trade_result.get('success'):
+                                    signal.traded = True
+                                    signal.trade_ticket = trade_result.get('ticket')
+                                    traded = True
+                                    trade_ticket = trade_result.get('ticket')
+                                    self.last_signals[key] = signal  # Update with traded status
+                                    self._save_active_signals()  # Persist traded status
+                                    logger.info(f"🤖 MT5 Auto trade executed: {signal.pair} {signal.side.value} - Ticket: {trade_result.get('ticket')}")
+                                else:
+                                    logger.warning(f"MT5 trade failed: {trade_result.get('error')}")
+                            except Exception as e:
+                                logger.error(f"MT5 auto trade error: {e}")
 
                     # Save signal to history file
                     self._save_signal_history(signal, traded=traded, trade_ticket=trade_ticket)
@@ -1669,6 +1705,239 @@ class MarketMonitor:
             logger.error(f"Error collecting signal for {pair} {timeframe}: {e}")
             return None
 
+    async def _gate_signal_with_ai(self, signal: Signal) -> Tuple[bool, str, Optional[Any]]:
+        """Gate order execution with bounded per-signal AI review.
+
+        Modes:
+          OFF: Passthrough, no AI review calls.
+          SHADOW: Calls reviewer, records advice/verdict, but never blocks execution.
+          REQUIRED: Fail-closed gate. Permits execution ONLY IF fresh valid APPROVE verdict
+                    is received; rejects on VETO, timeout, malformed payload, extra keys, or error.
+
+        Immediately after awaiting review, validates snapshot integrity, signal age,
+        and broker portfolio risk limits at the execution boundary.
+
+        Candidate Setup Advisory Contract:
+        Approval is an advisory gate on candidate signal setup, not an invented exact-order
+        guarantee. Downstream MT5 execution (execute_signal) retains authoritative broker
+        protections (margin adjustment, volume normalization, entry deviation filter,
+        and broker stop validation).
+        """
+        raw_mode = getattr(self.settings, "SIGNAL_AI_REVIEW_MODE", "OFF")
+        if not isinstance(raw_mode, str):
+            logger.error(f"[ai_review] Invalid SIGNAL_AI_REVIEW_MODE type: {type(raw_mode)}")
+            return False, "invalid_configured_mode", None
+        mode = raw_mode.upper().strip()
+        if mode not in ("OFF", "SHADOW", "REQUIRED"):
+            logger.error(f"[ai_review] Unknown review mode '{raw_mode}'; failing closed")
+            return False, "invalid_configured_mode", None
+        if mode == "OFF":
+            return True, "review_disabled", None
+
+        # Check real broker identity from live terminal if connected
+        initial_broker_info = None
+        if mt5_trader.connected:
+            try:
+                initial_broker_info = mt5_trader.get_account_info()
+            except Exception as e:
+                logger.error(f"[ai_review] Failed to get live broker account info: {e}")
+                initial_broker_info = None
+
+            if mode == "REQUIRED" and initial_broker_info is None:
+                logger.error("🚫 Live broker account info unavailable before AI review")
+                return False, "broker_identity_unavailable", None
+
+        from ..trade_evidence import account_scope
+        initial_scope = account_scope(self.settings)
+        if mode == "REQUIRED" and initial_scope is None:
+            logger.error("🚫 Configured account scope invalid in settings")
+            return False, "invalid_account_scope", None
+
+        # Verify live broker matches configured settings scope if both available
+        if initial_broker_info and initial_scope:
+            b_login = str(initial_broker_info.get("login", ""))
+            b_server = str(initial_broker_info.get("server", ""))
+            s_login = str(initial_scope.get("account_login", ""))
+            s_server = str(initial_scope.get("account_server", ""))
+            if b_login != s_login or b_server != s_server:
+                logger.error(
+                    f"🚫 Broker identity mismatch with configured settings: "
+                    f"broker={b_login}:{b_server}, settings={s_login}:{s_server}"
+                )
+                if mode == "REQUIRED":
+                    return False, "account_switched", None
+
+        if initial_broker_info:
+            scope_str = f"{initial_broker_info.get('login')}:{initial_broker_info.get('server')}"
+        elif initial_scope:
+            scope_str = f"{initial_scope.get('account_login')}:{initial_scope.get('account_server')}"
+        else:
+            scope_str = ""
+
+        from ..signals.ai_review import build_candidate_snapshot, hash_candidate_snapshot, get_signal_ai_reviewer
+        try:
+            pre_snapshot = build_candidate_snapshot(signal, scope_str)
+            pre_hash = hash_candidate_snapshot(pre_snapshot)
+        except Exception as e:
+            logger.error(f"[ai_review] Failed to build candidate snapshot: {e}")
+            if mode == "REQUIRED":
+                return False, "invalid_signal_payload", None
+            return True, "invalid_signal_payload", None
+
+        # Capture immutable copies of order fields & TP tiers before await
+        pre_tp = signal.take_profit
+        pre_tp1 = signal.take_profit_1
+        pre_tp2 = signal.take_profit_2
+        pre_tp3 = signal.take_profit_3
+        pre_tp_levels = [dict(lvl) for lvl in signal.take_profit_levels] if signal.take_profit_levels else []
+
+        reviewer = get_signal_ai_reviewer(self.settings)
+        review = await reviewer.review_signal(signal, self.settings, scope_str)
+
+        # Attach review evidence to signal for audit and transparency
+        signal.ai_review = {
+            "mode": review.mode,
+            "decision": review.decision,
+            "reason": review.reason,
+            "risk_flags": review.risk_flags,
+            "confidence": review.confidence,
+            "cached": review.cached,
+            "latency_ms": review.latency_ms,
+        }
+
+        if mode == "REQUIRED" and not review.is_executed_permitted:
+            logger.info(
+                f"🛑 AI Review rejected signal {signal.pair} {signal.timeframe}: "
+                f"decision={review.decision}, reason={review.reason}"
+            )
+            return False, review.reason or "ai_veto", review
+
+        # ===== POST-AWAIT RECHECKS AT THE AUTHORITATIVE BROKER BOUNDARY =====
+        # 1. Real broker identity & settings switch check
+        if mt5_trader.connected:
+            try:
+                current_broker_info = mt5_trader.get_account_info()
+            except Exception as e:
+                logger.error(f"[ai_review] Failed to re-query MT5 account info post-await: {e}")
+                current_broker_info = None
+
+            if mode == "REQUIRED" and current_broker_info is None:
+                logger.error("🚫 Live broker account info unavailable post-await")
+                return False, "broker_identity_unavailable", review
+
+            if initial_broker_info and current_broker_info:
+                if (
+                    str(current_broker_info.get("login", "")) != str(initial_broker_info.get("login", ""))
+                    or str(current_broker_info.get("server", "")) != str(initial_broker_info.get("server", ""))
+                ):
+                    logger.error(
+                        f"🚫 Live broker account switched during AI review wait: "
+                        f"was {initial_broker_info.get('login')}:{initial_broker_info.get('server')}, "
+                        f"now {current_broker_info.get('login')}:{current_broker_info.get('server')}"
+                    )
+                    return False, "account_switched", review
+
+        current_scope = account_scope(self.settings)
+        if mode == "REQUIRED" and current_scope is None:
+            return False, "invalid_account_scope", review
+
+        if initial_scope and current_scope:
+            if (
+                str(current_scope.get("account_login", "")) != str(initial_scope.get("account_login", ""))
+                or str(current_scope.get("account_server", "")) != str(initial_scope.get("account_server", ""))
+            ):
+                logger.error("🚫 Configured account scope switched during AI review wait")
+                return False, "account_switched", review
+
+        if mt5_trader.connected and current_broker_info and current_scope:
+            if (
+                str(current_broker_info.get("login", "")) != str(current_scope.get("account_login", ""))
+                or str(current_broker_info.get("server", "")) != str(current_scope.get("account_server", ""))
+            ):
+                logger.error("🚫 Broker identity does not match configured scope post-await")
+                return False, "account_switched", review
+
+        # 2. Timezone-aware/naive robust expiry check sharing project clock contract
+        if signal.valid_until is not None and _is_expired(signal.valid_until):
+            logger.warning(f"🚫 Signal expired during AI review wait: {signal.pair} {signal.timeframe}")
+            return False, "signal_expired", review
+
+        # 3. Payload & TP tiers mutation check
+        try:
+            post_snapshot = build_candidate_snapshot(signal, scope_str)
+            post_hash = hash_candidate_snapshot(post_snapshot)
+            if post_hash != pre_hash:
+                logger.error(f"🚫 Signal payload mutated during AI review wait: {signal.pair} {signal.timeframe}")
+                return False, "signal_mutated", review
+        except Exception:
+            return False, "signal_mutated", review
+
+        post_tp_levels = [dict(lvl) for lvl in signal.take_profit_levels] if signal.take_profit_levels else []
+        if (
+            signal.take_profit != pre_tp
+            or signal.take_profit_1 != pre_tp1
+            or signal.take_profit_2 != pre_tp2
+            or signal.take_profit_3 != pre_tp3
+            or post_tp_levels != pre_tp_levels
+        ):
+            logger.error(f"🚫 Take profit tiers mutated during AI review wait: {signal.pair} {signal.timeframe}")
+            return False, "signal_mutated", review
+
+        # 4. Read-only authoritative quote freshness & positions race checks
+        if mt5_trader.connected:
+            is_buy = (signal.side == SignalSide.LONG)
+            current_price = mt5_trader.get_current_price(signal.pair, is_buy=is_buy)
+            if (
+                current_price is None
+                or not isinstance(current_price, (int, float))
+                or not math.isfinite(current_price)
+                or current_price <= 0
+            ):
+                if mode == "REQUIRED":
+                    logger.warning(f"🚫 Quote unavailable or invalid for {signal.pair}")
+                    return False, "unknown_quote", review
+            else:
+                initial_tp = signal.take_profit_3 or signal.take_profit
+                if is_buy:
+                    if signal.stop_loss is not None and current_price <= signal.stop_loss:
+                        logger.warning(f"🚫 Stale quote: current price {current_price} breached SL {signal.stop_loss} for {signal.pair}")
+                        return False, "stale_quote", review
+                    if initial_tp is not None and current_price >= initial_tp:
+                        logger.warning(f"🚫 Stale quote: current price {current_price} breached TP {initial_tp} for {signal.pair}")
+                        return False, "stale_quote", review
+                else:
+                    if signal.stop_loss is not None and current_price >= signal.stop_loss:
+                        logger.warning(f"🚫 Stale quote: current price {current_price} breached SL {signal.stop_loss} for {signal.pair}")
+                        return False, "stale_quote", review
+                    if initial_tp is not None and current_price <= initial_tp:
+                        logger.warning(f"🚫 Stale quote: current price {current_price} breached TP {initial_tp} for {signal.pair}")
+                        return False, "stale_quote", review
+
+            try:
+                existing = mt5_trader.get_existing_position_for_symbol(signal.pair)
+                if existing:
+                    logger.info(f"⏭️ Position opened during AI review wait for {signal.pair}")
+                    return False, "existing_position", review
+            except Exception as e:
+                logger.error(f"🚫 Failed to query existing positions for {signal.pair}: {e}")
+                if mode == "REQUIRED":
+                    return False, "unknown_positions", review
+
+        limits = self._get_effective_limits()
+        if self._get_open_positions_count() >= limits["max_open_positions"]:
+            logger.info("🛑 Max open positions reached after AI review wait")
+            return False, "position_limit", review
+
+        if self._get_daily_risk_exposure() >= limits["max_daily_risk_percent"]:
+            logger.info("🛑 Max daily risk reached after AI review wait")
+            return False, "portfolio_risk", review
+
+        if not self._check_daily_loss_limit():
+            logger.info("🛑 Daily loss limit reached after AI review wait")
+            return False, "daily_loss_limit", review
+
+        return True, "approved" if mode == "REQUIRED" else "shadow_advisory", review
+
     async def _process_signal(self, signal: Signal):
         """Process a single signal - send notification and execute trade"""
         key = f"{signal.pair}_{signal.timeframe}"
@@ -1691,8 +1960,7 @@ class MarketMonitor:
             existing_signal is not None
             and existing_signal.notified
             and existing_signal.side not in [SignalSide.NONE, SignalSide.WAIT]
-            and existing_signal.valid_until is not None
-            and datetime.now() < existing_signal.valid_until
+            and _is_still_valid(existing_signal.valid_until)
         )
 
         # If existing signal is notified but NOT traded, retry with FRESH signal data
@@ -1715,6 +1983,12 @@ class MarketMonitor:
                         f"One position per symbol enforced."
                     )
                     self._record_decision(signal.pair, signal.timeframe, "rejected", "existing_position")
+                    return
+
+                permitted, gate_reason, review = await self._gate_signal_with_ai(signal)
+                if not permitted:
+                    logger.info(f"🛑 AI Review rejected retry for {signal.pair} {signal.timeframe}: {gate_reason}")
+                    self._record_decision(signal.pair, signal.timeframe, "rejected", gate_reason)
                     return
 
                 logger.info(f"🔄 Retrying untraded signal: {signal.pair} {signal.timeframe} {signal.side.value} "
@@ -1793,6 +2067,13 @@ class MarketMonitor:
 
             # Execute MT5 FIRST, then notify Telegram with actual values
             if self.settings.MT5_AUTO_TRADE:
+                permitted, gate_reason, review = await self._gate_signal_with_ai(signal)
+                if not permitted:
+                    skip_reason = f"AI Review: {gate_reason}"
+                    self._record_decision(signal.pair, signal.timeframe, "rejected", gate_reason)
+                    self._save_signal_history(signal, traded=False, skip_reason=skip_reason)
+                    return
+
                 try:
                     trade_result = await mt5_trader.execute_signal(signal)
                     if trade_result.get('success'):

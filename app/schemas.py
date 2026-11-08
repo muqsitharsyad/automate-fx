@@ -162,7 +162,8 @@ class Signal(BaseModel):
     live_perf_ratio: Optional[float] = None    # live_WR / backtest_WR (None if N/A)
     live_perf_multiplier: float = 1.0          # Live performance lot multiplier (0..1)
     strategy_mode: Optional[str] = None        # AGGRESSIVE / HYBRID / PRO_TRADER
-    
+    ai_review: Optional[Dict[str, Any]] = None  # Pre-order AI review verdict and evidence
+
     @model_validator(mode='before')
     @classmethod
     def sanitize_floats(cls, data: Any) -> Any:
