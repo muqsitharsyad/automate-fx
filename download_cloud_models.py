@@ -204,14 +204,17 @@ def _promotion_decision(candidate: dict, existing: dict | None, settings: object
             if (None in (min_delta, min_n, min_cv, min_wr) or not min_n.is_integer()):
                 raise ValueError("Invalid promotion configuration")
             keys = ("evaluation_first_bar", "evaluation_last_bar", "test_samples", "evaluation_protocol")
+            cand_prov = candidate.get("training_provenance") or {}
+            exist_prov = existing.get("training_provenance") or {} if existing else {}
             comparable = bool(existing and existing.get("evidence_valid")
                               and candidate.get("evidence_valid")
                               and all(candidate.get(k) is not None and candidate.get(k) == existing.get(k)
                                       for k in keys)
                               and candidate.get("evaluation_protocol")
                               and candidate.get("simulation_protocol") == existing.get("simulation_protocol")
-                              and candidate["training_provenance"].get("label_horizon_bars")
-                              == existing["training_provenance"].get("label_horizon_bars"))
+                              and cand_prov.get("label_horizon_bars") == exist_prov.get("label_horizon_bars")
+                              and cand_prov.get("target_type") == exist_prov.get("target_type")
+                              and cand_prov.get("execution_contract") == exist_prov.get("execution_contract"))
             if comparable:
                 # An explicit complete window/protocol is required, not just a
                 # shared start bar or a training-dependent sample count.
@@ -258,15 +261,16 @@ def _promotion_decision(candidate: dict, existing: dict | None, settings: object
                      "candidate": candidate, "existing": existing}
 
 
-def _should_promote_model(candidate: Path, existing: Path) -> tuple[bool, dict]:
+def _should_promote_model(candidate: Path, existing: Path, settings: object = None) -> tuple[bool, dict]:
     """Shared cloud/local gate. No config failure may enable installation."""
     candidate_score = _load_artifact_score(candidate)
     existing_score = _load_artifact_score(existing) if existing.exists() else None
-    try:
-        from app.config import get_settings
-        settings = get_settings()
-    except Exception:
-        settings = None
+    if settings is None:
+        try:
+            from app.config import get_settings
+            settings = get_settings()
+        except Exception:
+            settings = None
     promote, record = _promotion_decision(candidate_score, existing_score, settings)
     record.update(timestamp=datetime.now().isoformat(), model=existing.name)
     return promote, record

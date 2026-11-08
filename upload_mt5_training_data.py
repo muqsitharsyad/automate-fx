@@ -40,6 +40,7 @@ REMOTE_SYNC_FILES = [
     "app/ml/freshness.py",
     "app/monitor/model_lifecycle.py",
     "app/ml/features.py",
+    "app/ml/execution_outcome.py",
     "app/trade_evidence.py",
     "app/trading/mt5_trader.py",
     "app/ai_supervisor.py",

@@ -447,7 +447,9 @@ class EnsembleTrainer:
             logger.debug(f"Adaptive n_bars failed: {e}, using base={base_n_bars}")
             return base_n_bars
     
-    def train(self, df: pd.DataFrame, pair: str, timeframe: str, n_bars: int = None) -> Dict[str, Any]:
+    def train(self, df: pd.DataFrame, pair: str, timeframe: str, n_bars: int = None,
+              settings: Any = None, execution_contract: Dict[str, Any] = None,
+              use_execution_outcomes: bool = True, **kwargs) -> Dict[str, Any]:
         """
         Train ensemble models
         
@@ -462,25 +464,63 @@ class EnsembleTrainer:
         """
         logger.info(f"Training models for {pair} {timeframe}")
         
-        # Get optimal parameters for timeframe
-        optimal_n_bars, optimal_threshold = self._get_timeframe_params(timeframe)
-        if n_bars is None:
-            n_bars = optimal_n_bars
-            # Adapt n_bars based on recent volatility regime
-            n_bars = self._get_adaptive_n_bars(df, timeframe, n_bars)
-        
-        logger.info(f"Using n_bars={n_bars}, threshold={optimal_threshold} for {timeframe}")
+        # Check invalid n_bars (reject bool, non-int, <= 0)
+        if n_bars is not None:
+            if isinstance(n_bars, bool) or not isinstance(n_bars, (int, np.integer)) or int(n_bars) <= 0:
+                raise ValueError(f"Invalid n_bars {n_bars!r}: horizon must be a positive integer, not boolean or <= 0")
+
+        if settings is None:
+            from app.config import get_settings as _get_settings_policy
+            settings = _get_settings_policy()
+        self.settings = settings
+
+        if use_execution_outcomes:
+            from .evaluation import replay_execution_contract
+            if execution_contract is None:
+                execution_contract = replay_execution_contract(settings, timeframe, pair)
+            else:
+                execution_contract = dict(execution_contract)
+            contract_horizon = int(execution_contract.get('max_hold_bars', 0))
+            if contract_horizon <= 0:
+                raise ValueError(f"Invalid contract max_hold_bars: {contract_horizon}")
+
+            if n_bars is not None:
+                passed_horizon = int(n_bars)
+                if passed_horizon != contract_horizon and kwargs.get('target_type') != 'research_target':
+                    raise ValueError(f"Conflicting horizon: supplied n_bars={passed_horizon} != contract max_hold_bars={contract_horizon}")
+                horizon = passed_horizon
+            else:
+                horizon = contract_horizon
+                n_bars = horizon
+            self.execution_contract = execution_contract
+            optimal_threshold = float(getattr(settings, 'LABEL_RETURN_THRESHOLD', 0.001))
+            target_type = kwargs.get('target_type', 'execution_outcome')
+        else:
+            optimal_n_bars, optimal_threshold = self._get_timeframe_params(timeframe)
+            if n_bars is None:
+                n_bars = optimal_n_bars
+                n_bars = self._get_adaptive_n_bars(df, timeframe, n_bars)
+            horizon = int(n_bars)
+            target_type = kwargs.get('target_type', 'standard')
+            self.execution_contract = execution_contract
+
+        logger.info(f"Using {target_type} target: horizon={n_bars} for {timeframe}")
         self.training_provenance = {
             'data_source': df.attrs.get('data_source', 'unknown'),
             'data_first_bar': df.index[0].isoformat() if len(df) and hasattr(df.index[0], 'isoformat') else None,
             'data_last_bar': df.index[-1].isoformat() if len(df) and hasattr(df.index[-1], 'isoformat') else None,
             'raw_rows': len(df),
             'label_horizon_bars': int(n_bars),
+            'target_type': target_type,
+            'execution_contract': execution_contract,
         }
         
-        # Prepare data with timeframe-appropriate threshold + pair/timeframe for label alignment
+        # Prepare data with SAME parameters as training (including pair/timeframe for label alignment)
         X, y = prepare_training_data(df, n_bars=n_bars, threshold=optimal_threshold,
-                                     pair=pair, timeframe=timeframe)
+                                     pair=pair, timeframe=timeframe,
+                                     use_execution_outcomes=use_execution_outcomes,
+                                     settings=settings, execution_contract=execution_contract,
+                                     **kwargs)
         
         # Minimum samples varies by timeframe (D1 has much less data than H1)
         min_samples = {
@@ -1128,7 +1168,9 @@ class EnsembleTrainer:
         return confirmed, f"MTF {'OK' if confirmed else 'FAIL'} ({agreements}/{opinions} need {needed}; available={','.join(bias)})"
 
     def backtest(self, df: pd.DataFrame, test_size: float = 0.2, timeframe: str = 'H1', 
-                 min_confidence: float = None, pair: str = None, disable_filters: bool = False) -> Dict[str, Any]:
+                 min_confidence: float = None, pair: str = None, disable_filters: bool = False,
+                 settings: Optional[Any] = None, execution_contract: Optional[Dict[str, Any]] = None,
+                 **kwargs) -> Dict[str, Any]:
         """
         Replay a frozen model; independent only with a verified outer holdout.
 
@@ -1155,16 +1197,26 @@ class EnsembleTrainer:
             Backtest results with realistic metrics
         """
         from .features import prepare_training_data
-        from ..config import get_settings as _get_settings_local
         
         if not self.models:
             return {'error': 'No models loaded'}
 
-        # Resolve confidence thresholds from settings so backtest matches the
-        # live generator's per-timeframe signal gate.
-        _settings_for_conf = _get_settings_local()
+        if settings is None:
+            settings = getattr(self, 'settings', None)
+            if settings is None:
+                from ..config import get_settings as _get_settings_local
+                settings = _get_settings_local()
+
+        if execution_contract is None:
+            execution_contract = getattr(self, 'execution_contract', None)
+            if execution_contract is None:
+                from .evaluation import replay_execution_contract
+                execution_contract = replay_execution_contract(settings, timeframe, pair)
+            else:
+                execution_contract = dict(execution_contract)
+
         confidence_override = min_confidence is not None
-        policy_minimum, max_confidence = replay_confidence_bounds(_settings_for_conf, timeframe)
+        policy_minimum, max_confidence = replay_confidence_bounds(settings, timeframe)
         if min_confidence is None:
             min_confidence = policy_minimum
         
@@ -1208,8 +1260,11 @@ class EnsembleTrainer:
         df = df_with_indicators
         
         # Prepare data with SAME parameters as training (including pair/timeframe for label alignment)
+        use_exec = (self.training_provenance.get('target_type') == 'execution_outcome')
         X, y = prepare_training_data(df_original, n_bars=n_bars, threshold=threshold,
-                                     pair=pair, timeframe=timeframe)
+                                     pair=pair, timeframe=timeframe,
+                                     use_execution_outcomes=use_exec,
+                                     settings=settings, execution_contract=execution_contract)
         
         if len(X) < 100:
             return {'error': 'Insufficient data for backtesting'}
@@ -1318,9 +1373,6 @@ class EnsembleTrainer:
         total_signals = int(tradeable_mask.sum())
         
         # Qualification is a versioned OHLC protocol, not a live-equivalence claim.
-        from .evaluation import replay_execution_contract
-        settings = _settings_for_conf
-        execution_contract = replay_execution_contract(settings, timeframe, pair)
         max_hold_bars = execution_contract['max_hold_bars']
         strategy_mode = execution_contract['strategy_mode']
 
@@ -1638,173 +1690,34 @@ class EnsembleTrainer:
                             filtered_by_market_admission += 1
                             continue
 
-                    # Require the whole horizon before observing any outcomes:
-                    # admitting early exits alone would bias the boundary sample.
-                    if pos + max_hold_bars >= len(df):
-                        incomplete_horizon += 1
+                    # Replay simulation via extracted pure outcome engine
+                    from .execution_outcome import simulate_replay_outcome
+                    side_str = 'BUY' if pred == 2 else 'SELL'
+                    sim_res = simulate_replay_outcome(
+                        df, pos, side_str, timeframe, pair,
+                        settings=settings,
+                        execution_contract=execution_contract,
+                        live_sl_tp_calculator=live_sl_tp_calculator,
+                        SignalSide=SignalSide,
+                        use_next_bar=use_next_bar,
+                    )
+                    if not sim_res['is_executable']:
+                        if sim_res['status'] == 'incomplete_horizon':
+                            incomplete_horizon += 1
+                        else:
+                            simulation_errors += 1
                         continue
 
-                    # Entry price - use NEXT BAR OPEN to mimic real execution
-                    # (signal generated at close of bar `pos`, order fills at open of bar pos+1)
-                    if use_next_bar and (pos + 1) < len(df):
-                        entry = df['open'].iloc[pos + 1]
-                        sim_start_offset = 1  # Entry occurs at this candle's open; its range can stop us out.
-                    else:
-                        entry = df['close'].iloc[pos]
-                        sim_start_offset = 1
-                    
-                    # Calculate SL/TP with the same function used by live signal generation.
-                    if live_sl_tp_calculator and SignalSide:
-                        side = SignalSide.LONG if pred == 2 else SignalSide.SHORT
-                        # Keep enough history for EMA200/ATR while avoiding a full-dataset
-                        # indicator recompute for every simulated trade.
-                        history_start = max(0, pos - 260)
-                        signal_df = df.iloc[history_start:pos + 1].copy()
-                        sl_tp = live_sl_tp_calculator(signal_df, side, timeframe, pair)
-                        signal_close = float(df['close'].iloc[pos])
-                        entry_shift = float(entry) - signal_close
+                    hit_result = sim_res['hit_result']
+                    trade_pnl_r = sim_res['net_pnl_r']
+                    cost_r = sim_res['cost_r']
 
-                        sl = float(sl_tp['stop_loss']) + entry_shift
-                        tp_levels_live = sl_tp.get('tp_levels') or []
-                        if len(tp_levels_live) < 3:
-                            raise ValueError("live SL/TP calculator returned fewer than 3 TP levels")
-                        tp1 = float(tp_levels_live[0]['price']) + entry_shift
-                        tp2 = float(tp_levels_live[1]['price']) + entry_shift
-                        tp3 = float(tp_levels_live[2]['price']) + entry_shift
-                        tp_r_multiples = [float(level.get('r', 0)) for level in tp_levels_live[:3]]
-                        tp_sizes = [float(level.get('size', 0)) for level in tp_levels_live[:3]]
-                        risk = abs(float(entry) - sl)
-                    else:
-                        # Fallback kept only for resilience if the generator module cannot be imported.
-                        atr = df['atr'].iloc[pos] if 'atr' in df.columns and not pd.isna(df['atr'].iloc[pos]) else entry * 0.001
-                        risk = atr * atr_mult
-                        if pred == 2:  # BUY
-                            sl = entry - risk
-                            tp1 = entry + (risk * tp_r_multiples[0])
-                            tp2 = entry + (risk * tp_r_multiples[1])
-                            tp3 = entry + (risk * tp_r_multiples[2])
-                        else:  # SELL
-                            sl = entry + risk
-                            tp1 = entry - (risk * tp_r_multiples[0])
-                            tp2 = entry - (risk * tp_r_multiples[1])
-                            tp3 = entry - (risk * tp_r_multiples[2])
-                    
-                    # Pip value for trailing stop calculation
-                    if pair:
-                        pair_upper = pair.upper()
-                        if 'JPY' in pair_upper or pair_upper == 'XAGUSD':
-                            pip_val = 0.01
-                        elif pair_upper == 'XAUUSD':
-                            pip_val = 0.1
-                        else:
-                            pip_val = 0.0001
-                    else:
-                        pip_val = 0.0001
-                    
-                    trailing_distance = base_trailing_pips * pip_val
-                    
-                    # Simulate forward with TP levels + trailing stop
-                    # Track state: which TPs have been hit, breakeven set, current SL
-                    current_sl = sl
-                    tp1_hit = False
-                    tp2_hit = False
-                    breakeven_set = False
-                    trade_pnl_r = 0.0  # P&L in R-multiples for this trade
-                    hit_result = None
-                    max_favorable_price = entry
-                    
-                    for future_bar in range(sim_start_offset, min(max_hold_bars + sim_start_offset, len(df) - pos)):
-                        future_pos = pos + future_bar
-                        bar_high = df['high'].iloc[future_pos]
-                        bar_low = df['low'].iloc[future_pos]
-                        bar_close = df['close'].iloc[future_pos]
-                        
-                        is_buy = (pred == 2)
-                        if is_buy:
-                            max_favorable_price = max(max_favorable_price, bar_high)
-                        else:
-                            max_favorable_price = min(max_favorable_price, bar_low)
-                        
-                        # Check SL hit first (worst case)
-                        if is_buy:
-                            sl_hit = bar_low <= current_sl
-                        else:
-                            sl_hit = bar_high >= current_sl
-                        
-                        if sl_hit:
-                            # SL hit - calculate P&L based on partials already closed
-                            if breakeven_set:
-                                # After breakeven: SL is at entry or better
-                                # Partials already banked are profit
-                                # Remaining position closes at breakeven (~0R)
-                                hit_result = 'SL_BE'  # SL after breakeven
-                            else:
-                                hit_result = 'SL'
-                                trade_pnl_r -= 1.0  # Full loss = -1R on remaining
-                            break
-                        
-                        # Check TP1 hit
-                        if not tp1_hit:
-                            if (is_buy and bar_high >= tp1) or (not is_buy and bar_low <= tp1):
-                                tp1_hit = True
-                                trade_pnl_r += tp_r_multiples[0] * tp_sizes[0]  # Partial profit
-                                
-                                # Match mt5_trader.py: after TP1, lock a tiered
-                                # portion of initial risk instead of returning to $0.
-                                breakeven_set = True
-                                if is_buy:
-                                    current_sl = max(current_sl, entry + (tp1_lock_r * risk))
-                                else:
-                                    current_sl = min(current_sl, entry - (tp1_lock_r * risk))
-                        
-                        # Check TP2 hit
-                        if tp1_hit and not tp2_hit:
-                            if (is_buy and bar_high >= tp2) or (not is_buy and bar_low <= tp2):
-                                tp2_hit = True
-                                trade_pnl_r += tp_r_multiples[1] * tp_sizes[1]  # Partial profit
-                        
-                        # Check TP3 hit (final target)
-                        if tp2_hit:
-                            if (is_buy and bar_high >= tp3) or (not is_buy and bar_low <= tp3):
-                                trade_pnl_r += tp_r_multiples[2] * tp_sizes[2]  # Final partial
-                                hit_result = 'TP3'
-                                break
-                        
-                        # Apply R-based trailing after breakeven (matching mt5_trader.py)
-                        if breakeven_set and bool(getattr(settings, 'MT5_TRAILING_STOP', True)):
-                            trail_r = trail_phase3_r if tp2_hit else trail_phase2_r if tp1_hit else trail_phase1_r
-                            trailing_distance = trail_r * risk
-                            if is_buy:
-                                proposed_sl = max_favorable_price - trailing_distance
-                                if proposed_sl > current_sl:
-                                    current_sl = proposed_sl
-                            else:
-                                proposed_sl = max_favorable_price + trailing_distance
-                                if proposed_sl < current_sl:
-                                    current_sl = proposed_sl
-                    
-                    # Terminal reason and economic win are different dimensions.
-                    # TP/SL/expired are mutually exclusive terminal event counts.
                     if hit_result == 'TP3':
                         tp_hits += 1
                     elif hit_result in ('SL', 'SL_BE'):
                         sl_hits += 1
-                        if hit_result == 'SL_BE':
-                            remaining_size = 1.0 - tp_sizes[0] - (tp_sizes[1] if tp2_hit else 0)
-                            exit_r = (current_sl - entry) / risk if is_buy else (entry - current_sl) / risk
-                            trade_pnl_r += exit_r * remaining_size
                     else:
                         realistic_expired += 1
-                        final_pos = min(pos + max_hold_bars, len(df) - 1)
-                        final_price = df['close'].iloc[final_pos]
-                        remaining_size = 1.0 - (tp_sizes[0] if tp1_hit else 0) - (tp_sizes[1] if tp2_hit else 0)
-                        exit_r = (final_price - entry) / risk if is_buy else (entry - final_price) / risk
-                        trade_pnl_r += exit_r * remaining_size
-                    
-                    # ===== Apply realistic broker cost (spread + slippage) =====
-                    cost_price = cost_pips_total * pip_val
-                    cost_r = (cost_price / risk) if risk > 0 else 0.0
-                    trade_pnl_r -= cost_r
                     cost_applied_trades += 1
                     cost_total_r += cost_r
 
@@ -2113,6 +2026,7 @@ class EnsembleTrainer:
             'evaluation_last_bar': X_test.index[-1].isoformat() if len(X_test) and hasattr(X_test.index[-1], 'isoformat') else None,
             'evaluation_protocol': {
                 'execution_contract': execution_contract,
+                'target_type': self.training_provenance.get('target_type', 'standard'),
                 'qualification_eligible': not (disable_filters or confidence_override) and bool(live_sl_tp_calculator),
                 'metrics_schema_version': 2, 'label_horizon_bars': int(n_bars),
                 'signal_policy': {
@@ -2343,7 +2257,7 @@ def get_trainer(pair: str, timeframe: str, force_reload: bool = False) -> Ensemb
     return _trainers[key]
 
 
-def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
+def train_model(df: pd.DataFrame, pair: str, timeframe: str, n_bars: Optional[int] = None, settings: Optional[Any] = None, **kwargs) -> Dict[str, Any]:
     """Fit an isolated candidate; install/cache only after holdout and policy approval."""
     
     # Check if shutdown is in progress
@@ -2351,6 +2265,12 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
         logger.warning(f"🛑 Training blocked for {pair} {timeframe} - interpreter shutting down")
         return {'error': 'Training blocked during shutdown', 'status': 'blocked'}
     
+    # Check invalid n_bars (reject bool, non-int, <= 0)
+    if n_bars is not None:
+        if isinstance(n_bars, bool) or not isinstance(n_bars, (int, np.integer)) or int(n_bars) <= 0:
+            logger.error(f"Rejecting invalid n_bars={n_bars!r}: must be a positive integer, not boolean or <= 0")
+            return {'error': f'Invalid n_bars {n_bars!r}: horizon must be a positive integer, not boolean or <= 0', 'status': 'rejected'}
+
     # Acquire lock for this specific model to prevent concurrent training
     model_lock = get_model_lock(pair, timeframe)
     
@@ -2367,12 +2287,36 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
         if not df.index.is_monotonic_increasing or not df.index.is_unique or len(df) < 500:
             return {'error': 'Training requires 500+ uniquely ordered bars for untouched holdout'}
         split = int(len(df) * 0.8)
-        base_horizon, _ = trainer._get_timeframe_params(timeframe)
-        horizon = trainer._get_adaptive_n_bars(df.iloc[:split], timeframe, base_horizon)
-        # Purge targets that could otherwise reach into the held-out population.
+        if settings is None:
+            from app.config import get_settings as _get_settings_policy
+            try:
+                settings = _get_settings_policy()
+            except Exception as exc:
+                return {'error': str(exc), 'status': 'failed', 'promotion': {'promoted': False, 'reason': 'settings_unavailable'}}
+        from .evaluation import replay_execution_contract
+        _contract = kwargs.get('execution_contract')
+        if _contract is None:
+            _contract = replay_execution_contract(settings, timeframe, pair)
+        else:
+            _contract = dict(_contract)
+        contract_horizon = int(_contract.get('max_hold_bars', 0))
+        if contract_horizon <= 0:
+            return {'error': f'Invalid contract max_hold_bars: {contract_horizon}', 'status': 'rejected'}
+
+        if n_bars is not None:
+            passed_horizon = int(n_bars)
+            if passed_horizon != contract_horizon and kwargs.get('target_type') != 'research_target':
+                logger.error(f"Conflicting horizon: supplied n_bars={passed_horizon} != contract max_hold_bars={contract_horizon}")
+                return {
+                    'error': f'Conflicting horizon: supplied n_bars={passed_horizon} does not match execution contract max_hold_bars={contract_horizon}',
+                    'status': 'rejected_conflicting_horizon',
+                }
+            horizon = passed_horizon
+        else:
+            horizon = contract_horizon
         fit_frame = df.iloc[:split - horizon].copy()
         trainer._holdout_boundary = df.index[split]
-        result = trainer.train(fit_frame, pair, timeframe, n_bars=horizon)
+        result = trainer.train(fit_frame, pair, timeframe, n_bars=horizon, settings=settings, execution_contract=_contract, **kwargs)
         result['promotion'] = {'promoted': False, 'reason': 'not_evaluated'}
         
         if 'error' not in result:
@@ -2384,7 +2328,10 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
                 
             try:
                 logger.info(f"🔍 Running auto-backtest for {pair} {timeframe}...")
-                backtest_results = trainer.backtest(df, test_size=0.2, timeframe=timeframe, pair=pair)
+                backtest_results = trainer.backtest(
+                    df, test_size=0.2, timeframe=timeframe, pair=pair,
+                    settings=settings, execution_contract=_contract, **kwargs
+                )
                 if 'error' in backtest_results:
                     # Never let a partial/failed evaluation retain stale approval.
                     backtest_results = {**backtest_results, 'evaluation_verified': False}
@@ -2418,13 +2365,13 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str) -> Dict[str, Any]:
                 # Lazy import avoids coupling trainer module initialization to the
                 # downloader. Local and cloud installs must use the same policy.
                 from download_cloud_models import _should_promote_model
-                from app.config import get_settings as get_promotion_settings
-                # The shared helper has legacy fallback defaults on config errors;
-                # local installation must fail closed rather than enable promotion.
-                policy_settings = get_promotion_settings()
+                policy_settings = settings
                 float(getattr(policy_settings, 'MODEL_PROMOTION_MIN_SCORE_DELTA', -5.0))
                 active_path = MODELS_DIR / f"{pair}_{timeframe}.joblib"
-                promote, record = _should_promote_model(candidate_path, active_path)
+                try:
+                    promote, record = _should_promote_model(candidate_path, active_path, settings=policy_settings)
+                except TypeError:
+                    promote, record = _should_promote_model(candidate_path, active_path)
                 result['promotion'] = record
                 if not promote:
                     logger.info(f"Candidate retained without installation: {record['reason']}")

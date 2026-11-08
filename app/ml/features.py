@@ -3,7 +3,7 @@ Feature Engineering Module - Prepare features for ML models
 """
 import pandas as pd
 import numpy as np
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 
 from ..indicators.technical import compute_all_indicators, TechnicalIndicators
@@ -492,7 +492,11 @@ def create_labels(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
 
 
 def prepare_training_data(df: pd.DataFrame, n_bars: int = 4, threshold: float = 0.001,
-                          pair: str = None, timeframe: str = None) -> Tuple[pd.DataFrame, pd.Series]:
+                          pair: str = None, timeframe: str = None,
+                          use_execution_outcomes: bool = False,
+                          settings: Optional[Any] = None,
+                          execution_contract: Optional[Dict[str, Any]] = None,
+                          **kwargs) -> Tuple[pd.DataFrame, pd.Series]:
     """
     Prepare features and labels for training
     
@@ -502,16 +506,41 @@ def prepare_training_data(df: pd.DataFrame, n_bars: int = 4, threshold: float = 
         threshold: Return threshold for label classification
         pair: Trading pair (passed to create_labels for strategy-aware SL/TP)
         timeframe: Timeframe (passed to create_labels for strategy-aware SL/TP)
+        use_execution_outcomes: If True, uses execution-outcome-aligned labels
+        settings: Optional settings override
+        execution_contract: Optional contract override
+        **kwargs: Extra arguments passed to label creation
         
     Returns:
         Tuple of (features DataFrame, labels Series)
     """
     features = create_features(df)
-    labels = create_labels(df, n_bars, threshold, pair=pair, timeframe=timeframe)
+    if use_execution_outcomes:
+        from .execution_outcome import create_execution_outcome_labels
+        from .evaluation import replay_execution_contract
+        if settings is None:
+            from app.config import get_settings
+            settings = get_settings()
+        if execution_contract is None:
+            contract = replay_execution_contract(settings, timeframe or 'H1', pair)
+        else:
+            contract = dict(execution_contract)
+        if n_bars is not None:
+            contract['max_hold_bars'] = int(n_bars)
+        effective_horizon = int(contract['max_hold_bars'])
+        labels = create_execution_outcome_labels(
+            df, pair=pair, timeframe=timeframe,
+            settings=settings,
+            execution_contract=contract,
+            **kwargs
+        )
+    else:
+        effective_horizon = int(n_bars)
+        labels = create_labels(df, n_bars, threshold, pair=pair, timeframe=timeframe)
     
-    # Remove last n_bars rows (no future data for labels)
-    features = features.iloc[:-n_bars]
-    labels = labels.iloc[:-n_bars]
+    # Remove last effective_horizon rows (no future data for labels)
+    features = features.iloc[:-effective_horizon]
+    labels = labels.iloc[:-effective_horizon]
     
     # Drop rows with NaN
     valid_idx = features.dropna().index.intersection(labels.dropna().index)

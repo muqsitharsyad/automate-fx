@@ -36,8 +36,8 @@ def test_training_reserves_purged_untouched_holdout_before_fitting(monkeypatch):
     monkeypatch.setattr(training, "mark_training_finished", lambda *args: None)
     monkeypatch.setattr(training, "_trainers", training.OrderedDict())
     training.train_model(frame, "TEST", "H1")
-    assert len(fitted[0][0]) == 793
-    assert fitted[0][1]["n_bars"] == 7
+    assert len(fitted[0][0]) == 776
+    assert fitted[0][1]["n_bars"] == 24
     assert fake._holdout_boundary == frame.index[800]
     assert fitted[0][0].index.max() < fake._holdout_boundary
 
@@ -242,7 +242,7 @@ def test_training_persists_source_and_last_bar_provenance(monkeypatch, tmp_path)
     trainer = training.EnsembleTrainer()
     monkeypatch.setattr(trainer, "_create_base_models", lambda: {"rf": DummyClassifier()})
     monkeypatch.setattr(trainer, "_select_features", lambda x, y, **kw: ["x"])
-    trainer.train(frame, "EURUSD", "D1", n_bars=7)
+    trainer.train(frame, "EURUSD", "D1", n_bars=7, target_type="research_target")
     assert not (tmp_path / "EURUSD_D1.joblib").exists(), "fit alone cannot install an unevaluated model"
     assert trainer.save("EURUSD", "D1")["success"]
     artifact = joblib.load(tmp_path / "EURUSD_D1.joblib")
