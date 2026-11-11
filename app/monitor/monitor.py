@@ -1396,7 +1396,7 @@ class MarketMonitor:
 
             # Check model status before generating signals
             from ..ml.trainer import get_outdated_models, is_any_training_in_progress, get_training_models
-            outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+            outdated = await asyncio.to_thread(get_outdated_models, self.settings.RETRAIN_INTERVAL_HOURS)
 
             # Get list of models currently being trained
             training_models = get_training_models()
@@ -2195,7 +2195,7 @@ class MarketMonitor:
             from ..ml.trainer import get_outdated_models
 
             await self._download_cloud_models_task()
-            outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+            outdated = await asyncio.to_thread(get_outdated_models, self.settings.RETRAIN_INTERVAL_HOURS)
             if outdated and not self._cloud_training_in_progress:
                 from workflow_runtime import rejected_cloud_cohort
                 if rejected_cloud_cohort(DATA_DIR):
@@ -2437,7 +2437,7 @@ class MarketMonitor:
             return
 
         logger.info(f"🔍 Checking for outdated models (max age: {self.settings.RETRAIN_INTERVAL_HOURS}h)...")
-        outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+        outdated = await asyncio.to_thread(get_outdated_models, self.settings.RETRAIN_INTERVAL_HOURS)
 
         if not outdated:
             logger.info("✅ All models are up-to-date")
@@ -2850,7 +2850,7 @@ class MarketMonitor:
 
         # Check for outdated models BEFORE first monitoring cycle
         from ..ml.trainer import get_outdated_models
-        outdated = get_outdated_models(self.settings.RETRAIN_INTERVAL_HOURS)
+        outdated = await asyncio.to_thread(get_outdated_models, self.settings.RETRAIN_INTERVAL_HOURS)
         startup_cloud_recovery_scheduled = False
         if outdated and getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True):
             logger.warning(
@@ -2861,7 +2861,7 @@ class MarketMonitor:
             startup_cloud_recovery_scheduled = True
 
         # Check for CRITICALLY outdated models (e.g., app was off for a week)
-        critically_outdated = get_outdated_models(self.settings.FORCE_RETRAIN_AFTER_HOURS)
+        critically_outdated = await asyncio.to_thread(get_outdated_models, self.settings.FORCE_RETRAIN_AFTER_HOURS)
 
         if critically_outdated:
             # Models are too old - MUST retrain before any trading
