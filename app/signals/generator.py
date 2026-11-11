@@ -967,6 +967,17 @@ class SignalGenerator:
         if not math.isfinite(risk_amount) or risk_amount <= 0:
             return 0.0
 
+        # The trader enforces this hard monetary cap regardless of strategy or
+        # confidence. Do not offer a broker-minimum lot that it must reject.
+        hard_risk_fraction = min(
+            base_risk,
+            float(get_balance_scaled_safety_limits(account_size)['max_risk_per_trade']),
+        )
+        hard_risk_amount = account_size * hard_risk_fraction
+        if not math.isfinite(hard_risk_amount) or hard_risk_amount <= 0:
+            return 0.0
+        risk_amount = min(risk_amount, hard_risk_amount)
+
         # Loss per 1.0 lot via broker abstraction
         estimate_fn = getattr(mt5_trader, 'estimate_stop_loss_risk', None) or getattr(mt5_trader, '_estimate_stop_loss_risk', None)
         if estimate_fn is None:
@@ -1051,7 +1062,7 @@ class SignalGenerator:
             max_lot=effective_max,
             loss_per_1_lot=loss_per_1_lot,
             risk_budget=risk_amount,
-            configured_min=configured_lot,
+            configured_min=0.0,
         )
 
         if position_size <= 0:
