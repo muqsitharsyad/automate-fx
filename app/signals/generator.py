@@ -967,15 +967,18 @@ class SignalGenerator:
         if not math.isfinite(risk_amount) or risk_amount <= 0:
             return 0.0
 
-        # The trader enforces this hard monetary cap regardless of strategy or
-        # confidence. Do not offer a broker-minimum lot that it must reject.
-        hard_risk_fraction = min(
-            base_risk,
-            float(get_balance_scaled_safety_limits(account_size)['max_risk_per_trade']),
-        )
+        # The trader enforces this hard monetary cap when safety mode is active.
+        # Do not offer a broker-minimum lot that it must reject.
+        hard_risk_fraction = base_risk
+        if getattr(self.settings, 'REAL_TRADING_SAFETY_MODE', True):
+            hard_risk_fraction = min(
+                hard_risk_fraction,
+                float(get_balance_scaled_safety_limits(account_size)['max_risk_per_trade']),
+            )
         hard_risk_amount = account_size * hard_risk_fraction
         if not math.isfinite(hard_risk_amount) or hard_risk_amount <= 0:
             return 0.0
+        base_risk_budget = min(account_size * risk_per_trade, hard_risk_amount)
         risk_amount = min(risk_amount, hard_risk_amount)
 
         # Loss per 1.0 lot via broker abstraction
@@ -1064,6 +1067,15 @@ class SignalGenerator:
             risk_budget=risk_amount,
             configured_min=0.0,
         )
+
+        if position_size <= 0 and risk_amount < base_risk_budget and min_lot <= effective_max:
+            min_lot_loss = min_lot * loss_per_1_lot
+            if math.isfinite(min_lot_loss) and min_lot_loss > 0 and min_lot_loss <= base_risk_budget + 1e-9:
+                position_size = round(min_lot, step_digits)
+                logger.info(
+                    f"[{pair}] Soft multiplier reduced budget (${risk_amount:.2f}) below min lot cost; "
+                    f"preserving {position_size:.2f} min lot (${min_lot_loss:.2f} <= budget ${base_risk_budget:.2f})"
+                )
 
         if position_size <= 0:
             logger.warning(
@@ -1358,15 +1370,21 @@ class SignalGenerator:
         if getattr(self.settings, 'BLOCK_SIGNALS_IF_OUTDATED', True):
             active = get_trainer(pair, timeframe)
             trained_at = getattr(active, 'trained_at', None)
+            freshness_reason = 'model_outdated'
             try:
-                from ..ml.freshness import model_age_hours
-                age = model_age_hours(trained_at)
-                max_age = float(self.settings.RETRAIN_INTERVAL_HOURS)
-                fresh = bool(active.models) and 0 <= age <= max_age
+                from ..ml.freshness import model_freshness_status
+                fallback_hours = float(getattr(self.settings, 'RETRAIN_INTERVAL_HOURS', 30))
+                fresh, freshness_reason, _ = model_freshness_status(
+                    active,
+                    timeframe,
+                    fallback_hours=fallback_hours,
+                    settings=self.settings,
+                )
             except (AttributeError, TypeError, ValueError):
                 fresh = False
+                freshness_reason = 'model_outdated'
             if not fresh:
-                diagnostic.update(stage='model_freshness', reason='model_outdated',
+                diagnostic.update(stage='model_freshness', reason=freshness_reason,
                                   model_trained_at=str(trained_at) if trained_at is not None else None)
                 return None
         
