@@ -344,7 +344,7 @@ def main():
     parser.add_argument("--no-dispatch", action="store_true", help="Upload data but do not trigger training workflow")
     parser.add_argument("--wait", action="store_true", help="Wait until GitHub training finishes")
     parser.add_argument("--download-models", action="store_true", help="Download trained models after a successful workflow")
-    parser.add_argument("--timeout-minutes", type=int, default=120, help="Max minutes to wait for cloud training")
+    parser.add_argument("--timeout-minutes", type=int, default=185, help="Max minutes to wait for cloud training")
     args = parser.parse_args()
 
     try:
