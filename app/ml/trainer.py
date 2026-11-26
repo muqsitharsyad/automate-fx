@@ -24,8 +24,12 @@ def replay_confidence_bounds(settings, timeframe: str) -> tuple[float, float]:
         # receiving account's policy, which can differ from this process's cache.
         if getattr(settings, 'SAFETY_MODE_AUTO_SCALE', True):
             balance = float(getattr(settings, 'ACCOUNT_SIZE', 100))
-            safety_minimum = (0.70 if balance < 500 else 0.68 if balance < 1000
-                              else 0.67 if balance < 5000 else 0.68)
+            is_cent = bool(getattr(settings, 'MT5_CENT_ACCOUNT', False))
+            if is_cent:
+                safety_minimum = (0.70 if balance < 500 else 0.68 if balance < 1000
+                                  else 0.67 if balance < 5000 else 0.68)
+            else:
+                safety_minimum = 0.65 if balance < 5000 else 0.68
         else:
             safety_minimum = float(getattr(settings, 'SAFETY_MIN_CONFIDENCE', 0.70))
         minimum = max(minimum, safety_minimum)
@@ -897,8 +901,11 @@ class EnsembleTrainer:
             reverse=True
         )[:20])
     
-    def needs_retraining(self, max_age_hours: int = 6) -> bool:
-        """Unknown/future training clocks are never fresh."""
+    def needs_retraining(self, max_age_hours: int = 6, timeframe: Optional[str] = None) -> bool:
+        """Unknown/future training clocks and unverified per-TF evidence never pass."""
+        if timeframe is not None:
+            from .freshness import is_model_fresh
+            return not is_model_fresh(self, timeframe, fallback_hours=max_age_hours)
         return not (0 <= self.get_model_age_hours() <= max_age_hours)
 
     def get_model_age_hours(self) -> float:
@@ -950,7 +957,7 @@ class EnsembleTrainer:
             blockers: list of strings, why it's blocked (only for 'blocked')
             cv_accuracy, executed_trades, realistic_wr, wilson_wr, avg_pnl_r
         """
-        from app.config import get_settings
+        from app.config import get_settings, get_min_backtest_trades
         settings = get_settings()
         min_cv_accuracy = float(getattr(settings, 'MIN_CV_ACCURACY', 0.35))
         min_realistic_wr = float(getattr(settings, 'MIN_REALISTIC_WIN_RATE', 0.45))
@@ -981,6 +988,12 @@ class EnsembleTrainer:
             return result
 
         trading_sim = self.backtest_results.get('trading_simulation', {}) or {}
+        sim_tf = trading_sim.get('timeframe')
+        if hasattr(settings, 'MIN_BACKTEST_TRADES'):
+            try:
+                min_bt_trades = get_min_backtest_trades(sim_tf, settings)
+            except ValueError:
+                min_bt_trades = int(getattr(settings, 'MIN_BACKTEST_TRADES', 20))
         executed = int(trading_sim.get('executed_trades', 0) or 0)
         realistic_wr = float(trading_sim.get('realistic_win_rate', 0) or 0)
         realistic_wins = float(trading_sim.get('realistic_wins', 0) or 0)
@@ -1858,7 +1871,12 @@ class EnsembleTrainer:
                 'realistic_wins': realistic_wins,
                 'realistic_losses': realistic_losses,
                 'wilson_lower_wr': round(float(wilson_wr), 4),
-                'sufficient_sample': bool(executed_trades >= int(getattr(settings, 'MIN_BACKTEST_TRADES', 20))),
+                'sufficient_sample': bool(
+                    executed_trades >= (
+                        __import__('app.config', fromlist=['get_min_backtest_trades']).get_min_backtest_trades(timeframe, settings)
+                        if hasattr(settings, 'MIN_BACKTEST_TRADES') else 20
+                    )
+                ),
                 'tp_hits': tp_hits,
                 'sl_hits': sl_hits,
                 'expired_trades': realistic_expired,
@@ -2418,24 +2436,34 @@ def train_model(df: pd.DataFrame, pair: str, timeframe: str, n_bars: Optional[in
 def check_model_needs_retraining(pair: str, timeframe: str, max_age_hours: int = 6) -> bool:
     """Check if a specific model needs retraining"""
     trainer = get_trainer(pair, timeframe)
-    return trainer.needs_retraining(max_age_hours)
+    return trainer.needs_retraining(max_age_hours, timeframe=timeframe)
 
 
 def get_outdated_models(max_age_hours: int = 6) -> list:
     """Get list of models that need retraining, sorted by age (oldest first)"""
-    from ..config import TRADING_PAIRS, SIGNAL_TIMEFRAMES
-    
+    from ..config import TRADING_PAIRS, SIGNAL_TIMEFRAMES, get_settings
+    from .freshness import model_freshness_status
+
+    settings = get_settings()
     outdated = []
     for pair in TRADING_PAIRS:
         for timeframe in SIGNAL_TIMEFRAMES:
             trainer = get_trainer(pair, timeframe)
-            if trainer.needs_retraining(max_age_hours):
+            fresh, reason, ttl = model_freshness_status(
+                trainer,
+                timeframe,
+                fallback_hours=max_age_hours,
+                settings=settings,
+            )
+            if not fresh:
                 age = trainer.get_model_age_hours()
                 outdated.append({
                     'pair': pair,
                     'timeframe': timeframe,
                     'age_hours': age if age != float('inf') else None,
-                    'trained_at': trainer.trained_at
+                    'trained_at': trainer.trained_at,
+                    'reason': reason,
+                    'ttl_hours': ttl,
                 })
     
     # Sort by age (oldest first) - prioritize most outdated models
@@ -2528,7 +2556,7 @@ def retrain_all_models(force_all: bool = False, max_age_hours: int = 6) -> Dict[
                 trainer = get_trainer(pair, timeframe)
                 
                 # Check if retraining is needed
-                if not force_all and not trainer.needs_retraining(max_age_hours):
+                if not force_all and not trainer.needs_retraining(max_age_hours, timeframe=timeframe):
                     results['skipped'] += 1
                     continue
                 
