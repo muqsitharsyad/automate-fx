@@ -404,11 +404,13 @@ class MT5Trader:
         is_cent = bool(getattr(self.settings, "MT5_CENT_ACCOUNT", False))
         balance = float(raw_balance) / 100.0 if is_cent else float(raw_balance)
         configured_risk = max(float(getattr(self.settings, "RISK_PER_TRADE", 0) or 0), 0.0)
-        safety = get_balance_scaled_safety_limits(balance)
-        effective_risk = min(
-            configured_risk,
-            float(safety.get("max_risk_per_trade", 0) or 0),
-        )
+        effective_risk = configured_risk
+        if bool(getattr(self.settings, "REAL_TRADING_SAFETY_MODE", True)):
+            safety = get_balance_scaled_safety_limits(balance)
+            effective_risk = min(
+                effective_risk,
+                float(safety.get("max_risk_per_trade", 0) or 0),
+            )
         budget = balance * effective_risk
         return budget if math.isfinite(budget) and budget > 0 else None
 
