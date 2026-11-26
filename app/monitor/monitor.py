@@ -20,6 +20,7 @@ from ..config import (
     get_settings,
     get_balance_scaled_safety_limits,
     get_dynamic_daily_profit_target,
+    get_effective_disabled_trade_universe,
     TRADING_PAIRS,
     TIMEFRAMES,
     PRIMARY_TIMEFRAME,
@@ -1088,11 +1089,17 @@ class MarketMonitor:
 
         # === MARKET AND SESSION CHECKS (check first to avoid unnecessary processing) ===
 
-        # Check if timeframe is disabled for trading
-        disabled_tfs = getattr(self.settings, 'DISABLED_TRADE_TIMEFRAMES', '')
-        if disabled_tfs and signal.timeframe in [tf.strip() for tf in disabled_tfs.split(',') if tf.strip()]:
+        # Check if timeframe or pair is disabled for trading (explicit or small-account guard)
+        disabled_universe = get_effective_disabled_trade_universe(
+            getattr(self.settings, 'ACCOUNT_SIZE', None),
+            settings=self.settings,
+        )
+        if signal.timeframe.upper() in disabled_universe["timeframes"]:
             logger.debug(f"⏭️ {signal.pair} {signal.timeframe} skipped - timeframe disabled for trading")
             return self._reject_signal(signal, "timeframe_disabled")
+        if signal.pair.upper() in disabled_universe["pairs"]:
+            logger.debug(f"⏭️ {signal.pair} {signal.timeframe} skipped - pair disabled for trading")
+            return self._reject_signal(signal, "pair_disabled")
 
         # Check if market is open (not weekend)
         if not self._is_market_open():
@@ -1402,8 +1409,12 @@ class MarketMonitor:
             training_models = get_training_models()
             training_keys = {m['key'] for m in training_models}
 
-            # Create set of outdated model keys
-            outdated_keys = {f"{m['pair']}_{m['timeframe']}" for m in outdated}
+            # Create mapping of outdated model keys -> freshness rejection reason
+            outdated_reasons = {
+                f"{m['pair']}_{m['timeframe']}": m.get('reason', 'model_outdated')
+                for m in outdated
+            }
+            outdated_keys = set(outdated_reasons)
 
             # Check if we should block signals until retrained
             block_signals = getattr(self.settings, 'BLOCK_SIGNALS_IF_OUTDATED', True)
@@ -1435,10 +1446,14 @@ class MarketMonitor:
                                 f"retrain check runs every {retrain_check_hours}h")
                     logger.warning(f"⚠️ {outdated_count} models outdated - generating signals for valid models only ({recovery})")
 
-            # Collect signals for valid models only (skip outdated and training models)
+            # Collect signals for valid models only (skip disabled, outdated and training models)
             all_signals = []
             tasks = []
             skipped_count = 0
+            disabled_universe = get_effective_disabled_trade_universe(
+                getattr(self.settings, 'ACCOUNT_SIZE', None),
+                settings=self.settings,
+            )
 
             for pair in TRADING_PAIRS:
                 for timeframe in SIGNAL_TIMEFRAMES:
@@ -1451,10 +1466,23 @@ class MarketMonitor:
                         skipped_count += 1
                         continue
 
-                    # Skip if model is outdated (and blocking is enabled)
+                    if timeframe.upper() in disabled_universe["timeframes"]:
+                        self._record_decision(pair, timeframe, "rejected", "timeframe_disabled")
+                        logger.debug(f"⏭️ Skipping {pair} {timeframe} - timeframe disabled")
+                        skipped_count += 1
+                        continue
+
+                    if pair.upper() in disabled_universe["pairs"]:
+                        self._record_decision(pair, timeframe, "rejected", "pair_disabled")
+                        logger.debug(f"⏭️ Skipping {pair} {timeframe} - pair disabled")
+                        skipped_count += 1
+                        continue
+
+                    # Skip if model is outdated / unverified (and blocking is enabled)
                     if block_signals and model_key in outdated_keys:
-                        self._record_decision(pair, timeframe, "rejected", "model_outdated")
-                        logger.debug(f"⏳ Skipping {pair} {timeframe} - model outdated")
+                        skip_reason = outdated_reasons.get(model_key, "model_outdated")
+                        self._record_decision(pair, timeframe, "rejected", skip_reason)
+                        logger.debug(f"⏳ Skipping {pair} {timeframe} - {skip_reason}")
                         skipped_count += 1
                         continue
 
@@ -2310,7 +2338,7 @@ class MarketMonitor:
             import sys
             import json
             from collections import deque
-            timeout_minutes = int(getattr(self.settings, 'CLOUD_TRAINING_TIMEOUT_MINUTES', 120))
+            timeout_minutes = int(getattr(self.settings, 'CLOUD_TRAINING_TIMEOUT_MINUTES', 185))
             cmd = [
                 sys.executable,
                 "upload_mt5_training_data.py",
@@ -2663,6 +2691,12 @@ class MarketMonitor:
             disabled_tfs_str = getattr(self.settings, 'DISABLED_TRADE_TIMEFRAMES', '')
             if not disabled_tfs_str or not disabled_tfs_str.strip():
                 return  # Nothing disabled, nothing to evaluate
+
+            locked_raw = getattr(self.settings, 'AUTO_TUNER_LOCKED_SETTINGS', '') or ''
+            locked_settings = {s.strip().upper() for s in locked_raw.split(',') if s.strip()}
+            if "DISABLED_TRADE_TIMEFRAMES" in locked_settings:
+                logger.info("🔒 Skipping timeframe auto-reenable evaluation (DISABLED_TRADE_TIMEFRAMES is locked)")
+                return
 
             disabled_tfs = [tf.strip() for tf in disabled_tfs_str.split(',') if tf.strip()]
             if not disabled_tfs:
