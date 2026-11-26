@@ -65,6 +65,7 @@ SETTINGS_ALLOWLIST: Dict[str, dict[str, Any]] = {
     "REAL_TRADING_SAFETY_MODE": {"type": "bool"},
     "SAFETY_MODE_AUTO_SCALE": {"type": "bool"},
     "SAFETY_MIN_CONFIDENCE": {"type": "float", "min": 0.1, "max": 1.0},
+    "MT5_CENT_ACCOUNT": {"type": "bool"},
     # Quality filters
     "ONLY_TRADE_TRENDING": {"type": "bool"},
     "REQUIRE_TREND_ALIGNMENT": {"type": "bool"},
@@ -72,6 +73,12 @@ SETTINGS_ALLOWLIST: Dict[str, dict[str, Any]] = {
     "MTF_MIN_AGREEMENT": {"type": "int", "min": 1, "max": 10},
     # Backtest and model qualification quality gates
     "MIN_BACKTEST_TRADES": {"type": "int", "min": 1, "max": 1000},
+    "MIN_BACKTEST_TRADES_M5": {"type": "int", "min": 1, "max": 1000},
+    "MIN_BACKTEST_TRADES_M15": {"type": "int", "min": 1, "max": 1000},
+    "MIN_BACKTEST_TRADES_M30": {"type": "int", "min": 1, "max": 1000},
+    "MIN_BACKTEST_TRADES_H1": {"type": "int", "min": 1, "max": 1000},
+    "MIN_BACKTEST_TRADES_H4": {"type": "int", "min": 1, "max": 1000},
+    "MIN_BACKTEST_TRADES_D1": {"type": "int", "min": 1, "max": 1000},
     "MIN_CV_ACCURACY": {"type": "float", "min": 0.0, "max": 1.0},
     "MIN_REALISTIC_WIN_RATE": {"type": "float", "min": 0.0, "max": 1.0},
     "ENABLE_MODEL_PROMOTION": {"type": "bool"},
