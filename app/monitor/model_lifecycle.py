@@ -1,6 +1,6 @@
 """Read-only lifecycle projection; never loads models or authorizes an entry."""
 import math
-from app.ml.freshness import model_age_hours
+from app.ml.freshness import effective_freshness_ttl_hours, is_evaluation_verified, model_age_hours
 
 from workflow_runtime import cloud_release_receipt, rejected_cloud_cohort
 
@@ -29,7 +29,16 @@ def lifecycle_snapshot(data_dir, status, max_age_hours):
                 if math.isfinite(age):
                     row['age_hours'] = age
                     if age >= 0:
-                        row['freshness'] = 'expired' if age > max_age_hours else 'fresh'
+                        verified = is_evaluation_verified(trainer)
+                        if hasattr(trainer, 'backtest_results') and not verified:
+                            row['freshness'] = 'unverified'
+                        else:
+                            ttl = effective_freshness_ttl_hours(
+                                timeframe,
+                                evaluation_verified=verified,
+                                fallback_hours=max_age_hours,
+                            )
+                            row['freshness'] = 'expired' if age > ttl else 'fresh'
                 try:
                     row['quality'] = trainer.get_reliability_status().get('status', 'unknown')
                 except Exception:
