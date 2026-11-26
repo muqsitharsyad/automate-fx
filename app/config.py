@@ -1,6 +1,7 @@
 """
 Configuration module for Automate Analysis Forex
 """
+import math
 from pathlib import Path
 from typing import List
 from datetime import datetime, timedelta
@@ -105,9 +106,14 @@ class Settings(BaseSettings):
     MTF_MIN_AGREEMENT: int = 1  # Min 1 TF agreement (more signals for small account growth)
     ONLY_TRADE_TRENDING: bool = True  # Only trade when ADX indicates trending market
 
-    # Disable specific timeframes from auto-trading (still used for confluence analysis)
-    # Comma-separated, e.g. "H4" or "H4,M15"
+    # Disable specific timeframes/pairs from auto-trading (still used for confluence analysis)
+    # Comma-separated, e.g. "H4" or "H4,M15".
     DISABLED_TRADE_TIMEFRAMES: str = ""  # Re-enabled all timeframes for maximum entry opportunities
+    DISABLED_TRADE_PAIRS: str = ""  # Comma-separated pairs excluded from auto-trading
+    ENABLE_SMALL_ACCOUNT_UNIVERSE_GUARD: bool = False
+    SMALL_ACCOUNT_GUARD_THRESHOLD: float = 500.0
+    SMALL_ACCOUNT_DISABLED_TIMEFRAMES: str = "H4,D1"
+    SMALL_ACCOUNT_DISABLED_PAIRS: str = "XAUUSD,XAGUSD"
 
     # Trading Session Filter (UTC hours)
     # Optimized from 134 live trades: hours 02-06 UTC are net losers (-$73.74),
@@ -127,6 +133,12 @@ class Settings(BaseSettings):
 
     # Model Settings
     RETRAIN_INTERVAL_HOURS: int = 30  # Cloud-trained models stay valid across the 24h training cycle
+    MODEL_FRESHNESS_HOURS_M5: int = 48
+    MODEL_FRESHNESS_HOURS_M15: int = 72
+    MODEL_FRESHNESS_HOURS_M30: int = 96
+    MODEL_FRESHNESS_HOURS_H1: int = 168
+    MODEL_FRESHNESS_HOURS_H4: int = 336
+    MODEL_FRESHNESS_HOURS_D1: int = 720
     RETRAIN_CHECK_INTERVAL_HOURS: int = 4  # How often to check for outdated models (default 4h)
     LOOKBACK_BARS: int = 1000  # Legacy fallback
 
@@ -146,7 +158,7 @@ class Settings(BaseSettings):
     CLOUD_TRAINING_UTC_HOUR: int = 22
     CLOUD_TRAINING_UTC_MINUTE: int = 30
     CLOUD_TRAINING_RUN_ON_STARTUP: bool = False
-    CLOUD_TRAINING_TIMEOUT_MINUTES: int = 120
+    CLOUD_TRAINING_TIMEOUT_MINUTES: int = 185
     REQUIRE_ALL_MODELS_ON_STARTUP: bool = True
     STARTUP_TRAIN_MISSING_MODELS: bool = True
     STARTUP_ALLOW_MISSING_MODELS: bool = False
@@ -168,6 +180,12 @@ class Settings(BaseSettings):
     BACKTEST_USE_NEXT_BAR_OPEN: bool = True      # Entry at next bar open (realistic) vs current close
     BACKTEST_WALK_FORWARD_WINDOWS: int = 3       # Split test data into N chronological windows for stability check
     MIN_BACKTEST_TRADES: int = 20                # Minimum trades needed for reliable WR estimate
+    MIN_BACKTEST_TRADES_M5: int = 20
+    MIN_BACKTEST_TRADES_M15: int = 20
+    MIN_BACKTEST_TRADES_M30: int = 12
+    MIN_BACKTEST_TRADES_H1: int = 12
+    MIN_BACKTEST_TRADES_H4: int = 8
+    MIN_BACKTEST_TRADES_D1: int = 6
     USE_WILSON_LOWER_BOUND: bool = True          # Use Wilson 95% lower bound when sample is small
 
     # ===== Probationary Mode (Option B: Smart Fallback) =====
@@ -250,7 +268,7 @@ class Settings(BaseSettings):
 
     # ===== Auto-Tuner Lock =====
     # Prevent auto-tuner from modifying these settings (comma-separated)
-    AUTO_TUNER_LOCKED_SETTINGS: str = "DISABLED_TRADE_TIMEFRAMES"
+    AUTO_TUNER_LOCKED_SETTINGS: str = "DISABLED_TRADE_TIMEFRAMES,DISABLED_TRADE_PAIRS"
 
     # MT5 Auto Trading Configuration
     MT5_ACCOUNT: int = 0  # MT5 account number
@@ -404,16 +422,29 @@ def get_balance_scaled_safety_limits(account_size: float | None = None) -> dict:
         }
 
     balance = float(account_size if account_size is not None else getattr(settings, "ACCOUNT_SIZE", 0.0))
-    if balance < 200:
-        limits = (0.003, 2, 4, 1.0, 0.70)
-    elif balance < 500:
-        limits = (0.005, 2, 5, 1.5, 0.70)
-    elif balance < 1000:
-        limits = (0.0075, 3, 7, 2.0, 0.68)
-    elif balance < 5000:
-        limits = (0.010, 4, 10, 2.5, 0.67)
+    is_cent = bool(getattr(settings, "MT5_CENT_ACCOUNT", False))
+    if is_cent:
+        if balance < 200:
+            limits = (0.003, 2, 4, 1.0, 0.70)
+        elif balance < 500:
+            limits = (0.005, 2, 5, 1.5, 0.70)
+        elif balance < 1000:
+            limits = (0.0075, 3, 7, 2.0, 0.68)
+        elif balance < 5000:
+            limits = (0.010, 4, 10, 2.5, 0.67)
+        else:
+            limits = (0.010, 5, 12, 2.0, 0.68)
     else:
-        limits = (0.010, 5, 12, 2.0, 0.68)
+        if balance < 200:
+            limits = (0.020, 2, 6, 4.0, 0.65)
+        elif balance < 500:
+            limits = (0.015, 3, 7, 3.0, 0.65)
+        elif balance < 1000:
+            limits = (0.0125, 4, 8, 2.5, 0.65)
+        elif balance < 5000:
+            limits = (0.010, 4, 10, 2.5, 0.65)
+        else:
+            limits = (0.010, 5, 12, 2.0, 0.68)
 
     risk, positions, signals, daily_loss, min_confidence = limits
     return {
@@ -423,6 +454,72 @@ def get_balance_scaled_safety_limits(account_size: float | None = None) -> dict:
         "max_daily_loss_percent": daily_loss,
         "min_confidence": min_confidence,
     }
+
+
+def _validate_positive_int(raw: object, name: str) -> int:
+    if type(raw) is bool or raw is None:
+        raise ValueError(f"{name} must be a positive integer")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val < 1 or not val.is_integer():
+            raise ValueError(f"{name} must be a positive integer")
+        return int(val)
+    raise ValueError(f"{name} must be a positive integer")
+
+
+def get_min_backtest_trades(
+    timeframe: str | None = None,
+    settings: object | None = None,
+) -> int:
+    """Return required backtest trade count for overall or timeframe-specific gates."""
+    cfg = settings if settings is not None else get_settings()
+    if not hasattr(cfg, "MIN_BACKTEST_TRADES"):
+        raise ValueError("MIN_BACKTEST_TRADES is missing")
+    base_val = _validate_positive_int(getattr(cfg, "MIN_BACKTEST_TRADES"), "MIN_BACKTEST_TRADES")
+    tf_upper = str(timeframe or "").upper().strip()
+    if tf_upper:
+        attr = f"MIN_BACKTEST_TRADES_{tf_upper}"
+        if hasattr(cfg, attr):
+            raw_tf = getattr(cfg, attr)
+            if raw_tf is not None:
+                tf_val = _validate_positive_int(raw_tf, attr)
+                return min(base_val, tf_val)
+    return base_val
+
+
+def _parse_csv_tokens(raw: object) -> set[str]:
+    if not raw or not isinstance(raw, str):
+        return set()
+    return {token.strip().upper() for token in raw.split(",") if token.strip()}
+
+
+def get_effective_disabled_trade_universe(
+    account_size: float | None = None,
+    settings: object | None = None,
+) -> dict[str, set[str]]:
+    """Return disabled timeframes and pairs for live execution and scan gating."""
+    cfg = settings if settings is not None else get_settings()
+    disabled_tfs = _parse_csv_tokens(getattr(cfg, "DISABLED_TRADE_TIMEFRAMES", ""))
+    disabled_pairs = _parse_csv_tokens(getattr(cfg, "DISABLED_TRADE_PAIRS", ""))
+
+    guard_enabled = bool(getattr(cfg, "ENABLE_SMALL_ACCOUNT_UNIVERSE_GUARD", False))
+    is_cent = bool(getattr(cfg, "MT5_CENT_ACCOUNT", False))
+    if guard_enabled and not is_cent:
+        balance_raw = account_size if account_size is not None else getattr(cfg, "ACCOUNT_SIZE", 0.0)
+        try:
+            balance = float(balance_raw)
+        except (TypeError, ValueError):
+            balance = 0.0
+        threshold = float(getattr(cfg, "SMALL_ACCOUNT_GUARD_THRESHOLD", 500.0) or 500.0)
+        if not math.isfinite(balance) or balance < threshold:
+            disabled_tfs |= _parse_csv_tokens(
+                getattr(cfg, "SMALL_ACCOUNT_DISABLED_TIMEFRAMES", "H4,D1")
+            )
+            disabled_pairs |= _parse_csv_tokens(
+                getattr(cfg, "SMALL_ACCOUNT_DISABLED_PAIRS", "XAUUSD,XAGUSD")
+            )
+
+    return {"timeframes": disabled_tfs, "pairs": disabled_pairs}
 
 
 def sync_account_size_from_mt5():
@@ -490,6 +587,40 @@ def get_lookback_bars(timeframe: str) -> int:
     else:
         # Fallback to legacy LOOKBACK_BARS for other timeframes
         return getattr(settings, 'LOOKBACK_BARS', 1000)
+
+
+DEFAULT_MODEL_FRESHNESS_HOURS = {
+    "M5": 48,
+    "M15": 72,
+    "M30": 96,
+    "H1": 168,
+    "H4": 336,
+    "D1": 720,
+}
+
+
+def get_model_freshness_hours(
+    timeframe: str,
+    settings: object | None = None,
+    fallback_hours: float | None = None,
+) -> float:
+    """Return freshness TTL in hours for a verified model in the given timeframe."""
+    cfg = settings if settings is not None else get_settings()
+    tf_upper = str(timeframe or "").upper().strip()
+    attr = f"MODEL_FRESHNESS_HOURS_{tf_upper}"
+    raw = getattr(cfg, attr, None)
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    if tf_upper in DEFAULT_MODEL_FRESHNESS_HOURS:
+        return float(DEFAULT_MODEL_FRESHNESS_HOURS[tf_upper])
+    if fallback_hours is not None:
+        return float(fallback_hours)
+    return float(getattr(cfg, "RETRAIN_INTERVAL_HOURS", 30))
 
 
 # Directories
