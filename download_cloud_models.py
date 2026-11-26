@@ -197,11 +197,14 @@ def _promotion_decision(candidate: dict, existing: dict | None, settings: object
         elif not candidate.get("evaluation_verified"):
             reason = "unverified_evaluation"
         else:
+            from app.config import get_min_backtest_trades
+
+            sim_tf = (candidate.get("simulation_protocol") or {}).get("timeframe")
             min_delta = _finite(getattr(settings, "MODEL_PROMOTION_MIN_SCORE_DELTA"))
-            min_n = _finite(getattr(settings, "MIN_BACKTEST_TRADES"), 1)
+            min_n = get_min_backtest_trades(sim_tf, settings)
             min_cv = _finite(getattr(settings, "MIN_CV_ACCURACY"), 0, 1)
             min_wr = _finite(getattr(settings, "MIN_REALISTIC_WIN_RATE"), 0, 1)
-            if (None in (min_delta, min_n, min_cv, min_wr) or not min_n.is_integer()):
+            if None in (min_delta, min_cv, min_wr):
                 raise ValueError("Invalid promotion configuration")
             keys = ("evaluation_first_bar", "evaluation_last_bar", "test_samples", "evaluation_protocol")
             cand_prov = candidate.get("training_provenance") or {}
