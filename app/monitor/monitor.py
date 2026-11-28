@@ -506,6 +506,7 @@ class MarketMonitor:
                     entry["trade_executed"] = True
                     entry["trade_ticket"] = trade_ticket
                     entry["status"] = "traded"
+                    entry["skip_reason"] = None
                     updated = True
                     break
 
@@ -2076,22 +2077,37 @@ class MarketMonitor:
             trade_result = {}
 
             # Apply drawdown/compounding adjustments to lot size before MT5 execution
+            # Never scale UP past RISK_PER_TRADE / safety cap; floor drawdown reduction
+            # cleanly and keep 0.01 broker min lot when already at minimum risk.
             risk_mult = float(getattr(self, "_risk_multiplier", 1.0))
             risk_bonus = float(getattr(self, "_risk_bonus", 0.0))
             if signal.position_size and (risk_mult != 1.0 or risk_bonus > 0):
                 base_risk = float(self.settings.RISK_PER_TRADE)
-                effective_risk = (base_risk + risk_bonus) * risk_mult
-                if base_risk > 0:
-                    scale = effective_risk / base_risk
-                    original_lot = signal.position_size
-                    signal.position_size = round(original_lot * scale, 2)
-                    if signal.potential_loss:
-                        signal.potential_loss = signal.potential_loss * scale
-                    logger.info(
-                        f"📊 Risk adjustment {signal.pair} {signal.timeframe}: "
-                        f"lot {original_lot:.2f} → {signal.position_size:.2f} "
-                        f"(dd_mult={risk_mult:.2f}, bonus={risk_bonus:.3f})"
+                max_allowed_risk = base_risk
+                if getattr(self.settings, 'REAL_TRADING_SAFETY_MODE', True):
+                    safety_cap = float(
+                        get_balance_scaled_safety_limits(
+                            getattr(self.settings, 'ACCOUNT_SIZE', None)
+                        )['max_risk_per_trade']
                     )
+                    max_allowed_risk = min(max_allowed_risk, safety_cap)
+                effective_risk = min((base_risk + risk_bonus) * risk_mult, max_allowed_risk)
+                if base_risk > 0:
+                    scale = min(1.0, max(0.0, effective_risk / base_risk))
+                    original_lot = float(signal.position_size)
+                    if abs(scale - 1.0) > 1e-6:
+                        adjusted_lot = math.floor(original_lot * scale * 100.0 + 1e-9) / 100.0
+                        if adjusted_lot < 0.01 and original_lot >= 0.01 and risk_mult > 0:
+                            adjusted_lot = 0.01
+                        if adjusted_lot != original_lot:
+                            signal.position_size = adjusted_lot
+                            if signal.potential_loss and original_lot > 0:
+                                signal.potential_loss = signal.potential_loss * (adjusted_lot / original_lot)
+                            logger.info(
+                                f"📊 Risk adjustment {signal.pair} {signal.timeframe}: "
+                                f"lot {original_lot:.2f} → {signal.position_size:.2f} "
+                                f"(dd_mult={risk_mult:.2f}, bonus={risk_bonus:.3f})"
+                            )
 
             # Execute MT5 FIRST, then notify Telegram with actual values
             if self.settings.MT5_AUTO_TRADE:
@@ -2275,8 +2291,9 @@ class MarketMonitor:
         next_run = None
         if self.scheduler:
             job = self.scheduler.get_job('cloud_training')
-            if job and job.next_run_time:
-                next_run = job.next_run_time.isoformat()
+            next_run_time = getattr(job, 'next_run_time', None) if job else None
+            if next_run_time:
+                next_run = next_run_time.isoformat()
 
         version_file = DATA_DIR / "cloud_model_version.txt"
         model_version = version_file.read_text(encoding="utf-8").strip() if version_file.exists() else None
@@ -2288,6 +2305,7 @@ class MarketMonitor:
             "in_progress": self._cloud_training_in_progress,
             "interval_hours": int(getattr(self.settings, 'CLOUD_TRAINING_INTERVAL_HOURS', 24)),
             "schedule_utc": f"{int(getattr(self.settings, 'CLOUD_TRAINING_UTC_HOUR', 22)):02d}:{int(getattr(self.settings, 'CLOUD_TRAINING_UTC_MINUTE', 30)):02d}",
+            "schedule_days_of_week": str(getattr(self.settings, 'CLOUD_TRAINING_DAYS_OF_WEEK', '*') or '*').strip() or '*',
             "next_run": next_run,
             "status": status,
             "model_version": model_version,
@@ -2571,6 +2589,46 @@ class MarketMonitor:
         result = await asyncio.to_thread(run_postmortem, lookback_days=30)
         self.last_postmortem_at = datetime.now().isoformat()
         return result
+
+    def _schedule_cloud_training_job(self):
+        """Register scheduled cloud training job when ENABLE_CLOUD_TRAINING is enabled."""
+        if not getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True):
+            return
+        cloud_training_hour = int(getattr(self.settings, 'CLOUD_TRAINING_UTC_HOUR', 22))
+        cloud_training_minute = int(getattr(self.settings, 'CLOUD_TRAINING_UTC_MINUTE', 30))
+        cloud_training_days = str(getattr(self.settings, 'CLOUD_TRAINING_DAYS_OF_WEEK', '*') or '*').strip() or '*'
+        cron_kwargs: Dict[str, Any] = {
+            'hour': cloud_training_hour,
+            'minute': cloud_training_minute,
+            'timezone': 'UTC',
+        }
+        if cloud_training_days != '*':
+            cron_kwargs['day_of_week'] = cloud_training_days
+        self.scheduler.add_job(
+            self._cloud_training_task,
+            CronTrigger(**cron_kwargs),
+            id='cloud_training',
+            name='Cloud Model Training',
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=1800,
+        )
+        schedule_label = 'daily' if cloud_training_days == '*' else f"on ({cloud_training_days})"
+        logger.info(
+            f"📅 Cloud training scheduled {schedule_label} at {cloud_training_hour:02d}:{cloud_training_minute:02d} UTC"
+        )
+
+        if getattr(self.settings, 'CLOUD_TRAINING_RUN_ON_STARTUP', False):
+            self.scheduler.add_job(
+                self._cloud_training_task,
+                id='cloud_training_startup',
+                name='Cloud Model Training Startup',
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=1800,
+            )
 
     def _schedule_learning_jobs(self):
         self.scheduler.add_job(
@@ -3004,31 +3062,7 @@ class MarketMonitor:
 
         # Add cloud training job. This exports MT5 broker data locally, trains in
         # GitHub Actions, downloads the resulting models, then clears model cache.
-        if getattr(self.settings, 'ENABLE_CLOUD_TRAINING', True):
-            cloud_training_hour = int(getattr(self.settings, 'CLOUD_TRAINING_UTC_HOUR', 22))
-            cloud_training_minute = int(getattr(self.settings, 'CLOUD_TRAINING_UTC_MINUTE', 30))
-            self.scheduler.add_job(
-                self._cloud_training_task,
-                CronTrigger(hour=cloud_training_hour, minute=cloud_training_minute, timezone='UTC'),
-                id='cloud_training',
-                name='Cloud Model Training',
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True,
-                misfire_grace_time=1800
-            )
-            logger.info(f"📅 Cloud training scheduled daily at {cloud_training_hour:02d}:{cloud_training_minute:02d} UTC")
-
-            if getattr(self.settings, 'CLOUD_TRAINING_RUN_ON_STARTUP', False):
-                self.scheduler.add_job(
-                    self._cloud_training_task,
-                    id='cloud_training_startup',
-                    name='Cloud Model Training Startup',
-                    replace_existing=True,
-                    max_instances=1,
-                    coalesce=True,
-                    misfire_grace_time=1800
-                )
+        self._schedule_cloud_training_job()
 
         # Add pair-timeframe scoring job - keeps signal gate aligned with live/model performance
         if getattr(self.settings, 'ENABLE_PAIR_TIMEFRAME_SCORING', True):
