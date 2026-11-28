@@ -157,6 +157,7 @@ class Settings(BaseSettings):
     CLOUD_TRAINING_INTERVAL_HOURS: int = 24  # Backward-compatible status value; scheduler uses fixed UTC clock below
     CLOUD_TRAINING_UTC_HOUR: int = 22
     CLOUD_TRAINING_UTC_MINUTE: int = 30
+    CLOUD_TRAINING_DAYS_OF_WEEK: str = "*"  # "*" = daily, or e.g. "tue,fri" to conserve GitHub Actions minutes
     CLOUD_TRAINING_RUN_ON_STARTUP: bool = False
     CLOUD_TRAINING_TIMEOUT_MINUTES: int = 185
     REQUIRE_ALL_MODELS_ON_STARTUP: bool = True
