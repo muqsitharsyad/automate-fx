@@ -888,6 +888,12 @@ class MT5Trader:
         currency = getattr(account, "currency", "USD") if account else "USD"
 
         if estimated_risk > max_risk:
+            min_lot = float(getattr(symbol_info, "volume_min", 0.01) or 0.01)
+            prefix = (
+                "Minimum lot"
+                if volume <= min_lot + 1e-9
+                else f"Position size {volume:.2f} lots"
+            )
             logger.warning(
                 f"🚫 [{symbol}] Risk budget exceeded: estimated SL loss "
                 f"{estimated_risk:.2f} {currency} > allowed {max_risk:.2f} {currency}; skipping"
@@ -895,7 +901,7 @@ class MT5Trader:
             return {
                 "success": False,
                 "error": (
-                    f"Minimum lot risks {estimated_risk:.2f} {currency}, "
+                    f"{prefix} risks {estimated_risk:.2f} {currency}, "
                     f"budget {max_risk:.2f} {currency}"
                 ),
                 "reason": "minimum_lot_exceeds_risk_budget",
