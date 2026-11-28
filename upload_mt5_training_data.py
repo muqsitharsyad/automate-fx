@@ -314,13 +314,35 @@ def wait_for_workflow(owner: str, repo: str, token: str, workflow: str, ref: str
             if conclusion == "success":
                 logger.success(f"Cloud training completed: {html_url}")
                 return True
-            logger.error(f"Cloud training failed ({conclusion}): {html_url}")
+            pre_runner_failure = False
+            jobs_url = selected_run.get("jobs_url")
+            if jobs_url:
+                try:
+                    jr = requests.get(jobs_url, headers=headers, timeout=15)
+                    if jr.status_code == 200:
+                        jobs = jr.json().get("jobs", []) or []
+                        pre_runner_failure = any(
+                            j.get("conclusion") == "failure"
+                            and int(j.get("runner_id") or 0) == 0
+                            and not (j.get("steps") or [])
+                            for j in jobs
+                        )
+                except requests.RequestException:
+                    pass
+            failure_msg = (
+                "Cloud training failed before runner assignment "
+                "(check GitHub Actions monthly quota or spending limit on private repo)"
+                if pre_runner_failure
+                else f"Cloud training workflow failed: {conclusion or 'unknown'}"
+            )
+            logger.error(f"{failure_msg}: {html_url}")
             write_status(
                 "failed",
-                f"Cloud training workflow failed: {conclusion or 'unknown'}",
+                failure_msg,
                 workflow_url=html_url,
                 workflow_conclusion=conclusion,
                 workflow_run_id=selected_run.get("id"),
+                pre_runner_failure=pre_runner_failure,
             )
             return False
 
@@ -416,7 +438,17 @@ def run_workflow(args):
             write_status("waiting", "Waiting for GitHub Actions cloud training to finish", exported_files=exported)
             success = wait_for_workflow(owner, repo, token, "auto_train.yml", ref, dispatch_started_at, args.timeout_minutes)
             if not success:
-                write_status("failed", "Cloud training workflow failed or timed out", exported_files=exported)
+                existing_status = {}
+                if STATUS_FILE.exists():
+                    try:
+                        existing_status = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        existing_status = {}
+                if existing_status.get("state") == "failed" and existing_status.get("workflow_run_id"):
+                    existing_status.setdefault("exported_files", exported)
+                    STATUS_FILE.write_text(json.dumps(existing_status, indent=2), encoding="utf-8")
+                else:
+                    write_status("failed", "Cloud training workflow failed or timed out", exported_files=exported)
                 raise SystemExit(1)
             if args.download_models:
                 write_status("downloading", "Downloading cloud-trained models", exported_files=exported)
