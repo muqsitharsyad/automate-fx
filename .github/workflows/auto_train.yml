@@ -49,6 +49,8 @@ jobs:
         python download_mt5_training_data.py
         
     - name: Run Model Training
+      env:
+        TRAINING_N_JOBS: "4"
       run: |
         echo "Starting training process on Cloud CPU..."
         python train_models_manual.py
