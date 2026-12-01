@@ -234,6 +234,10 @@ class Settings(BaseSettings):
     # Cloud model promotion
     ENABLE_MODEL_PROMOTION: bool = True
     MODEL_PROMOTION_MIN_SCORE_DELTA: float = -5.0  # Allow small regressions for freshness, block large regressions
+    # Opt-in experiment mode: promotes valid untouched-holdout artifacts & admits
+    # holdout-verified models in reduced-lot probationary mode regardless of sample/WR/PnL.
+    # Default False keeps strict fail-closed quality gates active.
+    ALLOW_UNFILTERED_MODEL_BASELINE: bool = False
 
     # ===== Data Source Settings =====
     ENFORCE_MT5_FOR_TRAINING: bool = True  # Require MT5 data for model training (not yfinance)
@@ -437,9 +441,9 @@ def get_balance_scaled_safety_limits(account_size: float | None = None) -> dict:
             limits = (0.010, 5, 12, 2.0, 0.68)
     else:
         if balance < 200:
-            limits = (0.020, 2, 6, 4.0, 0.65)
+            limits = (0.020, 4, 6, 4.0, 0.65)
         elif balance < 500:
-            limits = (0.015, 3, 7, 3.0, 0.65)
+            limits = (0.015, 4, 7, 3.0, 0.65)
         elif balance < 1000:
             limits = (0.0125, 4, 8, 2.5, 0.65)
         elif balance < 5000:
