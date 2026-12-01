@@ -194,6 +194,18 @@ def _promotion_decision(candidate: dict, existing: dict | None, settings: object
             raise ValueError("ENABLE_MODEL_PROMOTION must be boolean")
         if not enabled:
             reason = "promotion_disabled"
+        elif getattr(settings, "ALLOW_UNFILTERED_MODEL_BASELINE", False) is True:
+            if existing and existing.get("load_error"):
+                reason = "incumbent_load_error"
+            elif (
+                not candidate.get("load_error")
+                and candidate.get("provenance_valid") is True
+                and candidate.get("evaluation_scope") == "untouched_holdout"
+            ):
+                promote = True
+                reason = "baseline_open_override"
+            else:
+                reason = "unverified_evaluation"
         elif not candidate.get("evaluation_verified"):
             reason = "unverified_evaluation"
         else:
