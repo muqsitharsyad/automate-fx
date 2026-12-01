@@ -966,6 +966,7 @@ class EnsembleTrainer:
         prob_enabled = bool(getattr(settings, 'ENABLE_PROBATIONARY_MODE', True))
         prob_min_cv = float(getattr(settings, 'PROBATIONARY_MIN_CV_ACCURACY', 0.50))
         prob_allow_negpnl = bool(getattr(settings, 'PROBATIONARY_ALLOW_NEGATIVE_PNL', False))
+        baseline_open = getattr(settings, 'ALLOW_UNFILTERED_MODEL_BASELINE', False) is True
 
         avg_cv = self.get_average_cv_accuracy()
         result: Dict[str, Any] = {
@@ -1018,6 +1019,21 @@ class EnsembleTrainer:
             'evaluation_scope': self.backtest_results.get('evaluation_scope', 'unknown'),
             'evaluation_verified': self.backtest_results.get('evaluation_verified') is True,
         })
+
+        def _maybe_baseline_probation(original_reason: str) -> Dict[str, Any]:
+            if (
+                baseline_open
+                and result.get('evaluation_verified') is True
+                and result.get('evaluation_scope') == 'untouched_holdout'
+                and all(math.isfinite(value) for value in (avg_cv, realistic_wr, avg_pnl_r, wilson_wr))
+            ):
+                result['status'] = 'probationary'
+                result['baseline_override'] = True
+                result['reason'] = f"BASELINE OPEN (reduced lot): {original_reason}"
+            else:
+                result['reason'] = original_reason
+            return result
+
         # Populate evidence before any gate: a CV failure must not erase trades.
         if not all(math.isfinite(value) for value in (avg_cv, realistic_wr, avg_pnl_r, wilson_wr)):
             result['blockers'].append('nonfinite evaluation metrics')
@@ -1028,8 +1044,7 @@ class EnsembleTrainer:
         if executed <= 0:
             result['blockers'].append("0 backtest trades")
         if result['blockers']:
-            result['reason'] = '; '.join(result['blockers'])
-            return result
+            return _maybe_baseline_probation('; '.join(result['blockers']))
 
         soft_blockers: List[str] = []  # Issues that configured probation can override
         if executed < min_bt_trades:
@@ -1054,8 +1069,7 @@ class EnsembleTrainer:
             if realistic_wr < min_realistic_wr:
                 # This is a HARD blocker (we have enough data and it's bad)
                 result['blockers'].append(f"WR {realistic_wr:.1%}<{min_realistic_wr:.1%} (n={executed})")
-                result['reason'] = result['blockers'][0]
-                return result
+                return _maybe_baseline_probation(result['blockers'][0])
 
         # Issue 4: walk-forward instability
         if recent_wr is not None and wf.get('recent_window_trades', 0) >= 5:
@@ -1063,8 +1077,7 @@ class EnsembleTrainer:
                 # This is a HARD blocker (regime change detected)
                 msg = f"Replay instability: recent {recent_wr:.1%} vs overall {realistic_wr:.1%} (>30% drop)"
                 result['blockers'].append(msg)
-                result['reason'] = msg
-                return result
+                return _maybe_baseline_probation(msg)
 
         # No issues at all → fully reliable
         if not soft_blockers:
@@ -1077,24 +1090,21 @@ class EnsembleTrainer:
         # Has soft issues → check if probation can rescue it
         if not prob_enabled:
             result['blockers'].extend(soft_blockers)
-            result['reason'] = "; ".join(soft_blockers)
-            return result
+            return _maybe_baseline_probation("; ".join(soft_blockers))
 
         if avg_cv < prob_min_cv:
             result['blockers'].extend(soft_blockers)
             result['blockers'].append(f"CV {avg_cv:.1%} < probation min {prob_min_cv:.1%}")
-            result['reason'] = (
+            return _maybe_baseline_probation(
                 f"soft blockers ({'; '.join(soft_blockers)}) but CV {avg_cv:.1%} too low for probation"
             )
-            return result
 
         # If avg PnL is negative AND we don't allow negative-PnL probation, hard fail
         if executed > 0 and avg_pnl_r <= 0 and not prob_allow_negpnl:
             result['blockers'].extend(soft_blockers)
-            result['reason'] = (
+            return _maybe_baseline_probation(
                 f"net-negative PnL ({avg_pnl_r:+.3f}R) not allowed in probation"
             )
-            return result
 
         # Eligible for probation
         result['status'] = 'probationary'
