@@ -82,6 +82,12 @@ class MarketMonitor:
         self._was_market_closed = False  # Track market state for transition detection
         self._cloud_training_in_progress = False
         self._signal_executor: Optional[ThreadPoolExecutor] = None
+        self._last_mt5_reconnect_attempt: Optional[datetime] = None
+        self._mt5_disconnected_since: Optional[datetime] = None
+        self._mt5_last_alert_at: Optional[datetime] = None
+        self._mt5_alert_active: bool = False
+        self._ai_consecutive_failures: int = 0
+        self._ai_last_alert_at: Optional[datetime] = None
 
         # Consecutive loss tracking
         self._consecutive_losses = 0
@@ -1323,11 +1329,95 @@ class MarketMonitor:
         except Exception as e:
             logger.error(f"Error analyzing {pair}: {e}")
 
+    async def _notify_mt5_disconnect(
+        self,
+        now: datetime,
+        alert_after_seconds: int,
+        alert_repeat_seconds: int,
+    ) -> None:
+        disconnected_since = getattr(self, "_mt5_disconnected_since", None)
+        if disconnected_since is None:
+            self._mt5_disconnected_since = now
+            return
+        if (now - disconnected_since).total_seconds() < alert_after_seconds:
+            return
+        last_alert = getattr(self, "_mt5_last_alert_at", None)
+        if last_alert is not None and (now - last_alert).total_seconds() < alert_repeat_seconds:
+            return
+        self._mt5_alert_active = True
+        self._mt5_last_alert_at = now
+        try:
+            if getattr(telegram_notifier, "_connected", False):
+                mins = int((now - disconnected_since).total_seconds() // 60)
+                await telegram_notifier.send_system_error(
+                    "MT5 Connection",
+                    f"Disconnected for {mins}m; auto-reconnect failing. Check terminal64.exe on ASUS.",
+                    critical=True,
+                )
+        except Exception as exc:
+            logger.warning(f"[mt5] Telegram disconnect alert failed: {exc}")
+
+    async def _notify_mt5_recovered(self) -> None:
+        was_alert = getattr(self, "_mt5_alert_active", False)
+        self._mt5_disconnected_since = None
+        self._mt5_last_alert_at = None
+        self._mt5_alert_active = False
+        if not was_alert:
+            return
+        try:
+            if getattr(telegram_notifier, "_connected", False):
+                await telegram_notifier.send_message(
+                    "✅ *MT5 Connection Recovered*\nAuto-reconnect berhasil menyambungkan kembali ke terminal MT5."
+                )
+        except Exception as exc:
+            logger.warning(f"[mt5] Telegram recovery alert failed: {exc}")
+
+    async def _ensure_mt5_connected(
+        self,
+        min_interval_seconds: int = 60,
+        alert_after_seconds: int = 300,
+        alert_repeat_seconds: int = 14400,
+    ) -> bool:
+        """Attempt throttled MT5 reconnect when auto-trading is enabled."""
+        if not getattr(self.settings, "MT5_AUTO_TRADE", False):
+            return False
+
+        if mt5_trader.connected:
+            if mt5_trader._account_identity():
+                await self._notify_mt5_recovered()
+                return True
+            logger.warning("MT5 session lost or account identity unavailable; resetting connection state")
+            mt5_trader.connected = False
+
+        now = datetime.now()
+        if getattr(self, "_mt5_disconnected_since", None) is None:
+            self._mt5_disconnected_since = now
+
+        last_attempt = getattr(self, "_last_mt5_reconnect_attempt", None)
+        if last_attempt is not None and (now - last_attempt).total_seconds() < min_interval_seconds:
+            await self._notify_mt5_disconnect(now, alert_after_seconds, alert_repeat_seconds)
+            return False
+
+        self._last_mt5_reconnect_attempt = now
+        connected = await mt5_trader.connect()
+        if connected:
+            mt5_trader.set_trade_close_callback(
+                lambda is_loss, trade_info: self._update_consecutive_loss_count(is_loss, trade_info)
+            )
+            logger.info("🔄 MT5 reconnected automatically")
+            await self._notify_mt5_recovered()
+            return True
+
+        await self._notify_mt5_disconnect(now, alert_after_seconds, alert_repeat_seconds)
+        return False
+
     async def _position_monitoring_loop(self):
         """Position monitoring loop - runs frequently for trailing stop, breakeven, partial close"""
         try:
-            # Skip if MT5 not connected or auto trade disabled
-            if not self.settings.MT5_AUTO_TRADE or not mt5_trader.connected:
+            # Skip if auto trade disabled; auto-reconnect if terminal came up after API startup
+            if not self.settings.MT5_AUTO_TRADE:
+                return
+            if not mt5_trader.connected and not await self._ensure_mt5_connected():
                 return
 
             # Skip during weekend - market is closed, save resources
@@ -1376,7 +1466,8 @@ class MarketMonitor:
                 self._was_market_closed = False
                 logger.info("🌅 Market just opened after weekend")
 
-            # Sync account size from MT5 (if connected)
+            # Ensure MT5 is connected (handles boot race / LiveUpdate restarts), then sync balance
+            await self._ensure_mt5_connected()
             from app.config import sync_account_size_from_mt5
             sync_account_size_from_mt5()
 
@@ -2654,6 +2745,34 @@ class MarketMonitor:
                 replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=600,
             )
 
+    async def _record_ai_supervisor_outcome(self, verdict: Optional[str], reason: str) -> None:
+        if verdict in ("OK", "WARN", "OVERRIDE"):
+            self._ai_consecutive_failures = 0
+            self._ai_last_alert_at = None
+            return
+
+        failures = int(getattr(self, "_ai_consecutive_failures", 0)) + 1
+        self._ai_consecutive_failures = failures
+        if failures < 2:
+            return
+
+        now = datetime.now()
+        last_alert = getattr(self, "_ai_last_alert_at", None)
+        if last_alert is not None and (now - last_alert).total_seconds() < 43200:
+            return
+
+        self._ai_last_alert_at = now
+        try:
+            if getattr(telegram_notifier, "_connected", False):
+                model = getattr(self.settings, "AI_SUPERVISOR_MODEL", "unknown")
+                await telegram_notifier.send_system_error(
+                    "AI Supervisor",
+                    f"Failed {failures} consecutive cycles (model={model}, reason={reason})",
+                    critical=False,
+                )
+        except Exception as exc:
+            logger.warning(f"[ai_supervisor] Telegram failure alert failed: {exc}")
+
     async def _run_ai_supervisor(self):
         """Run one fail-safe AI Supervisor review cycle."""
         try:
@@ -2662,15 +2781,18 @@ class MarketMonitor:
             await self._run_postmortem()
             result = await run_ai_supervisor()
             verdict = result.get("verdict") if isinstance(result, dict) else None
+            reason = str(result.get("reasoning", "no result")) if isinstance(result, dict) else "empty result"
             logger.info(
                 f"[ai_supervisor] Scheduled review complete: "
                 f"verdict={verdict or 'NONE'}"
             )
+            await self._record_ai_supervisor_outcome(verdict, reason)
         except Exception as exc:
             logger.error(
                 f"[ai_supervisor] Scheduled review failed: {exc}",
                 exc_info=True,
             )
+            await self._record_ai_supervisor_outcome(None, str(exc))
 
     async def _evaluate_pair_blacklist(self):
         """Periodically evaluate pair performance and update blacklist.
