@@ -75,7 +75,7 @@ ALLOWED_OVERRIDES = {
 
 # Cost/rate control
 MAX_CALLS_PER_DAY = 4
-DEFAULT_MODEL = "cx/gpt-5.4-mini"
+DEFAULT_MODEL = "free-forever"
 
 
 def _extract_json(text: str) -> str:
@@ -397,7 +397,17 @@ async def _call_llm(messages: List[Dict[str, str]], settings: Settings, retry: i
                         err_detail = data.get("error", {}).get("message", str(data))
                         logger.error(f"[ai_supervisor] LLM API {resp.status}: {err_detail} (attempt {attempt+1})")
                         last_error = f"HTTP {resp.status}"
-                        # Don't retry 4xx errors (bad request, auth error)
+                        if resp.status == 429:
+                            if attempt < retry:
+                                raw_retry = (getattr(resp, "headers", None) or {}).get("Retry-After")
+                                try:
+                                    delay = max(1, min(30, int(float(raw_retry)))) if raw_retry else 5 * (attempt + 1)
+                                except (ValueError, TypeError):
+                                    delay = 5 * (attempt + 1)
+                                logger.warning(f"[ai_supervisor] Rate limited (429); retrying in {delay}s")
+                                await asyncio.sleep(delay)
+                            continue
+                        # Don't retry other 4xx errors (bad request, auth error)
                         if 400 <= resp.status < 500:
                             return None
                         continue
