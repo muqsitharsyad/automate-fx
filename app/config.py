@@ -339,7 +339,7 @@ class Settings(BaseSettings):
     ENABLE_AI_SUPERVISOR: bool = False  # Set true after configuring API_URL + KEY
     AI_SUPERVISOR_API_URL: str = ""     # OpenAI-compatible base URL, e.g. https://openrouter.ai/api/v1
     AI_SUPERVISOR_API_KEY: str = ""     # API key (Bearer token)
-    AI_SUPERVISOR_MODEL: str = "cx/gpt-5.4-mini"  # e.g. gpt-4o-mini, anthropic/claude-3.5-sonnet, google/gemini-flash-1.5
+    AI_SUPERVISOR_MODEL: str = "free-forever"  # 9router free-forever combo; e.g. gpt-4o-mini, anthropic/claude-3.5-sonnet
     AI_SUPERVISOR_AUTO_APPLY: bool = False
     AI_SUPERVISOR_INTERVAL_HOURS: int = 6
     AI_SUPERVISOR_INITIAL_DELAY_MINUTES: int = 30
