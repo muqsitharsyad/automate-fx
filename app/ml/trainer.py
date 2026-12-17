@@ -239,10 +239,14 @@ class EnsembleTrainer:
         - L1/L2 regularization to reduce noise
         - Balanced class weights for imbalanced data
         """
+        from ..config import get_settings as _get_cfg
         config = self._get_training_config()
         n_jobs = config['n_jobs']
         base_estimators = config['n_estimators']
         max_depth = config['max_depth']
+        balance_weights = bool(getattr(_get_cfg(), 'BALANCE_CLASS_SAMPLE_WEIGHT', True))
+        # sample_weight already balances classes; avoid double-weighting RF/LGBM
+        rf_lgbm_class_weight = None if balance_weights else 'balanced'
         
         # For better accuracy: more trees with lower learning rate
         n_estimators = max(base_estimators, 150)
@@ -272,7 +276,7 @@ class EnsembleTrainer:
             'rf': RandomForestClassifier(
                 n_estimators=n_estimators,
                 max_depth=max_depth + 2,  # RF benefits from deeper trees
-                class_weight='balanced',
+                class_weight=rf_lgbm_class_weight,
                 random_state=42,
                 n_jobs=n_jobs,
                 min_samples_split=8,  # Require more samples to split (was 5)
@@ -286,7 +290,7 @@ class EnsembleTrainer:
                 n_estimators=n_estimators,
                 max_depth=max_depth,
                 learning_rate=learning_rate,
-                class_weight='balanced',
+                class_weight=rf_lgbm_class_weight,
                 random_state=42,
                 n_jobs=n_jobs,
                 verbose=-1,
@@ -652,6 +656,20 @@ class EnsembleTrainer:
         ensemble_raw.fit(X_scaled, y_fit, **({'sample_weight': weights(y_fit)} if balance_weights else {}))
         self.models['ensemble'] = ensemble_raw
         calibration_status = 'insufficient_samples_or_classes' if calibration_enabled else 'disabled'
+        def _count_tradeable_directional(model_obj, X_arr, min_c: float, max_c: float) -> int:
+            preds_arr = np.asarray(model_obj.predict(X_arr))
+            proba_arr = np.asarray(model_obj.predict_proba(X_arr))
+            cls_list = list(getattr(model_obj, 'classes_', range(proba_arr.shape[1])))
+            cls_col = {c: idx for idx, c in enumerate(cls_list)}
+            cnt = 0
+            for row_i, pred_lbl in enumerate(preds_arr):
+                if pred_lbl not in (0, 2) or pred_lbl not in cls_col:
+                    continue
+                p_val = float(proba_arr[row_i, cls_col[pred_lbl]])
+                if min_c <= p_val <= max_c:
+                    cnt += 1
+            return cnt
+
         if calibration_split is not None:
             try:
                 from sklearn.calibration import CalibratedClassifierCV
@@ -664,8 +682,19 @@ class EnsembleTrainer:
                 except ImportError:
                     calibrated = CalibratedClassifierCV(ensemble_raw, method=method, cv='prefit')
                 calibrated.fit(X_cal, y_cal)
-                self.models['ensemble'] = calibrated
-                calibration_status = 'applied'
+                min_conf, max_conf = replay_confidence_bounds(_settings, timeframe)
+                raw_tradeable = _count_tradeable_directional(ensemble_raw, X_cal, min_conf, max_conf)
+                cal_tradeable = _count_tradeable_directional(calibrated, X_cal, min_conf, max_conf)
+                if cal_tradeable == 0 and raw_tradeable >= 3:
+                    self.models['ensemble'] = ensemble_raw
+                    calibration_status = 'skipped_probability_collapse'
+                    logger.info(
+                        f"Calibration skipped for {pair} {timeframe}: collapsed X_cal tradeable "
+                        f"signals ({raw_tradeable} -> 0 at {min_conf:.0%}-{max_conf:.0%}); keeping raw ensemble"
+                    )
+                else:
+                    self.models['ensemble'] = calibrated
+                    calibration_status = 'applied'
             except Exception as exc:
                 calibration_status = 'failed_raw_prefix_retained'
                 logger.warning(f"Calibration failed, keeping disjoint raw prefix model: {exc}")
