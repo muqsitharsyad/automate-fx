@@ -211,10 +211,10 @@ def create_features(df: pd.DataFrame, normalize: bool = True) -> pd.DataFrame:
         features['is_monday'] = (df.index.dayofweek == 0).astype(int)
         features['is_friday'] = (df.index.dayofweek == 4).astype(int)
     elif 'date' in df.columns or 'datetime' in df.columns:
-        dt_col = pd.to_datetime(df.get('date', df.get('datetime', df.index)))
-        features['day_of_week'] = dt_col.dayofweek / 6.0
-        features['is_monday'] = (dt_col.dayofweek == 0).astype(int)
-        features['is_friday'] = (dt_col.dayofweek == 4).astype(int)
+        dt_series = pd.to_datetime(df['date'] if 'date' in df.columns else df['datetime'])
+        features['day_of_week'] = dt_series.dt.dayofweek / 6.0
+        features['is_monday'] = (dt_series.dt.dayofweek == 0).astype(int)
+        features['is_friday'] = (dt_series.dt.dayofweek == 4).astype(int)
     else:
         features['day_of_week'] = 0.5
         features['is_monday'] = 0
@@ -228,6 +228,13 @@ def create_features(df: pd.DataFrame, normalize: bool = True) -> pd.DataFrame:
         features['session_london'] = ((hour >= 7) & (hour < 16)).astype(int)
         features['session_ny'] = ((hour >= 12) & (hour < 21)).astype(int)
         # Overlap sessions (highest liquidity)
+        features['session_london_ny_overlap'] = ((hour >= 12) & (hour < 16)).astype(int)
+    elif 'date' in df.columns or 'datetime' in df.columns:
+        hour = pd.to_datetime(df['date'] if 'date' in df.columns else df['datetime']).dt.hour
+        features['hour_of_day'] = hour / 23.0  # Normalized 0-1
+        features['session_asian'] = ((hour >= 0) & (hour < 8)).astype(int)
+        features['session_london'] = ((hour >= 7) & (hour < 16)).astype(int)
+        features['session_ny'] = ((hour >= 12) & (hour < 21)).astype(int)
         features['session_london_ny_overlap'] = ((hour >= 12) & (hour < 16)).astype(int)
     else:
         features['hour_of_day'] = 0.5
@@ -271,8 +278,9 @@ def create_features(df: pd.DataFrame, normalize: bool = True) -> pd.DataFrame:
             if col in features.columns:
                 features[col] = features[col] / close - 1  # Relative to current close
         
-        # Drop raw lag prices (keep return lags which are already normalized)
+        # Drop raw lag prices, constant 'close' (0.0), and duplicate usd_momentum_* aliases
         drop_cols = [c for c in features.columns if c.startswith('close_lag_')]
+        drop_cols.extend(['close', 'usd_momentum_5', 'usd_momentum_10', 'usd_momentum_20'])
         features = features.drop(columns=drop_cols, errors='ignore')
     
     return features
