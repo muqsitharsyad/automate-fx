@@ -104,7 +104,12 @@ class MT5Trader:
     def is_available(self) -> bool:
         """Check if MT5 library is available"""
         return MT5_AVAILABLE
-    
+
+    def _initialize_kwargs(self) -> Dict:
+        """Build mt5.initialize kwargs with explicit MT5_TERMINAL_PATH when configured."""
+        terminal_path = getattr(self.settings, "MT5_TERMINAL_PATH", "") or None
+        return {"path": terminal_path} if terminal_path else {}
+
     async def connect(self) -> bool:
         """Connect to MT5 terminal"""
         if not MT5_AVAILABLE:
@@ -119,11 +124,7 @@ class MT5Trader:
         # Initialize MT5.  Pass the explicit terminal path when configured so
         # non-standard installs (e.g. "MetaTrader 5 EXNESS") can attach; without
         # it initialize() returns -6 'Authorization failed'.
-        init_kwargs = {}
-        terminal_path = getattr(self.settings, "MT5_TERMINAL_PATH", "") or None
-        if terminal_path:
-            init_kwargs["path"] = terminal_path
-        if not mt5.initialize(**init_kwargs):
+        if not mt5.initialize(**self._initialize_kwargs()):
             logger.error(f"MT5 initialize failed: {mt5.last_error()}")
             return False
         
@@ -140,10 +141,12 @@ class MT5Trader:
         current = mt5.account_info()
         expected_login = int(self.settings.MT5_ACCOUNT)
         actual_login = int(getattr(current, "login", 0) or 0)
-        if actual_login != expected_login:
+        expected_server = str(getattr(self.settings, "MT5_SERVER", "") or "")
+        actual_server = str(getattr(current, "server", "") or "")
+        if actual_login != expected_login or (expected_server and actual_server != expected_server):
             logger.error(
-                f"MT5 login failed: requested={expected_login} "
-                f"actual={actual_login} err={mt5.last_error()}"
+                f"MT5 login failed: requested={expected_login}@{expected_server or '*'} "
+                f"actual={actual_login}@{actual_server} err={mt5.last_error()}"
             )
             mt5.shutdown()
             return False
@@ -220,8 +223,11 @@ class MT5Trader:
             if symbol_info is not None:
                 return symbol_info
         
-        # If all failed, try reconnecting MT5 and retry (connection may have dropped)
-        if mt5.initialize():
+        # If all failed, try reconnecting MT5 with explicit path + identity guard
+        if mt5.initialize(**self._initialize_kwargs()):
+            if not self._account_identity():
+                logger.error("MT5 symbol re-initialize failed account identity check; refusing attach")
+                return None
             for suffix in suffixes:
                 symbol_name = f"{pair}{suffix}"
                 symbol_info = mt5.symbol_info(symbol_name)
@@ -657,11 +663,11 @@ class MT5Trader:
     
     async def execute_signal(self, signal: Signal) -> Dict:
         """Execute a trade based on signal"""
-        if not self._account_identity():
-            return {"success": False, "error": "MT5 account identity mismatch"}
         if not self.connected:
             logger.warning("MT5 not connected, cannot execute trade")
             return {"success": False, "error": "MT5 not connected"}
+        if not self._account_identity():
+            return {"success": False, "error": "MT5 account identity mismatch"}
         
         if signal.side not in [SignalSide.LONG, SignalSide.SHORT]:
             return {"success": False, "error": "Invalid signal side"}
