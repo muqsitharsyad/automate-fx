@@ -603,13 +603,24 @@ class MT5Trader:
         
         # Add buffer for spread and slippage (double the minimum)
         min_distance = min_stop_level * point * 2
-        
-        # SANITY CHECK: For expensive instruments like XAUUSD, ensure minimum distance is reasonable
-        # Min distance should be at least 0.1% of price for safety
-        min_safe_distance = price * 0.001  # 0.1% of price
-        if min_distance < min_safe_distance:
-            logger.debug(f"[{symbol}] min_distance ({min_distance:.5f}) < 0.1% of price, using {min_safe_distance:.5f}")
-            min_distance = min_safe_distance
+        raw_spread = getattr(symbol_info, "spread", 0)
+        try:
+            spread_points = float(raw_spread) if raw_spread is not None else 0.0
+        except (TypeError, ValueError):
+            spread_points = 0.0
+        if math.isfinite(spread_points) and spread_points > 0:
+            min_distance = max(min_distance, spread_points * point * 2)
+
+        # SANITY CHECK: For expensive precious metals (XAU/XAG), ensure minimum
+        # distance is at least 0.1% of price. Do NOT apply this percentage floor to
+        # regular/JPY Forex pairs, because 0.1% inflates tight M15 SLs (e.g. 8p -> 15p).
+        symbol_upper = str(symbol or "").upper()
+        is_metal = any(tag in symbol_upper for tag in ("XAU", "XAG", "GOLD", "SILVER"))
+        if is_metal:
+            min_safe_distance = price * 0.001  # 0.1% of price
+            if min_distance < min_safe_distance:
+                logger.debug(f"[{symbol}] min_distance ({min_distance:.5f}) < 0.1% of price, using {min_safe_distance:.5f}")
+                min_distance = min_safe_distance
         
         # SANITY CHECK: min_distance should never be more than 5% of price
         # This prevents absurd adjustments from bad broker data
@@ -944,6 +955,9 @@ class MT5Trader:
             return {"success": False, "error": result.comment, "retcode": result.retcode}
         
         actual_entry = result.price
+        # Preserve original SL before overwriting so TP R-multiples are derived
+        # from the signal's intended risk distance, never from a broker-widened SL.
+        original_stop_loss = signal.stop_loss
         # Use the exact accepted SL for management, modifications and persistence.
         signal.stop_loss = valid_sl
         logger.info(f"✅ Trade executed: {signal.pair} {signal.side.value} {volume} lots @ {actual_entry}")
@@ -956,7 +970,8 @@ class MT5Trader:
             original_entry=signal.entry_price,
             original_tp1=signal.take_profit_1,
             original_tp2=signal.take_profit_2,
-            original_tp3=signal.take_profit_3
+            original_tp3=signal.take_profit_3,
+            original_stop_loss=original_stop_loss,
         )
         
         tp1_actual = recalculated_tps['tp1']
@@ -1062,17 +1077,21 @@ class MT5Trader:
     
     def _recalculate_tp_levels(self, actual_entry: float, stop_loss: float, is_buy: bool,
                                 original_entry: float,
-                                original_tp1: float, original_tp2: float, original_tp3: float) -> dict:
+                                original_tp1: float, original_tp2: float, original_tp3: float,
+                                original_stop_loss: Optional[float] = None) -> dict:
         """Recalculate TP levels based on actual entry price to maintain consistent RR ratios
         
-        Derives R ratios from original signal TPs (preserves strategy-adaptive ratios).
-        If entry deviation causes TPs to widen too much, caps them based on original TP distances.
+        Derives R ratios from original signal TPs and original SL (preserves
+        strategy-adaptive ratios even when broker stop validation widens SL).
+        If entry deviation causes TPs to widen too much, caps them based on
+        original TP distances without ever undercutting actual_risk * r_k.
         
         Args:
             actual_entry: The actual execution price
-            stop_loss: The stop loss level (unchanged)
+            stop_loss: The actual stop loss level (post-validation)
             is_buy: True for BUY, False for SELL
             original_tp1/2/3: Original TP levels from signal (for fallback)
+            original_stop_loss: Pre-validation signal stop loss (optional)
             
         Returns:
             dict with recalculated tp1, tp2, tp3
@@ -1089,8 +1108,9 @@ class MT5Trader:
                 'tp3': original_tp3
             }
         
-        # Derive R ratios from original signal TPs (preserves strategy-adaptive ratios)
-        original_risk = abs(original_entry - stop_loss) if abs(original_entry - stop_loss) > 0 else actual_risk
+        # Derive R ratios from original signal TPs and original pre-validation SL
+        base_sl = original_stop_loss if original_stop_loss is not None else stop_loss
+        original_risk = abs(original_entry - base_sl) if abs(original_entry - base_sl) > 0 else actual_risk
         r1 = abs(original_tp1 - original_entry) / original_risk if original_risk > 0 else 0.7
         r2 = abs(original_tp2 - original_entry) / original_risk if original_risk > 0 else 1.2
         r3 = abs(original_tp3 - original_entry) / original_risk if original_risk > 0 else 2.0
@@ -1106,8 +1126,8 @@ class MT5Trader:
             tp3 = actual_entry - (actual_risk * r3)
         
         # ========== CAP TP DISTANCE ==========
-        # If recalculated TPs are >30% wider than original TPs, cap them
-        # This prevents absurdly wide TPs from entry slippage widening the risk
+        # If recalculated TPs are >30% wider than original TPs, cap them —
+        # but NEVER undercut actual_risk * r_k when SL was widened.
         orig_tp1_dist = abs(original_tp1 - original_entry)
         orig_tp2_dist = abs(original_tp2 - original_entry)
         orig_tp3_dist = abs(original_tp3 - original_entry)
@@ -1116,19 +1136,23 @@ class MT5Trader:
         recalc_tp1_dist = abs(tp1 - actual_entry)
         recalc_tp2_dist = abs(tp2 - actual_entry)
         recalc_tp3_dist = abs(tp3 - actual_entry)
+
+        max_tp1_dist = max(orig_tp1_dist * max_multiplier, actual_risk * r1)
+        max_tp2_dist = max(orig_tp2_dist * max_multiplier, actual_risk * r2)
+        max_tp3_dist = max(orig_tp3_dist * max_multiplier, actual_risk * r3)
         
-        if orig_tp1_dist > 0 and recalc_tp1_dist > orig_tp1_dist * max_multiplier:
-            capped_dist = orig_tp1_dist * max_multiplier
+        if orig_tp1_dist > 0 and recalc_tp1_dist > max_tp1_dist:
+            capped_dist = max_tp1_dist
             tp1 = (actual_entry + capped_dist) if is_buy else (actual_entry - capped_dist)
             logger.info(f"⚠️ TP1 capped: {recalc_tp1_dist:.5f} -> {capped_dist:.5f}")
         
-        if orig_tp2_dist > 0 and recalc_tp2_dist > orig_tp2_dist * max_multiplier:
-            capped_dist = orig_tp2_dist * max_multiplier
+        if orig_tp2_dist > 0 and recalc_tp2_dist > max_tp2_dist:
+            capped_dist = max_tp2_dist
             tp2 = (actual_entry + capped_dist) if is_buy else (actual_entry - capped_dist)
             logger.info(f"⚠️ TP2 capped: {recalc_tp2_dist:.5f} -> {capped_dist:.5f}")
         
-        if orig_tp3_dist > 0 and recalc_tp3_dist > orig_tp3_dist * max_multiplier:
-            capped_dist = orig_tp3_dist * max_multiplier
+        if orig_tp3_dist > 0 and recalc_tp3_dist > max_tp3_dist:
+            capped_dist = max_tp3_dist
             tp3 = (actual_entry + capped_dist) if is_buy else (actual_entry - capped_dist)
             logger.info(f"⚠️ TP3 capped: {recalc_tp3_dist:.5f} -> {capped_dist:.5f}")
         
@@ -1721,6 +1745,10 @@ class MT5Trader:
             elif close_reason_from_deal == "SO":
                 return ("STOP_OUT", net_profit, close_price)
             elif close_reason_from_deal == "CLIENT":
+                # Preserve explicit app-initiated close reason (e.g. TIME_EXIT_H1, PRE_WEEKEND_H4)
+                requested = trade_info.get("requested_close_reason")
+                if requested:
+                    return (requested, net_profit, close_price)
                 # Closed by our app - determine if it was TP or manual
                 tp_level = self._determine_tp_level(trade_info, close_price, is_buy)
                 if tp_level != "CLOSED":
@@ -2027,8 +2055,10 @@ class MT5Trader:
                 if close_reason == "CLOSED":
                     close_reason = "TP1"
             elif close_reason is None:
-                # Use price direction
-                if is_buy:
+                existing_reason = str(trade.get("close_reason") or "")
+                if existing_reason.startswith(("TIME_EXIT_", "PRE_WEEKEND_")):
+                    close_reason = existing_reason
+                elif is_buy:
                     close_reason = "SL" if close_price < trade.get("entry_price", 0) else "TP1"
                 else:
                     close_reason = "SL" if close_price > trade.get("entry_price", 0) else "TP1"
@@ -2190,6 +2220,31 @@ class MT5Trader:
                     logger.info(f"⏰ Trade {symbol} ({tf_label}) aged {age_hours:.1f}h but in loss (${profit:.2f}). "
                                f"Keeping open - let SL do its job.")
                 return False
+
+            # Avoid cutting aged trades for negligible profit (e.g. +$0.04 / +0.03R)
+            min_profit_r = float(getattr(self.settings, 'MT5_MAX_TRADE_AGE_MIN_PROFIT_R', 0.5) or 0.0)
+            entry_price = float(trade_info.get('entry_price') or 0.0)
+            original_sl = float(trade_info.get('stop_loss') or trade_info.get('sl') or 0.0)
+            initial_risk = abs(entry_price - original_sl) if entry_price > 0 and original_sl > 0 else 0.0
+            raw_current = getattr(position, 'price_current', None)
+            try:
+                price_current = float(raw_current) if raw_current is not None else 0.0
+            except (TypeError, ValueError):
+                price_current = 0.0
+            if min_profit_r > 0 and initial_risk > 0 and math.isfinite(price_current) and price_current > 0:
+                side_val = str(trade_info.get('side') or '').lower()
+                is_buy = side_val in ('buy', 'long') if side_val else getattr(position, 'type', 0) == 0
+                unrealized_r = ((price_current - entry_price) if is_buy else (entry_price - price_current)) / initial_risk
+                if unrealized_r < min_profit_r:
+                    now = datetime.now()
+                    last_log = self._aged_trade_log_times.get(ticket)
+                    if last_log is None or (now - last_log).total_seconds() >= 3600:
+                        self._aged_trade_log_times[ticket] = now
+                        logger.info(
+                            f"⏰ Trade {symbol} ({tf_label}) aged {age_hours:.1f}h with tiny profit "
+                            f"${profit:.2f} (+{unrealized_r:.2f}R < +{min_profit_r:.2f}R). Keeping open."
+                        )
+                    return False
             
             logger.info(f"⏰ Trade {symbol} ({tf_label}) aged {age_hours:.1f}h with profit ${profit:.2f}. "
                        f"Taking profit on schedule!")
@@ -2389,11 +2444,26 @@ class MT5Trader:
                     )
 
                     full_close_small_lot_tp1 = getattr(self.settings, 'MT5_SMALL_LOT_FULL_CLOSE_TP1', True)
+                    small_lot_target_tp = int(getattr(self.settings, 'MT5_SMALL_LOT_TARGET_TP', 1) or 1)
 
-                    # Default: ALL small lots get full close at TP1. A 0.01 lot cannot
-                    # partial-close, so leaving it to BE/trailing can turn a valid +1R
-                    # touch into a scratch result after spread/noise.
-                    if full_close_small_lot_tp1 or strategy_mode == 'AGGRESSIVE' or is_wide_spread:
+                    if small_lot_target_tp >= 2:
+                        # Lock tiered profit at TP1 and let the single lot run toward TP2
+                        trade_info["tp1_hit"] = True
+                        trade_info["tp1_notified"] = True
+                        self._save_trades()
+                        await self._check_breakeven(position, trade_info, is_buy)
+                        logger.info(
+                            f"🎯 TP1 hit for {position.symbol} (small lot target=TP{small_lot_target_tp}) "
+                            f"→ profit lock applied, running to TP2"
+                        )
+                        try:
+                            await telegram_notifier.send_tp_hit_notification(
+                                trade_info, tp_level=1, profit=position.profit,
+                                close_price=current_price, partial_closed=False,
+                            )
+                        except Exception as e:
+                            logger.error(f"Failed to send TP1 notification: {e}")
+                    elif full_close_small_lot_tp1 or strategy_mode == 'AGGRESSIVE' or is_wide_spread:
                         result = await self.close_position(position.ticket)
                         if result.get('success'):
                             await self._check_closed_positions()
