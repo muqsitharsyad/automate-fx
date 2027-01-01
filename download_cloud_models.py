@@ -5,6 +5,7 @@ import requests
 import zipfile
 import io
 import shutil
+import time
 from datetime import datetime
 from pathlib import Path
 from loguru import logger
@@ -299,6 +300,73 @@ def _github_config() -> tuple[str, str, str]:
         settings = None
     return resolve_github_config(settings)
 
+def _requests_get_with_retry(
+    url: str,
+    headers: dict,
+    timeout: int,
+    attempts: int = 3,
+    base_delay: float = 2.0,
+):
+    """GET with bounded retry for transient network errors, HTTP 429, and 5xx."""
+    last_exc: Exception | None = None
+    last_response = None
+    for i in range(max(1, attempts)):
+        try:
+            response = requests.get(url, headers=headers, timeout=timeout)
+            last_response = response
+            if response.status_code == 429 or response.status_code >= 500:
+                if i + 1 < attempts:
+                    delay = min(10.0, base_delay * (2 ** i))
+                    logger.warning(
+                        f"Transient HTTP {response.status_code} from {url} "
+                        f"(attempt {i + 1}/{attempts}); retrying in {delay:.1f}s"
+                    )
+                    time.sleep(delay)
+                    continue
+            return response
+        except requests.RequestException as exc:
+            last_exc = exc
+            if i + 1 < attempts:
+                delay = min(10.0, base_delay * (2 ** i))
+                logger.warning(
+                    f"Network error fetching {url}: {exc} "
+                    f"(attempt {i + 1}/{attempts}); retrying in {delay:.1f}s"
+                )
+                time.sleep(delay)
+                continue
+            raise
+    if last_response is not None:
+        return last_response
+    raise last_exc if last_exc is not None else RuntimeError("Request failed")
+
+
+def _replace_with_retry(
+    src: Path,
+    dst: Path,
+    attempts: int = 8,
+    base_delay: float = 0.25,
+) -> None:
+    """Atomically replace dst with src, retrying transient Windows/OneDrive locks."""
+    last_exc: Exception | None = None
+    for i in range(max(1, attempts)):
+        try:
+            src.replace(dst)
+            return
+        except (PermissionError, OSError) as exc:
+            last_exc = exc
+            if i + 1 < attempts:
+                delay = min(2.0, base_delay * (2 ** i))
+                logger.debug(
+                    f"File replace locked for {dst.name}: {exc} "
+                    f"(attempt {i + 1}/{attempts}); retrying in {delay:.2f}s"
+                )
+                time.sleep(delay)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+
+
 def download_latest_models(*, detailed=False):
     """Keep the legacy promoted boolean while exposing download failures explicitly."""
     outcome = {"state": "failed", "promoted": 0, "rejected": 0,
@@ -325,7 +393,7 @@ def _download_latest_models(outcome):
     url = f"https://api.github.com/repos/{github_username}/{github_repo}/releases/tags/latest-models"
     
     try:
-        response = requests.get(url, headers=headers, timeout=30)
+        response = _requests_get_with_retry(url, headers=headers, timeout=30)
         if response.status_code != 200:
             logger.warning(f"Belum ada model terbaru di Cloud. Status: {response.status_code}")
             return False
@@ -361,13 +429,13 @@ def _download_latest_models(outcome):
         
         # Download ZIP file using asset endpoint (needs specific accept header)
         headers["Accept"] = "application/octet-stream"
-        zip_response = requests.get(selected_asset["url"], headers=headers, timeout=120)
+        zip_response = _requests_get_with_retry(selected_asset["url"], headers=headers, timeout=120)
         
         if zip_response.status_code == 200:
             # Extract to a temporary folder
             temp_dir = Path("models_temp")
             if temp_dir.exists():
-                shutil.rmtree(temp_dir)
+                shutil.rmtree(temp_dir, ignore_errors=True)
             temp_dir.mkdir(exist_ok=True)
             
             with zipfile.ZipFile(io.BytesIO(zip_response.content)) as z:
@@ -379,34 +447,64 @@ def _download_latest_models(outcome):
             
             promoted_count = 0
             rejected_count = 0
-
-            # Pindahkan semua file yang diextract ke folder models
+            candidates: list[tuple[Path, Path, str]] = []
             for root, _, files in os.walk(temp_dir):
                 for file in files:
                     if file.endswith('.joblib'):
-                        src = Path(root) / file
-                        dst = models_dir / file
-                        promote, record = _should_promote_model(src, dst)
-                        record['release'] = latest_version
+                        candidates.append((Path(root) / file, models_dir / file, file))
 
-                        if promote:
-                            src.replace(dst)
-                            promoted_count += 1
-                            outcome['promoted'] = promoted_count
-                            logger.success(f"Model diupdate: {file} (score {record['candidate']['score']}, delta {record['delta']})")
-                        else:
-                            rejected_count += 1
-                            outcome['rejected'] = rejected_count
-                            existing_score = record["existing"]["score"] if record["existing"] else 0
-                            logger.warning(
-                                f"Model ditolak: {file} reason={record['reason']} "
-                                f"comparison={record['comparison']} candidate={record['candidate']['score']} "
-                                f"existing={existing_score} delta={record['delta']}"
-                            )
+            deferred: list[tuple[Path, Path, str, dict]] = []
+            # Pass 1: evaluate and promote candidates; defer transient lock failures
+            for src, dst, file in candidates:
+                promote, record = _should_promote_model(src, dst)
+                record['release'] = latest_version
+
+                if promote:
+                    try:
+                        _replace_with_retry(src, dst)
+                        promoted_count += 1
+                        outcome['promoted'] = promoted_count
+                        logger.success(f"Model diupdate: {file} (score {record['candidate']['score']}, delta {record['delta']})")
                         _append_promotion_log(record)
-                        
+                    except (PermissionError, OSError) as exc:
+                        logger.warning(f"Deferring locked model {file} for pass 2: {exc}")
+                        deferred.append((src, dst, file, record))
+                else:
+                    rejected_count += 1
+                    outcome['rejected'] = rejected_count
+                    existing_score = record["existing"]["score"] if record["existing"] else 0
+                    logger.warning(
+                        f"Model ditolak: {file} reason={record['reason']} "
+                        f"comparison={record['comparison']} candidate={record['candidate']['score']} "
+                        f"existing={existing_score} delta={record['delta']}"
+                    )
+                    _append_promotion_log(record)
+
+            # Pass 2: retry any deferred locked files after brief pause
+            if deferred:
+                time.sleep(1.0)
+                still_failed: list[tuple[str, Exception]] = []
+                for src, dst, file, record in deferred:
+                    try:
+                        _replace_with_retry(src, dst)
+                        promoted_count += 1
+                        outcome['promoted'] = promoted_count
+                        logger.success(f"Model diupdate (pass 2): {file} (score {record['candidate']['score']}, delta {record['delta']})")
+                        _append_promotion_log(record)
+                    except (PermissionError, OSError) as exc:
+                        logger.error(f"Gagal mempromosikan model {file} pada pass 2: {exc}")
+                        still_failed.append((file, exc))
+                if still_failed:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    failed_names = ", ".join(name for name, _ in still_failed[:5])
+                    logger.error(
+                        f"Cloud model promotion incomplete ({len(still_failed)} locked/failed: {failed_names}); "
+                        f"release NOT marked processed"
+                    )
+                    return False
+
             # Bersihkan temp
-            shutil.rmtree(temp_dir)
+            shutil.rmtree(temp_dir, ignore_errors=True)
             if promoted_count + rejected_count == 0:
                 logger.error('Cloud archive contained no model candidates; publication failed')
                 return False
