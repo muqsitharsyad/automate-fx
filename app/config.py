@@ -94,6 +94,9 @@ class Settings(BaseSettings):
     MIN_REALISTIC_WIN_RATE: float = 0.45  # Minimum realistic backtest win rate (45% + RR 1:2 = Profitable)
     MAX_CONSECUTIVE_LOSSES: int = 4  # Stop trading after this many consecutive SL hits
     CONSECUTIVE_LOSS_COOLDOWN_HOURS: int = 4  # Hours to wait after hitting consecutive loss limit
+    MAX_DAILY_SL_PER_PAIR: int = 2  # Hard cap on SL losses per pair per UTC day
+    POST_LOSS_REVERSAL_MIN_CONFIDENCE: float = 0.82  # Min confidence for opposite-direction reversal during cooldown
+    POST_LOSS_REVERSAL_MIN_MINUTES: int = 30  # Min wait after SL before allowing opposite-direction reversal
     REQUIRE_TREND_ALIGNMENT: bool = False  # Disabled to allow reversal/counter-trend signals (more entries)
 
     # ML Training Enhancements
@@ -292,6 +295,7 @@ class Settings(BaseSettings):
     MT5_EARLY_BREAKEVEN_BUFFER_PIPS: int = 2  # SL placed entry + 2 pips when early breakeven triggers
     MT5_PARTIAL_CLOSE: bool = True  # Enable partial close at TP levels
     MT5_SMALL_LOT_FULL_CLOSE_TP1: bool = True  # If lot is too small for partials, close fully at TP1 to avoid BE/$0 exits
+    MT5_SMALL_LOT_TARGET_TP: int = 1  # Small-lot target TP level (1=legacy close at TP1, 2=lock at TP1 & run to TP2)
     MT5_TRAILING_STOP: bool = True  # Enable trailing stop
     MT5_TRAILING_STOP_PIPS: int = 15  # Trailing stop distance in pips (H1 default, adaptive per TF)
     MT5_TRAILING_STOP_PIPS_H4: int = 25  # H4: wider trailing for swing trades
@@ -324,6 +328,7 @@ class Settings(BaseSettings):
     MT5_MAX_TRADE_AGE_H4: int = 72   # H4: max 3 days (short swing)
     MT5_MAX_TRADE_AGE_D1: int = 120  # D1: max 5 days (swing)
     MT5_MAX_TRADE_AGE_DEFAULT: int = 48  # Default for other timeframes
+    MT5_MAX_TRADE_AGE_MIN_PROFIT_R: float = 0.5  # Min unrealized R before closing an aged profitable trade
 
     # Training Resource Configuration
     # Set based on your PC specs - higher values = faster training but more CPU/RAM usage
