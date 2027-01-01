@@ -96,9 +96,11 @@ class MarketMonitor:
 
         # Per-pair-TF post-loss cooldown tracking
         # Key: f"{pair}_{tf}" -> {'time': datetime, 'side': SignalSide}
-        # Used by _check_post_loss_cooldown() to block low-confidence re-entries
-        # while allowing high-confidence reversal/conviction overrides.
+        # Used by _check_post_loss_cooldown() to block same-direction re-entries
+        # and gate high-confidence reversal plays.
         self._last_sl_loss: Dict[str, Dict[str, Any]] = {}
+        # Per-pair UTC-day SL loss timestamps for MAX_DAILY_SL_PER_PAIR hard cap
+        self._daily_pair_sl_losses: Dict[str, List[datetime]] = {}
 
         # Load persisted signals on init
         self._load_active_signals()
@@ -218,6 +220,21 @@ class MarketMonitor:
 
             trades_with_dates.sort(key=lambda x: x[0], reverse=True)
 
+            # Seed daily per-pair SL loss cap from today's UTC SL losses
+            today_utc = datetime.now(timezone.utc).date()
+            seeded_daily: Dict[str, List[datetime]] = {}
+            for dt, trade in trades_with_dates:
+                try:
+                    dt_utc = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+                    profit = float(trade.get('total_profit', 0))
+                    pair = trade.get('pair')
+                    close_reason = str(trade.get('close_reason') or '').upper()
+                    if dt_utc.date() == today_utc and profit < 0 and close_reason == "SL" and pair:
+                        seeded_daily.setdefault(pair, []).append(dt_utc)
+                except Exception:
+                    continue
+            self._daily_pair_sl_losses = seeded_daily
+
             # Count consecutive losses from most recent trades
             consecutive = 0
             for dt, trade in trades_with_dates:
@@ -245,11 +262,20 @@ class MarketMonitor:
             self._consecutive_losses += 1
             logger.warning(f"📉 Consecutive loss count: {self._consecutive_losses}")
 
-            # Record per-pair-TF SL loss for conditional cooldown
+            # Record per-pair-TF SL loss for cooldown and daily per-pair cap
             if trade_info:
                 pair = trade_info.get('pair')
                 tf = trade_info.get('timeframe')
                 side_str = trade_info.get('side', '').lower()
+                if pair:
+                    now_utc = datetime.now(timezone.utc)
+                    today_utc = now_utc.date()
+                    recent = [
+                        t for t in self._daily_pair_sl_losses.get(pair, [])
+                        if (t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)).date() == today_utc
+                    ]
+                    recent.append(now_utc)
+                    self._daily_pair_sl_losses[pair] = recent
                 if pair and tf:
                     side = SignalSide.LONG if side_str in ('long', 'buy') else SignalSide.SHORT
                     key = f"{pair}_{tf}"
@@ -257,7 +283,7 @@ class MarketMonitor:
                         'time': datetime.now(),
                         'side': side,
                     }
-                    logger.info(f"🕒 Post-loss cooldown armed for {key} ({side.value}) - conditional re-entry rules apply")
+                    logger.info(f"🕒 Post-loss cooldown armed for {key} ({side.value}) - strict re-entry rules apply")
 
             # Check if we hit the limit
             max_consecutive = getattr(self.settings, 'MAX_CONSECUTIVE_LOSSES', 3)
@@ -689,29 +715,48 @@ class MarketMonitor:
         pass
 
     def _check_post_loss_cooldown(self, signal: Signal) -> Tuple[bool, str]:
-        """Conditional cooldown after SL hit on the same pair-TF.
+        """Strict cooldown after SL hit on the same pair-TF plus daily per-pair SL cap.
 
         Rules (in order):
-        1. No prior SL recorded → ALLOW (no cooldown)
-        2. Cooldown window expired → ALLOW + clean record
-        3. Confidence ≥ 0.85 → ALLOW (ultra-high conviction override)
-        4. Confidence ≥ 0.78 + opposite direction → ALLOW (reversal play)
-        5. Confidence ≥ 0.78 + same direction → ALLOW after 1 hour (quick re-check)
-        6. Otherwise → BLOCK during cooldown window
+        1. Daily per-pair SL cap (MAX_DAILY_SL_PER_PAIR, default 2 per UTC day) -> BLOCK
+        2. No prior SL recorded -> ALLOW (no cooldown)
+        3. Cooldown window expired -> ALLOW + clean record
+        4. Same direction -> ALWAYS BLOCK during cooldown window (no confidence bypass)
+        5. Opposite direction (reversal) -> ALLOW only when
+           confidence >= POST_LOSS_REVERSAL_MIN_CONFIDENCE (default 0.82) AND
+           elapsed >= POST_LOSS_REVERSAL_MIN_MINUTES (default 30)
+        6. Otherwise -> BLOCK during cooldown window
 
-        Cooldown windows: H1=4h, H4=12h, D1=24h.
+        Cooldown windows: M15=3h, M30=4h, H1=6h, H4=12h, D1=24h.
         Returns: (allowed, reason_if_blocked)
         """
+        # Daily per-pair hard SL cap (UTC day boundary)
+        max_daily_sl = int(getattr(self.settings, 'MAX_DAILY_SL_PER_PAIR', 2) or 0)
+        if max_daily_sl > 0 and getattr(signal, 'pair', None):
+            today_utc = datetime.now(timezone.utc).date()
+            daily_map = getattr(self, '_daily_pair_sl_losses', {})
+            todays_losses = [
+                t for t in daily_map.get(signal.pair, [])
+                if (t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)).date() == today_utc
+            ]
+            if signal.pair in daily_map:
+                daily_map[signal.pair] = todays_losses
+            if len(todays_losses) >= max_daily_sl:
+                return (
+                    False,
+                    f"daily_pair_sl_cap ({signal.pair}: {len(todays_losses)}/{max_daily_sl} SL today)",
+                )
+
         key = f"{signal.pair}_{signal.timeframe}"
         loss_record = self._last_sl_loss.get(key)
         if not loss_record:
             return True, ""
 
         # Cooldown windows per timeframe
-        cooldown_hours = {'M15': 1, 'M30': 2, 'H1': 4, 'H4': 12, 'D1': 24}.get(signal.timeframe, 4)
+        cooldown_hours = {'M15': 3, 'M30': 4, 'H1': 6, 'H4': 12, 'D1': 24}.get(signal.timeframe, 6)
         elapsed = datetime.now() - loss_record['time']
         if elapsed >= timedelta(hours=cooldown_hours):
-            # Window expired → cleanup and allow
+            # Window expired -> cleanup and allow
             del self._last_sl_loss[key]
             return True, ""
 
@@ -721,44 +766,30 @@ class MarketMonitor:
         remaining = timedelta(hours=cooldown_hours) - elapsed
         remaining_str = f"{remaining.total_seconds() / 3600:.1f}h"
 
-        # Override 1: Ultra-high conviction (≥0.85) — always allow
-        if confidence >= 0.85:
+        # Same direction: strictly block for the full cooldown window (no bypass)
+        if same_direction:
+            return (
+                False,
+                f"post-loss cooldown ({signal.timeframe}={cooldown_hours}h, same dir {loss_side.value} blocked): "
+                f"{remaining_str} remaining",
+            )
+
+        # Opposite direction (reversal): require both high confidence and minimum wait
+        rev_min_conf = float(getattr(self.settings, 'POST_LOSS_REVERSAL_MIN_CONFIDENCE', 0.82))
+        rev_min_minutes = int(getattr(self.settings, 'POST_LOSS_REVERSAL_MIN_MINUTES', 30))
+        if confidence >= rev_min_conf and elapsed >= timedelta(minutes=rev_min_minutes):
             logger.info(
-                f"✅ Post-loss override: {key} conf={confidence:.2%} ≥ 85% — "
-                f"ultra-high conviction, allowing entry despite recent SL"
+                f"✅ Post-loss reversal override: {key} conf={confidence:.2%} >= {rev_min_conf:.0%} "
+                f"after {elapsed.total_seconds() / 60:.0f}m ({loss_side.value}->{signal.side.value})"
             )
             return True, ""
 
-        # Override 2: High conviction (≥0.78) + opposite direction = reversal play
-        if confidence >= 0.78 and not same_direction:
-            logger.info(
-                f"✅ Post-loss override: {key} conf={confidence:.2%} + REVERSAL "
-                f"({loss_side.value}→{signal.side.value}) — allowing reversal entry"
-            )
-            return True, ""
-
-        # Override 3: High conviction (≥0.78) + same direction → mini-cooldown 1h only
-        if confidence >= 0.78 and same_direction:
-            if elapsed >= timedelta(hours=1):
-                logger.info(
-                    f"✅ Post-loss override: {key} conf={confidence:.2%} same direction, "
-                    f"1h mini-cooldown passed — allowing re-entry"
-                )
-                return True, ""
-            else:
-                mini_remaining = timedelta(hours=1) - elapsed
-                reason = (
-                    f"post-loss mini-cooldown (high conf {confidence:.2%} same dir): "
-                    f"{mini_remaining.total_seconds() / 60:.0f}min remaining"
-                )
-                return False, reason
-
-        # No override applies → standard cooldown blocks
-        reason = (
-            f"post-loss cooldown ({signal.timeframe}={cooldown_hours}h, conf {confidence:.2%}<78%): "
-            f"{remaining_str} remaining"
+        return (
+            False,
+            f"post-loss reversal cooldown ({signal.timeframe}={cooldown_hours}h, "
+            f"need conf>={rev_min_conf:.0%} & wait>={rev_min_minutes}m, got {confidence:.2%}): "
+            f"{remaining_str} remaining",
         )
-        return False, reason
 
     def _get_open_positions_count(self) -> int:
         """Get number of currently open positions"""
